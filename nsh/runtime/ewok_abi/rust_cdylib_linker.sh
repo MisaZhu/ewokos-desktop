@@ -6,8 +6,17 @@
 # separately by `aarch64-none-elf-ld` against EwokOS's native libraries.
 set -eu
 SYSROOT="$(rustc --print sysroot)"
-RUST_LLD="$SYSROOT/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
+HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+RUST_LLD="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/rust-lld"
+if [ ! -x "$RUST_LLD" ]; then
+    RUST_LLD="$(command -v rust-lld 2>/dev/null || command -v ld.lld 2>/dev/null || true)"
+fi
+if [ -z "$RUST_LLD" ] || [ ! -x "$RUST_LLD" ]; then
+    echo "error: rust-lld / ld.lld not found under $SYSROOT/lib/rustlib/$HOST_TRIPLE/bin or PATH" >&2
+    exit 1
+fi
 export DYLD_LIBRARY_PATH="$SYSROOT/lib:${DYLD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$SYSROOT/lib:${LD_LIBRARY_PATH:-}"
 
 n=$#
 i=0

@@ -1,6 +1,10 @@
 # Build & deploy outputs (never commit)
 build/
 target/
+/aarch64/
+/arm/
+/x86/
+/riscv/
 *.o
 *.a
 *.so

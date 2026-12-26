@@ -49,7 +49,7 @@ tests/                Host C unit tests (geometry, protocol, SDF drawing, theme 
 docs/                 Architecture guide, Desk Protocol specification, CLI/app specs, theme token reference
 ```
 
-The Rust workspace lives in the root `Cargo.toml` (`members = ["nsh/platform", "nsh/runtime", "nsh/precompile"]`), with NSH core crate dependencies centralized under `[workspace.dependencies]` (defaulting to `../nsh/crates/*`). Any minimal local patches to upstream NSH live under `patches/nsh/` and are applied idempotently via `make nsh-patches` (`scripts/sync-nsh-patches.sh`).
+The Rust workspace lives in the root `Cargo.toml` (`members = ["nsh/platform", "nsh/runtime", "nsh/precompile"]`), with NSH core crate dependencies centralized under `[workspace.dependencies]` (pointing to the `third_party/nsh` submodule, `https://github.com/longbridge/nsh`). Any minimal local patches to upstream NSH live under `patches/nsh/` and are applied idempotently via `make nsh-patches` (`scripts/sync-nsh-patches.sh`).
 
 ## 3. Boot & Runtime Flow
 

@@ -143,8 +143,7 @@ ewokos/
 └── projects/
     ├── Makefile      # Add `nshdesk` to DIRS
     ├── make.inc      # Auto-detected & included by nshdesk/Makefile
-    ├── nsh/          # Upstream NSH core crates (../nsh)
-    └── nshdesk/      # This repository (git submodule or checkout)
+    └── nshdesk/      # This repository (git submodule, includes third_party/nsh)
 ```
 
 From any EwokOS machine directory (e.g. `porting.qemu/system` or `hardwares/raspix/system`):
@@ -160,15 +159,14 @@ make projs nshdesk DESK_TAKEOVER_INIT=1
 make clean projs nshdesk
 ```
 
-When `../make.inc` is present, `nshdesk/Makefile` automatically switches to `PROJS_MODE=1`, inherits `ARCH`, `HW`, `SDK_DIR`, `BSP_LFLAGS`, and the cross toolchain, stages `libdesk.a`/`libdui.a` + headers into `$(SDK_DIR)/{lib,include}`, installs the overlay into `$(SDK_DIR)/rootfs`, and skips gracefully on non-`aarch64` architectures so multi-arch `make projs` builds stay green.
+When `../make.inc` is present, `nshdesk/Makefile` automatically switches to `PROJS_MODE=1`, inherits `ARCH`, `HW`, `SDK_DIR`, `BSP_LFLAGS`, and the cross toolchain, applies `patches/nsh/*.patch` onto `third_party/nsh`, stages `libdesk.a`/`libdui.a` + headers into `$(SDK_DIR)/{lib,include}`, and installs the overlay into `$(SDK_DIR)/rootfs`. It skips gracefully on non-`aarch64` targets or hosts missing `third_party/nsh` / Rust `>= 1.97` / `aarch64-unknown-linux-musl` so multi-arch `make projs` builds stay green for all EwokOS developers (pass `NSHDESK_STRICT=1` to fail hard instead).
 
 #### Mode B — Standalone Sibling Checkout
 
 ```text
 workspace/
 ├── ewokos/           # Pre-built EwokOS AArch64 checkout (https://github.com/MisaZhu/ewokos)
-├── nsh/              # Upstream NSH core Rust workspace (https://nsh.dev/, crates/nsh-{core,base,engine,js,bundler})
-└── desktop/          # This repository (or ewokos-desktop/)
+└── desktop/          # This repository (with third_party/nsh git submodule)
 ```
 
 You can place `ewokos` anywhere on your machine — just point `EWOKOS_DIR` to it:
@@ -176,7 +174,7 @@ You can place `ewokos` anywhere on your machine — just point `EWOKOS_DIR` to i
 | Dependency | Default Location | How to Override |
 |---|---|---|
 | **[EwokOS](https://github.com/MisaZhu/ewokos)** (pre-built AArch64 `virt` SDK + QEMU kernel & base rootfs) | Auto-detected (`../..` under `ewokos/projects/nshdesk`, else `../ewokos`) | `export EWOKOS_DIR=/path/to/your/ewokos` (relative or absolute) |
-| **nsh** ([NSH](https://nsh.dev/) core Rust crates) | Auto-detected (`third_party/nsh`, `../nsh`, or `../../../nsh`) | Drop in the new upstream NSH release, run `make nsh-patches` (`patches/nsh/*.patch`), then `make platform-test && make nsh-native` |
+| **nsh** ([longbridge/nsh](https://github.com/longbridge/nsh) core Rust crates) | Git submodule `third_party/nsh` (`git submodule update --init --recursive`) | Update `third_party/nsh` to a new upstream tag, run `make nsh-patches` (`patches/nsh/*.patch`), then `make platform-test && make nsh-native` |
 
 Your EwokOS checkout (`$EWOKOS_DIR`) must already be built for **`aarch64/virt`** so these three read-only artifacts exist:
 

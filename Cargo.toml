@@ -6,13 +6,15 @@
 # - `nsh/runtime/`: on-device multi-app `/bin/nsh` ELF (`nsh-ewokos-runtime`: oxc
 #   `.tsx` compiler, QuickJS-NG, direct `libdui` shm rendering, and `libdesk`).
 #
-# The NSH core crates live in the sibling checkout `../nsh`.
+# The NSH core crates live in the git submodule `third_party/nsh`
+# (https://github.com/longbridge/nsh, pinned at v0.11.1).
 # Any local patches on top of upstream NSH are version-controlled under
 # `patches/nsh/` and applied idempotently via `./scripts/sync-nsh-patches.sh`.
 
 [workspace]
 resolver = "3"
 members = ["nsh/platform", "nsh/runtime", "nsh/precompile"]
+exclude = ["third_party/nsh"]
 
 [workspace.package]
 version = "0.2.0"
@@ -27,11 +29,11 @@ unreachable_pub = "deny"
 private_interfaces = "deny"
 
 [workspace.dependencies]
-nsh-core = { path = "../nsh/crates/nsh-core" }
-nsh-base = { path = "../nsh/crates/nsh-base", default-features = false }
-nsh-engine = { path = "../nsh/crates/nsh-engine", default-features = false }
-nsh-js = { path = "../nsh/crates/nsh-js", default-features = false }
-nsh-bundler = { path = "../nsh/crates/nsh-bundler", default-features = false }
+nsh-core = { path = "third_party/nsh/crates/nsh-core" }
+nsh-base = { path = "third_party/nsh/crates/nsh-base", default-features = false }
+nsh-engine = { path = "third_party/nsh/crates/nsh-engine", default-features = false }
+nsh-js = { path = "third_party/nsh/crates/nsh-js", default-features = false }
+nsh-bundler = { path = "third_party/nsh/crates/nsh-bundler", default-features = false }
 
 serde_json = "1"
 crossbeam-channel = "0.5"
@@ -43,7 +45,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # NSH's crates.io dependents (nsh-icon) must see this nsh-core, as in NSH's
 # own workspace.
 [patch.crates-io]
-nsh-core = { path = "../nsh/crates/nsh-core" }
+nsh-core = { path = "third_party/nsh/crates/nsh-core" }
 
 # Optimize QuickJS, Taffy, SVG, and image decoders even in debug test builds.
 [profile.dev.package.quickjs-jit-sys]

@@ -107,7 +107,7 @@ endif
 EWOKOS_DIR      := $(abspath $(EWOKOS_DIR))
 endif
 
-# Auto-detect companion NSH checkout (third_party/nsh, sibling ../nsh, or ../../../nsh).
+# Auto-detect companion NSH checkout (third_party/nsh submodule, sibling ../nsh, or ../../../nsh).
 ifeq ($(origin NSH_DIR), undefined)
 ifneq ($(wildcard third_party/nsh/Cargo.toml),)
 NSH_DIR         := third_party/nsh
@@ -116,7 +116,7 @@ NSH_DIR         := ../nsh
 else ifneq ($(wildcard ../../../nsh/Cargo.toml),)
 NSH_DIR         := ../../../nsh
 else
-NSH_DIR         := ../nsh
+NSH_DIR         := third_party/nsh
 endif
 endif
 NSH_DIR         := $(abspath $(NSH_DIR))
@@ -225,16 +225,34 @@ boards:
 	done
 
 # Default target:
-# - In EwokOS subproject mode (`make projs nshdesk`), build & stage into $(SDK_DIR) + $(SDK_DIR)/rootfs
-#   (and gracefully skip on non-aarch64 architectures so multi-arch `make projs` never breaks).
+# - In EwokOS subproject mode (`make projs nshdesk`), build & stage into $(SDK_DIR) + $(SDK_DIR)/rootfs.
+#   Gracefully skips on non-aarch64 architectures or hosts missing third_party/nsh / Rust >= 1.97 /
+#   aarch64-unknown-linux-musl so multi-arch `make projs` never breaks for other EwokOS developers
+#   (pass NSHDESK_STRICT=1 to fail hard instead of skipping).
 # - In standalone mode, build host protocol objects as before.
+NSHDESK_STRICT ?= 0
 ifeq ($(PROJS_MODE),1)
-ifeq ($(ARCH),aarch64)
-all: proj-install
-else
 all:
-	@echo "[$(PROJECT_NAME)] skipping: requires ARCH=aarch64 (current ARCH=$(ARCH))"
-endif
+	@skip_reason=""; \
+	if [ "$(ARCH)" != "aarch64" ]; then \
+		skip_reason="requires ARCH=aarch64 (current ARCH=$(ARCH))"; \
+	elif [ ! -f "$(NSH_DIR)/Cargo.toml" ]; then \
+		skip_reason="third_party/nsh submodule not initialized (run: git submodule update --init --recursive)"; \
+	elif ! command -v $(CARGO) >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then \
+		skip_reason="Rust toolchain (cargo/rustc >= 1.97) not found on PATH"; \
+	elif ! rustc --version | awk '{ split($$2, v, "."); exit !((v[1]+0 > 1) || (v[1]+0 == 1 && v[2]+0 >= 97)) }'; then \
+		skip_reason="requires rustc >= 1.97 (found $$(rustc --version))"; \
+	elif [ ! -d "$$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-musl" ]; then \
+		skip_reason="Rust target aarch64-unknown-linux-musl not installed (run: rustup target add aarch64-unknown-linux-musl)"; \
+	fi; \
+	if [ -n "$$skip_reason" ]; then \
+		if [ "$(NSHDESK_STRICT)" = "1" ]; then \
+			echo "[$(PROJECT_NAME)] ERROR: $$skip_reason" >&2; exit 1; \
+		fi; \
+		echo "[$(PROJECT_NAME)] skipping: $$skip_reason"; \
+	else \
+		$(MAKE) proj-install; \
+	fi
 else
 all: $(OBJS)
 endif
@@ -342,13 +360,22 @@ distclean: clean
 # ---------------------------------------------------------------------------
 CARGO ?= cargo
 
-nsh-patches:
+NSH_PATCHES_STAMP := $(BUILD)/.nsh-patches.stamp
+
+$(NSH_PATCHES_STAMP): $(wildcard patches/nsh/*.patch)
+	@mkdir -p $(BUILD)
 	NSH_DIR="$(NSH_DIR)" ./scripts/sync-nsh-patches.sh
+	@touch $@
+
+nsh-patches:
+	@mkdir -p $(BUILD)
+	NSH_DIR="$(NSH_DIR)" ./scripts/sync-nsh-patches.sh
+	@touch $(NSH_PATCHES_STAMP)
 
 check-nsh-patches:
 	NSH_DIR="$(NSH_DIR)" ./scripts/sync-nsh-patches.sh --check
 
-platform-test: check-nsh-patches
+platform-test: $(NSH_PATCHES_STAMP)
 	$(CARGO) test -p nsh-platform-ewokos
 	$(CARGO) test -p nsh-ewokos-runtime --lib
 
@@ -502,7 +529,7 @@ NSH_SRCS := $(shell find nsh/runtime nsh/platform/src -type f \( -name '*.rs' -o
 NSH_PRECOMPILE_BIN := target/release/nsh-precompile
 NSH_PRECOMPILE_SRCS := nsh/precompile/Cargo.toml nsh/precompile/src/main.rs Cargo.toml Cargo.lock
 
-$(NSH_PRECOMPILE_BIN): $(NSH_PRECOMPILE_SRCS)
+$(NSH_PRECOMPILE_BIN): $(NSH_PATCHES_STAMP) $(NSH_PRECOMPILE_SRCS)
 	cargo build --release -p nsh-precompile
 
 # Track requested NSH_FEATURES + board SDK/BSP so switching features or board
@@ -513,10 +540,10 @@ $(EWOK_OUT)/.nsh-features.req: FORCE | $(EWOK_OUT)
 .PHONY: FORCE
 FORCE:
 
-$(EWOK_OUT)/nsh: check-nsh-patches $(NSH_SRCS) $(EWOK_OUT)/.nsh-features.req $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
+$(EWOK_OUT)/nsh: $(NSH_PATCHES_STAMP) $(NSH_SRCS) $(EWOK_OUT)/.nsh-features.req $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
 	NSH_FEATURES="$(NSH_FEATURES)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" ./scripts/build-nsh-native.sh
 
-nsh-native: check-nsh-patches $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
+nsh-native: $(NSH_PATCHES_STAMP) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
 	FORCE_NSH=1 NSH_FEATURES="$(NSH_FEATURES)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" ./scripts/build-nsh-native.sh
 
 ACTIVE_BOARD_EXTRA_BINS = $(if $(filter 1,$(DESK_INSTALL_BOARD_DRIVERS)),$(BOARD_EXTRA_BINS),)
@@ -640,7 +667,8 @@ deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	cp -R $(PROTO_DIR)/include/. $(OVERLAY)/usr/include/
 	cp -R $(LIBDESK_DIR)/include/. $(OVERLAY)/usr/include/
 	cp -R $(LIBDUI_DIR)/include/. $(OVERLAY)/usr/include/
-	cp $(EWOKOS_SDK)/lib/*.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(OVERLAY)/usr/lib/
+	cp $(EWOKOS_SDK)/lib/*.a $(OVERLAY)/usr/lib/
+	cp $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(OVERLAY)/usr/lib/
 	cp $(EWOK_OUT)/libtcc1.a $(OVERLAY)/usr/lib/tcc/
 	cp bin/tcc/include/*.h $(OVERLAY)/usr/lib/tcc/include/
 	./scripts/stage-media.sh "$(OVERLAY)/usr/media"
