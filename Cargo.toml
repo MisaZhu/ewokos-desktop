@@ -1,4 +1,4 @@
-# desktop (ewokos/projects/desktop) Rust workspace: unified pure-EwokOS native NSH desktop runtime.
+# desktop (ewokos/projects/nshdesk) Rust workspace: unified pure-EwokOS native NSH desktop runtime.
 #
 # - `nsh/platform/`: shared pixel GUI engine (`nsh-platform-ewokos`: Taffy layout,
 #   TrueType text shaping, display-list encoder, SVG/image rasterizer, hit-test

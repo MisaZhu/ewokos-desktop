@@ -1,10 +1,10 @@
-# desktop (`ewokos/projects/desktop`)
+# desktop (`ewokos/projects/nshdesk`)
 
 A native desktop environment subproject for **[EwokOS](https://github.com/MisaZhu/ewokos)** (AArch64), built around **Desk Protocol v1.0**.
 
 It combines a damage-tracked C compositor (**`deskd`**), a CoreAudio-style multi-stream audio mixer (**`audiod`**), a zero-copy X compatibility bridge (**`xdeskd`**), native Subsurface media & 3D engines, a unified resident multi-app [Native Shell (NSH)](https://nsh.dev/) runtime (**`/bin/nsh`**), and pure-TSX desktop applications — including the desktop shell, Finder, Music, Video, Studio 3D, and System Settings with live system-wide theme hot-reload.
 
-No EwokOS kernel or upstream SDK source changes are required: `desktop` integrates directly into **`ewokos/projects/desktop`** (`make projs desktop`) via `projects/make.inc`, and also supports standalone image builds & QEMU development against a read-only EwokOS checkout.
+No EwokOS kernel or upstream SDK source changes are required: `desktop` integrates directly into **`ewokos/projects/nshdesk`** (`make projs nshdesk`) via `projects/make.inc`, and also supports standalone image builds & QEMU development against a read-only EwokOS checkout.
 
 ---
 
@@ -41,7 +41,7 @@ See [`docs/architecture.md`](docs/architecture.md) for full details on boot flow
 ## Repository Structure
 
 ```text
-desktop/             # EwokOS subproject (ewokos/projects/desktop) — also works standalone
+desktop/             # Standalone repo (integrated in EwokOS as ewokos/projects/nshdesk)
 ├── drivers/         IPC device drivers (/drivers/* -> /dev/*)
 │   ├── deskd/       Compositor & minimal window manager (/drivers/deskd -> /dev/desk)
 │   ├── xdeskd/      Zero-copy /dev/x -> /dev/desk compatibility bridge (/drivers/xdeskd)
@@ -132,35 +132,35 @@ rustup target add aarch64-unknown-linux-musl
 # then add its bin/ directory to PATH or export EWOK_TC=/path/to/arm-gnu-toolchain/bin.
 ```
 
-### 4. Integration Layout (EwokOS `projects/desktop` vs. Standalone)
+### 4. Integration Layout (EwokOS `projects/nshdesk` vs. Standalone)
 
-#### Mode A — Native EwokOS Subproject (`ewokos/projects/desktop`, recommended for `make projs`)
+#### Mode A — Native EwokOS Subproject (`ewokos/projects/nshdesk`, recommended for `make projs`)
 
 ```text
 ewokos/
 ├── kernel/
 ├── system/
 └── projects/
-    ├── Makefile      # Add `desktop` to DIRS
-    ├── make.inc      # Auto-detected & included by desktop/Makefile
+    ├── Makefile      # Add `nshdesk` to DIRS
+    ├── make.inc      # Auto-detected & included by nshdesk/Makefile
     ├── nsh/          # Upstream NSH core crates (../nsh)
-    └── desktop/      # This repository (git submodule or checkout)
+    └── nshdesk/      # This repository (git submodule or checkout)
 ```
 
 From any EwokOS machine directory (e.g. `porting.qemu/system` or `hardwares/raspix/system`):
 
 ```sh
 # Build & stage SDK libs (libdesk.a, libdui.a) + rootfs overlay without replacing /etc/init.rd
-make projs desktop
+make projs nshdesk
 
 # Or make Desktop the default boot session (/etc/init0.rd + /etc/display.json)
-make projs desktop DESK_TAKEOVER_INIT=1
+make projs nshdesk DESK_TAKEOVER_INIT=1
 
-# Clean only desktop's objects, staged SDK libs, and staged rootfs entries
-make clean projs desktop
+# Clean only nshdesk's objects, staged SDK libs, and staged rootfs entries
+make clean projs nshdesk
 ```
 
-When `../make.inc` is present, `desktop/Makefile` automatically switches to `PROJS_MODE=1`, inherits `ARCH`, `HW`, `SDK_DIR`, `BSP_LFLAGS`, and the cross toolchain, stages `libdesk.a`/`libdui.a` + headers into `$(SDK_DIR)/{lib,include}`, installs the overlay into `$(SDK_DIR)/rootfs`, and skips gracefully on non-`aarch64` architectures so multi-arch `make projs` builds stay green.
+When `../make.inc` is present, `nshdesk/Makefile` automatically switches to `PROJS_MODE=1`, inherits `ARCH`, `HW`, `SDK_DIR`, `BSP_LFLAGS`, and the cross toolchain, stages `libdesk.a`/`libdui.a` + headers into `$(SDK_DIR)/{lib,include}`, installs the overlay into `$(SDK_DIR)/rootfs`, and skips gracefully on non-`aarch64` architectures so multi-arch `make projs` builds stay green.
 
 #### Mode B — Standalone Sibling Checkout
 
@@ -175,7 +175,7 @@ You can place `ewokos` anywhere on your machine — just point `EWOKOS_DIR` to i
 
 | Dependency | Default Location | How to Override |
 |---|---|---|
-| **[EwokOS](https://github.com/MisaZhu/ewokos)** (pre-built AArch64 `virt` SDK + QEMU kernel & base rootfs) | Auto-detected (`../..` under `ewokos/projects/desktop`, else `../ewokos`) | `export EWOKOS_DIR=/path/to/your/ewokos` (relative or absolute) |
+| **[EwokOS](https://github.com/MisaZhu/ewokos)** (pre-built AArch64 `virt` SDK + QEMU kernel & base rootfs) | Auto-detected (`../..` under `ewokos/projects/nshdesk`, else `../ewokos`) | `export EWOKOS_DIR=/path/to/your/ewokos` (relative or absolute) |
 | **nsh** ([NSH](https://nsh.dev/) core Rust crates) | Auto-detected (`third_party/nsh`, `../nsh`, or `../../../nsh`) | Drop in the new upstream NSH release, run `make nsh-patches` (`patches/nsh/*.patch`), then `make platform-test && make nsh-native` |
 
 Your EwokOS checkout (`$EWOKOS_DIR`) must already be built for **`aarch64/virt`** so these three read-only artifacts exist:
@@ -205,14 +205,14 @@ All path variables accept either relative or absolute paths (`Makefile` and `scr
 | `FORCE_NSH` | `0` | Set `FORCE_NSH=1` to force re-running `objcopy` and re-linking `/bin/nsh` |
 | `BOOT_TIMEOUT` | `45` | QEMU boot health watchdog timeout in seconds (`scripts/run-qemu.sh`) |
 | `MAX_ATTEMPTS` | `3` | Maximum automatic QEMU retry attempts on unhealthy boot |
-| `PROJS_MODE` | Auto (`1` if `../make.inc` exists, else `0`) | Enable EwokOS `projects/desktop` subproject mode (`include ../make.inc`) |
+| `PROJS_MODE` | Auto (`1` if `../make.inc` exists, else `0`) | Enable EwokOS `projects/nshdesk` subproject mode (`include ../make.inc`) |
 | `DESK_TAKEOVER_INIT` | `0` in `PROJS_MODE=1`, `1` standalone | When `1`, writes `/etc/init0.rd` & `/etc/display.json` to boot directly into Desktop (templates are always staged at `/etc/desk/{init0.rd,display.json}`) |
 | `DESK_INSTALL_BOARD_DRIVERS` | `0` in `PROJS_MODE=1`, `1` standalone | When `1`, also installs board-specific drivers under `/drivers/$(HW)/` |
 | `EWOKOS_FONT` | `usr/system/fonts/SarasaMonoSC-Regular.ttf` | Optional font override for host `nsh-platform-ewokos` tests |
 
 ### Desktop Configuration Files (`etc/` & `usr/`)
 
-All runtime configuration lives under `etc/` (with static fonts, logos, wallpapers, and media under `usr/`) and is overlaid onto the rootfs during `make projs desktop`, `make deploy-image`, or `make deploy-apps`:
+All runtime configuration lives under `etc/` (with static fonts, logos, wallpapers, and media under `usr/`) and is overlaid onto the rootfs during `make projs nshdesk`, `make deploy-image`, or `make deploy-apps`:
 
 | File | Target Path in Image | Purpose |
 |---|---|---|
@@ -307,7 +307,7 @@ make run
 
 | Command | Description |
 |---|---|
-| `make` *(in `ewokos/projects/desktop`)* | Build & stage SDK (`libdesk.a`, `libdui.a`, headers) + rootfs overlay (`PROJS_MODE=1`) |
+| `make` *(in `ewokos/projects/nshdesk`)* | Build & stage SDK (`libdesk.a`, `libdui.a`, headers) + rootfs overlay (`PROJS_MODE=1`) |
 | `make install-sdk` | Stage `libdesk.a`, `libdui.a`, and `<desk/*.h>` / `<dui/*.h>` into `$(EWOKOS_SDK)` |
 | `make install-rootfs TARGET_DIR=...` | Install desktop overlay into any EwokOS rootfs directory |
 | `make verify` | Run C unit tests + font/QEMU/collision checks + Rust GUI tests + AArch64 cross-build |

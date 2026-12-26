@@ -1,6 +1,6 @@
 # EwokOS Desktop — Multi-Board Architecture (`boards/`)
 
-Each hardware platform supported by `desktop` (`ewokos/projects/desktop`) is declared as a self-contained directory under `boards/<board>/`.
+Each hardware platform supported by `desktop` (`ewokos/projects/nshdesk`) is declared as a self-contained directory under `boards/<board>/`.
 
 ## Selecting a Board
 

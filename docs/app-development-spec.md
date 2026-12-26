@@ -5,7 +5,7 @@
 > **核心设计原则**
 > 1. **统一 `package.json`，彻底废除 `nsh.json`**：无论纯 App、纯 Widget、纯 Service、纯 Skill 还是完整多实体产品，都只有根目录唯一的 `package.json`（扩展元数据统一位于 `"ewok"` 命名空间下），天然兼容 npm / Verdaccio / GitHub Packages 远程发布与安装。
 > 2. **磁盘按产品聚合，运行时全局扁平**：源码与安装包按产品包聚合组织；系统扫描器将其中的 `entities[]` 拍平注册为全局唯一实体（`os.app.*`、`os.widget.*`、`os.service.*`、`os.skill.*`），彼此独立按需加载。
-> 3. **与上游 `nsh` 升级完全解耦**：`desktop`（`ewokos/projects/desktop`）在自有适配层（`nsh/runtime` 与 `nsh/precompile`）内完成 `package.json` 解析，并向 `../nsh` 传递内存态 `Bundle` / `Capabilities` / `MainWindowOptions` 对象，绝不依赖 `nsh` 内置的 `nsh.json` 读取器。未来升级 `../nsh` 不会破坏 `package.json`。
+> 3. **与上游 `nsh` 升级完全解耦**：`desktop`（`ewokos/projects/nshdesk`）在自有适配层（`nsh/runtime` 与 `nsh/precompile`）内完成 `package.json` 解析，并向 `../nsh` 传递内存态 `Bundle` / `Capabilities` / `MainWindowOptions` 对象，绝不依赖 `nsh` 内置的 `nsh.json` 读取器。未来升级 `../nsh` 不会破坏 `package.json`。
 > 4. **零运行时性能回退**：所有包在构建期通过 `nsh-precompile` 预编译为 QuickJS 字节码包 `bundle.nshb`；包内与共享模块使用真实文件系统相对路径，在 QuickJS 与宿主构建器中零额外拷贝、零额外进程开销。
 
 ---

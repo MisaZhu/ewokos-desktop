@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot the EwokOS `desktop` (ewokos/projects/desktop) stack in QEMU (aarch64, HVF on macOS).
+# Boot the EwokOS `desktop` (ewokos/projects/nshdesk) stack in QEMU (aarch64, HVF on macOS).
 # Uses only desktop artefacts: build/deploy/root_aarch64-desk.img =
 # original EwokOS rootfs + our overlay (/etc/init0.rd, /etc/display.json,
 # /etc/desk.json, /drivers/deskd, /drivers/xdeskd, /sbin/deskhold,

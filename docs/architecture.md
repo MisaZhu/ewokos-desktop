@@ -1,6 +1,6 @@
 # Architecture
 
-`desktop` (`ewokos/projects/desktop`) provides the complete native desktop stack for EwokOS (AArch64): the compositor (`deskd`), multi-stream audio mixer (`audiod`), zero-copy X compatibility bridge (`xdeskd`), native Subsurface media/3D engines, the unified on-device NSH multi-app runtime (`/bin/nsh`), and all desktop applications.
+`desktop` (`ewokos/projects/nshdesk`) provides the complete native desktop stack for EwokOS (AArch64): the compositor (`deskd`), multi-stream audio mixer (`audiod`), zero-copy X compatibility bridge (`xdeskd`), native Subsurface media/3D engines, the unified on-device NSH multi-app runtime (`/bin/nsh`), and all desktop applications.
 
 ## 1. System Layers
 

@@ -1,6 +1,6 @@
 # EwokOS 原生 C 应用开发指南（`libdesk` + `libdui` + Desk Protocol）
 
-本文档说明如何在 `desktop`（`ewokos/projects/desktop`）仓库中开发、交叉编译、注册并部署纯 C11/GNU11 原生 AArch64 应用。
+本文档说明如何在 `desktop`（`ewokos/projects/nshdesk`）仓库中开发、交叉编译、注册并部署纯 C11/GNU11 原生 AArch64 应用。
 
 ---
 

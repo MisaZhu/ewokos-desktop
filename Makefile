@@ -1,4 +1,4 @@
-# desktop (ewokos/projects/desktop) — Pure-EwokOS Native Desktop Stack:
+# desktop (ewokos/projects/nshdesk) — Pure-EwokOS Native Desktop Stack:
 #   libs/          Static libraries: protocol, libdesk, libdui (staged into $(SDK_DIR)/{lib,include})
 #   drivers/       IPC device drivers (/drivers/* -> /dev/*):
 #                    deskd      - Compositor & minimal WM (/drivers/deskd -> /dev/desk)
@@ -20,7 +20,7 @@
 #   usr/           Static /usr/* rootfs assets (system/{fonts,wallpapers,logo*.png}, media/*)
 #
 # Dual-mode build:
-#   1. EwokOS subproject mode (inside ewokos/projects/desktop, via `make projs desktop`):
+#   1. EwokOS subproject mode (inside ewokos/projects/nshdesk, via `make projs nshdesk`):
 #      Auto-detects `../make.inc`, inherits ARCH / HW / SDK_DIR / BSP_LFLAGS / toolchain,
 #      stages libdesk.a & libdui.a + headers into $(SDK_DIR), and installs the overlay
 #      into $(SDK_DIR)/rootfs without clobbering upstream /etc/init.rd or board drivers
@@ -34,7 +34,7 @@
 PROJECT_NAME    := desktop
 PROJS_ROOT_DIR  ?= ..
 
-# Auto-detect EwokOS `projects/desktop` subproject mode when ../make.inc exists.
+# Auto-detect EwokOS `projects/nshdesk` subproject mode when ../make.inc exists.
 # Can also be forced explicitly via `make PROJS_MODE=1 PROJS_ROOT_DIR=/path/to/ewokos/projects`.
 ifeq ($(origin PROJS_MODE), undefined)
 ifneq ($(wildcard $(PROJS_ROOT_DIR)/make.inc),)
@@ -66,9 +66,10 @@ _SPACE          := $(_EMPTY) $(_EMPTY)
 _COMMA          := ,
 
 # ---------------------------------------------------------------------------
-# Subproject (ewokos/projects/desktop) vs. Standalone configuration
+# Subproject (ewokos/projects/nshdesk) vs. Standalone configuration
 # ---------------------------------------------------------------------------
 ifeq ($(PROJS_MODE),1)
+PROJECT_NAME    := nshdesk
 include $(PROJS_ROOT_DIR)/make.inc
 # system/platform/$(ARCH)/make.rule clears .DEFAULT_GOAL (dep-file hijack guard); restore ours.
 .DEFAULT_GOAL   := all
@@ -224,7 +225,7 @@ boards:
 	done
 
 # Default target:
-# - In EwokOS subproject mode (`make projs desktop`), build & stage into $(SDK_DIR) + $(SDK_DIR)/rootfs
+# - In EwokOS subproject mode (`make projs nshdesk`), build & stage into $(SDK_DIR) + $(SDK_DIR)/rootfs
 #   (and gracefully skip on non-aarch64 architectures so multi-arch `make projs` never breaks).
 # - In standalone mode, build host protocol objects as before.
 ifeq ($(PROJS_MODE),1)
