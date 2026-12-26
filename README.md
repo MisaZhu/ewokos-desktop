@@ -151,9 +151,12 @@ From any EwokOS machine directory (e.g. `porting.qemu/system` or `hardwares/rasp
 ```sh
 # Build & stage SDK libs (libdesk.a, libdui.a) + rootfs overlay without replacing /etc/init.rd
 make projs nshdesk
+make sd
 
 # Or make Desktop the default boot session (/etc/init0.rd + /etc/display.json)
-make projs nshdesk DESK_TAKEOVER_INIT=1
+# and also install board-specific drivers (e.g. dynamic-resolution fbdisplayd / raspix drivers)
+make projs nshdesk DESK_TAKEOVER_INIT=1 DESK_INSTALL_BOARD_DRIVERS=1
+make sd
 
 # Clean only nshdesk's objects, staged SDK libs, and staged rootfs entries
 make clean projs nshdesk
