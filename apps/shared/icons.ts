@@ -572,13 +572,13 @@ export function appIcon(name: string, label: string): string {
   );
 }
 
+/** Transparent-background monochrome EwokOS brand emblem (`asset:/system/logo-mark.png` -> `/usr/system/logo-mark.png`, tintable via `tintColor`). */
+export const EWOK_LOGO = "asset:/system/logo-mark.png";
+/** Original full-resolution EwokOS logo (`asset:/system/logo.png` -> `/usr/system/logo.png`, 1280×1280). */
+export const EWOK_LOGO_FULL = "asset:/system/logo.png";
+
 export const GLYPHS = {
-  // Original EwokOS Orbital Prism system emblem (hexagonal shield + geometric E core)
-  ewok: glyph(
-    `<polygon points="12,2.2 20.5,7.1 20.5,16.9 12,21.8 3.5,16.9 3.5,7.1" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round" fill="#ffffff" fill-opacity=".12"/>` +
-      `<path d="M8.4 8.3h7.4M8.4 12h5.2M8.4 15.7h7.4M8.4 8.3v7.4" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>` +
-      `<circle cx="16.2" cy="12" r="1.4" fill="#38BDF8"/>`,
-  ),
+  ewok: EWOK_LOGO,
   wifi: glyph(
     `<path d="M2.5 9a14 14 0 0 1 19 0M5.8 12.4a9.3 9.3 0 0 1 12.4 0M9 15.7a4.6 4.6 0 0 1 6 0" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="19" r="1.6" fill="#ffffff"/>`,
   ),
@@ -596,18 +596,7 @@ export const GLYPHS = {
 } as const;
 
 export const GLYPHS_GREEN = {
-  ewok: uri(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">` +
-      `<rect x="1" y="1" width="14" height="1" fill="#00FF41"/>` +
-      `<rect x="1" y="14" width="14" height="1" fill="#00FF41"/>` +
-      `<rect x="1" y="2" width="1" height="12" fill="#00FF41"/>` +
-      `<rect x="14" y="2" width="1" height="12" fill="#00FF41"/>` +
-      `<rect x="4" y="4" width="8" height="2" fill="#00FF41"/>` +
-      `<rect x="4" y="7" width="6" height="2" fill="#00FF41"/>` +
-      `<rect x="4" y="10" width="8" height="2" fill="#00FF41"/>` +
-      `<rect x="4" y="4" width="2" height="8" fill="#00FF41"/>` +
-      `</svg>`,
-  ),
+  ewok: EWOK_LOGO,
   wifi: uri(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">` +
       `<rect x="2" y="4" width="12" height="2" fill="#00FF41"/>` +
@@ -653,11 +642,7 @@ export const GLYPHS_GREEN = {
 } as const;
 
 export const GLYPHS_DARK = {
-  ewok: glyph(
-    `<polygon points="12,2.2 20.5,7.1 20.5,16.9 12,21.8 3.5,16.9 3.5,7.1" stroke="#1D1D1F" stroke-width="1.9" stroke-linejoin="round" fill="#1D1D1F" fill-opacity=".08"/>` +
-      `<path d="M8.4 8.3h7.4M8.4 12h5.2M8.4 15.7h7.4M8.4 8.3v7.4" stroke="#1D1D1F" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>` +
-      `<circle cx="16.2" cy="12" r="1.4" fill="#007AFF"/>`,
-  ),
+  ewok: EWOK_LOGO,
   wifi: glyph(
     `<path d="M2.5 9a14 14 0 0 1 19 0M5.8 12.4a9.3 9.3 0 0 1 12.4 0M9 15.7a4.6 4.6 0 0 1 6 0" stroke="#1D1D1F" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="19" r="1.6" fill="#1D1D1F"/>`,
   ),

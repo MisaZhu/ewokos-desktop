@@ -2,7 +2,7 @@
 
 Shared Native Shell pixel-GUI platform library for EwokOS.
 
-Used directly on-device by `nsh/runtime/` (`/bin/nsh`) and verified on the host by `make platform-test` (`tests/gui_pipeline.rs`). Core NSH workspace crates (`../ewokos-nsh`) are declared once in the root `Cargo.toml`.
+Used directly on-device by `nsh/runtime/` (`/bin/nsh`) and verified on the host by `make platform-test` (`tests/gui_pipeline.rs`). Core NSH workspace crates (`../nsh`) are declared once in the root `Cargo.toml`, with any local patches tracked under `patches/nsh/`.
 
 ## Modules
 

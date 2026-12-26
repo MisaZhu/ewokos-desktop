@@ -954,6 +954,34 @@ typedef struct {
 } desk_req_capture_frame_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_capture_frame_t) == 24, desk_req_capture_frame_size);
 
+/* DESK_REQ_CAPTURE_FRAME reply flags (v1.3) */
+#define DESK_CAPTURE_REP_UNCHANGED       (1u << 0) /* framebuffer unchanged since caller's last capture */
+#define DESK_CAPTURE_REP_HAS_DIRTY_TILES (1u << 1) /* bits 2..29 carry 64px tile bbox (tx0,ty0,tx1,ty1) */
+#define DESK_CAPTURE_REP_HAS_COPYRECT    (1u << 30) /* SHM trailer at stride*height holds desk_capture_copyrect_t */
+#define DESK_CAPTURE_DIRTY_PACK(tx0, ty0, tx1, ty1) \
+    (DESK_CAPTURE_REP_HAS_DIRTY_TILES | \
+     (((uint32_t)(tx0) & 0x7Fu) << 2)  | \
+     (((uint32_t)(ty0) & 0x7Fu) << 9)  | \
+     (((uint32_t)(tx1) & 0x7Fu) << 16) | \
+     (((uint32_t)(ty1) & 0x7Fu) << 23))
+#define DESK_CAPTURE_DIRTY_TX0(f) (((f) >> 2)  & 0x7Fu)
+#define DESK_CAPTURE_DIRTY_TY0(f) (((f) >> 9)  & 0x7Fu)
+#define DESK_CAPTURE_DIRTY_TX1(f) (((f) >> 16) & 0x7Fu)
+#define DESK_CAPTURE_DIRTY_TY1(f) (((f) >> 23) & 0x7Fu)
+
+#define DESK_CAPTURE_COPYRECT_MAGIC      0x43505254u /* "CPRT" */
+
+typedef struct {
+    uint32_t magic;         /* DESK_CAPTURE_COPYRECT_MAGIC */
+    uint16_t src_x;
+    uint16_t src_y;
+    uint16_t dst_x;
+    uint16_t dst_y;
+    uint16_t w;
+    uint16_t h;
+} desk_capture_copyrect_t;
+DESK_STATIC_ASSERT(sizeof(desk_capture_copyrect_t) == 16, desk_capture_copyrect_size);
+
 typedef struct {
     int32_t  shm_id;        /* caller attaches via shmat(), detaches via shmdt() */
     uint32_t width;

@@ -1,16 +1,16 @@
 #!/bin/bash
-# Optional media staging: copies MP3 tracks and transcodes sample MP4 clips
-# into MJPEG + PCM AVI under build/media/ (cached), then stages them into
+# Media staging: copies built-in sample audio/video from usr/media/
+# plus any optional extra MP3/AVI files from MEDIA_SRC / build/media/ into
 # <overlay>/usr/media/{audio,video}/.
 #
-# Set MEDIA_SRC=/path/to/your/media/dir to bundle sample audio/video files.
-# If MEDIA_SRC is unset or missing, staging succeeds with 0 bundled samples
-# (the Music and Video apps still launch cleanly).
+# Set MEDIA_SRC=/path/to/your/media/dir to bundle additional audio/video files.
 set -euo pipefail
 
 DEST="${1:?usage: stage-media.sh <overlay/usr/media>}"
 MEDIA_SRC="${MEDIA_SRC:-}"
-CACHE_DIR="$(cd "$(dirname "$0")/.." && pwd)/build/media"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUNDLED_DIR="$REPO_ROOT/usr/media"
+CACHE_DIR="$REPO_ROOT/build/media"
 
 mkdir -p "$CACHE_DIR/audio" "$CACHE_DIR/video" "$DEST/audio" "$DEST/video"
 
@@ -53,6 +53,8 @@ if [ -n "$MEDIA_SRC" ] && [ -d "$MEDIA_SRC" ]; then
   convert_vid "$MEDIA_SRC/bbb-1080p-60fps.mp4"  "02-BigBuckBunny-60fps.avi" 12 60  6
 fi
 
+cp -f "$BUNDLED_DIR"/audio/*.mp3 "$DEST/audio/" 2>/dev/null || true
+cp -f "$BUNDLED_DIR"/video/*.avi "$DEST/video/" 2>/dev/null || true
 cp -f "$CACHE_DIR"/audio/*.mp3 "$DEST/audio/" 2>/dev/null || true
 cp -f "$CACHE_DIR"/video/*.avi "$DEST/video/" 2>/dev/null || true
 

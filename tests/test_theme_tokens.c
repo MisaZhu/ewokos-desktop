@@ -188,8 +188,8 @@ int main(void) {
     dui_theme_load_default();
     CHECK(strcmp(dui_theme_name(), "macos-light") == 0);
 
-    /* 9. shipped themes parse on host from the repo tree (deploy/themes) */
-    setenv("DUI_THEME_DIR", "deploy", 1);
+    /* 9. shipped themes parse on host from the repo tree (etc/desk/themes) */
+    setenv("DUI_THEME_DIR", "etc/desk", 1);
     CHECK(dui_theme_load("macos-light") == true);
     CHECK(dui_theme_color("--titlebar-active-top") == 0xF03A3D45u);
     CHECK(dui_theme_px("--shell-dock-height") == 72);
@@ -295,7 +295,7 @@ int main(void) {
     CHECK(at.bg_window == 0x241E1032u);
 
     /* 14. Display output color filter tokens (ar-green + future red/blue/duotone) */
-    setenv("DUI_THEME_DIR", "deploy", 1);
+    setenv("DUI_THEME_DIR", "etc/desk", 1);
     CHECK(dui_theme_load("ar-green") == true);
     dui_theme_resolve_app_current(&at);
     CHECK(at.display_color_mode == 1u);

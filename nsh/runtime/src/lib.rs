@@ -12,8 +12,12 @@
 pub mod app_host;
 /// Safe FFI bindings to `libdesk`, `libdui`, and EwokOS VFS (`desk_bridge.c`).
 pub mod desk_ffi;
+/// Cross-process WebOS-aligned Entity State & Control Bridge (`/tmp/nsh-ctrl/`).
+pub mod entity_ctrl;
 /// Deep background process hibernation (state snapshot + tombstone store).
 pub mod hibernate;
+/// Unified HTTP/1.1 & HTTPS (wolfSSL) transport with proxy and chunked support.
+pub mod http_transport;
 /// Standard OS multi-language Input Source & IME framework.
 pub mod ime;
 /// Direct-to-shm `PaintedFrame` renderer via `libdui`.
@@ -167,6 +171,11 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
     let mut no_zygote = false;
     let mut self_test = false;
     let mut show_features = false;
+    let mut cmd_instances: Option<Option<String>> = None;
+    let mut cmd_state: Option<String> = None;
+    let mut cmd_control: Option<(String, String, Option<String>)> = None;
+    let mut target_widget_opt: Option<String> = None;
+    let mut expected_rev_opt: Option<u64> = None;
     let mut app_id_override: Option<String> = None;
     let mut restore_path: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
@@ -194,6 +203,41 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
                 show_features = true;
                 i += 1;
             }
+            "--instances" => {
+                let filter = if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 1;
+                    Some(args[i].clone())
+                } else {
+                    None
+                };
+                cmd_instances = Some(filter);
+                i += 1;
+            }
+            "--state" if i + 1 < args.len() => {
+                cmd_state = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--control" if i + 2 < args.len() => {
+                let target = args[i + 1].clone();
+                let action = args[i + 2].clone();
+                let payload = if i + 3 < args.len() && !args[i + 3].starts_with('-') {
+                    let p = args[i + 3].clone();
+                    i += 4;
+                    Some(p)
+                } else {
+                    i += 3;
+                    None
+                };
+                cmd_control = Some((target, action, payload));
+            }
+            "--target-widget" if i + 1 < args.len() => {
+                target_widget_opt = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--expected-revision" if i + 1 < args.len() => {
+                expected_rev_opt = args[i + 1].parse::<u64>().ok();
+                i += 2;
+            }
             "--app-id" | "-a" if i + 1 < args.len() => {
                 app_id_override = Some(args[i + 1].clone());
                 i += 2;
@@ -212,6 +256,67 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
             }
             _ => i += 1,
         }
+    }
+
+    if let Some(filter) = cmd_instances {
+        let list = entity_ctrl::list_instances(filter.as_deref(), None, None, None);
+        let out = serde_json::json!({ "ok": true, "instances": list });
+        println!("{}", out);
+        return 0;
+    }
+
+    if let Some(target) = cmd_state {
+        let is_inst = target.contains('#') || (target.starts_with('p') && target.contains(':'));
+        let res = if is_inst {
+            entity_ctrl::get_state(Some(&target), None, None, None)
+        } else {
+            entity_ctrl::get_state(None, Some(&target), None, None)
+        };
+        println!("{}", res);
+        return if res.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            0
+        } else {
+            1
+        };
+    }
+
+    if let Some((target, action, payload_str)) = cmd_control {
+        let payload = match payload_str {
+            Some(s) => match parse_cli_control_payload(&s) {
+                Ok(v) => v,
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": false, "error": format!("invalid payload: {err}") })
+                    );
+                    return 1;
+                }
+            },
+            None => serde_json::json!({}),
+        };
+        let is_inst = target.contains('#') || (target.starts_with('p') && target.contains(':'));
+        let mut req = serde_json::json!({
+            "action": action,
+            "payload": payload,
+        });
+        if is_inst {
+            req["instanceId"] = serde_json::json!(target);
+        } else {
+            req["entityId"] = serde_json::json!(target);
+        }
+        if let Some(tw) = target_widget_opt {
+            req["targetWidget"] = serde_json::json!(tw);
+        }
+        if let Some(er) = expected_rev_opt {
+            req["expectedRevision"] = serde_json::json!(er);
+        }
+        let res = entity_ctrl::send_control(&req, std::process::id(), 3000);
+        println!("{}", res);
+        return if res.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            0
+        } else {
+            1
+        };
     }
 
     if show_features {
@@ -307,8 +412,60 @@ pub extern "C" fn nsh_ewokos_main(argc: c_int, argv: *const *const c_char) -> c_
     0
 }
 
+fn parse_cli_control_payload(raw: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw.trim();
+    // EwokOS `/bin/shell` keeps literal single quotes on argv tokens.
+    let unwrapped = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(trimmed)
+        .trim();
+    if unwrapped.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    if unwrapped.starts_with('{') {
+        return serde_json::from_str::<serde_json::Value>(unwrapped)
+            .map_err(|e| e.to_string());
+    }
+    // Ergonomic `key=value&k2=v2` shorthand for EwokOS shell (zero quote escaping).
+    if unwrapped.contains('=') {
+        let mut map = serde_json::Map::new();
+        for pair in unwrapped.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.is_empty() {
+                    continue;
+                }
+                let val = if v == "true" {
+                    serde_json::Value::Bool(true)
+                } else if v == "false" {
+                    serde_json::Value::Bool(false)
+                } else if v == "null" {
+                    serde_json::Value::Null
+                } else if let Ok(n) = v.parse::<i64>() {
+                    serde_json::json!(n)
+                } else if let Ok(f) = v.parse::<f64>()
+                    && f.is_finite()
+                {
+                    serde_json::json!(f)
+                } else {
+                    serde_json::Value::String(v.to_string())
+                };
+                map.insert(k.to_string(), val);
+            }
+        }
+        if !map.is_empty() {
+            return Ok(serde_json::Value::Object(map));
+        }
+    }
+    serde_json::from_str::<serde_json::Value>(unwrapped).map_err(|e| e.to_string())
+}
+
 fn print_usage() {
     klog_line("usage: /bin/nsh [--zygote|--shell|--no-zygote] [--app-id <id>] <app-dir|file>");
+    klog_line("       /bin/nsh --instances [entityId] | --state <target>");
+    klog_line("       /bin/nsh --control <target> <action> [json] [--target-widget <w>] [--expected-revision <n>]");
     klog_line("       /bin/nsh --features | --self-test");
 }
 

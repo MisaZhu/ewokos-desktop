@@ -125,6 +125,9 @@ enum {
 
 /* Capture flags (v1.2: DESK_REQ_CAPTURE_FRAME). */
 #define DESK_CAPTURE_INCLUDE_CURSOR (1u << 0)
+/* v1.3: request optional 16-byte desk_capture_copyrect_t trailer at byte offset
+ * (stride * height) in the capture SHM when a window translated cleanly. */
+#define DESK_CAPTURE_WITH_COPYRECT  (1u << 1)
 
 /* Window visual transform easing & flags (v1.2: DESK_REQ_WIN_SET_TRANSFORM).
  * Visual transforms decouple presentation (animation, Expose, gesture drag,

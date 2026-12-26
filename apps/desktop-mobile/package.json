@@ -1,0 +1,67 @@
+{
+  "name": "@ewok/desktop-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "EwokOS touch-first mobile shell",
+  "entities": [
+    {
+      "id": "os.widget.StatusBar",
+      "type": "widget",
+      "name": "Mobile Status Bar",
+      "entry": "widgets/StatusBar.tsx"
+    },
+    {
+      "id": "os.widget.HomeScreen",
+      "type": "widget",
+      "name": "Home Screen",
+      "entry": "widgets/HomeScreen.tsx"
+    },
+    {
+      "id": "os.widget.ControlShade",
+      "type": "widget",
+      "name": "Control Shade",
+      "entry": "widgets/ControlShade.tsx"
+    },
+    {
+      "id": "os.widget.RecentsOverlay",
+      "type": "widget",
+      "name": "Recents Overlay",
+      "entry": "widgets/RecentsOverlay.tsx"
+    },
+    {
+      "id": "os.widget.AssistiveButton",
+      "type": "widget",
+      "name": "Assistive Button",
+      "entry": "widgets/AssistiveButton.tsx"
+    },
+    {
+      "id": "os.app.DesktopMobile",
+      "type": "app",
+      "shortId": "desktop-mobile",
+      "name": "EwokOS Mobile",
+      "role": "shell",
+      "entry": "app/App.tsx",
+      "icon": "ewok",
+      "category": "system",
+      "formFactors": ["mobile", "tablet"],
+      "orientation": "any",
+      "launchMode": "singleInstance",
+      "window": {
+        "title": "EwokOS Mobile"
+      },
+      "capabilities": {
+        "windows": {
+          "overlay": true,
+          "levels": ["normal", "floating", "aboveDock", "desktopIcon", "screenSaver"]
+        },
+        "host": ["ewok.*"]
+      }
+    },
+    {
+      "id": "os.skill.DesktopMobile",
+      "type": "skill",
+      "name": "Desktop Mobile Skill",
+      "entry": "skill/SKILL.md"
+    }
+  ]
+}

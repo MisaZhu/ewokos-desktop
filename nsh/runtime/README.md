@@ -15,7 +15,7 @@
 |---|---|
 | `src/lib.rs` | C entry (`nsh_ewokos_main`), CLI flags (`--daemon`, `--standalone`, `--app-id`, `--self-test`), daemon delegation |
 | `src/app_host.rs` | `MultiAppRuntime` + `AppInstance`: cooperative event loop, HID keymap, popup grab/dismiss, `/tmp/nsh.queue` IPC, broadcast events |
-| `src/tsx_loader.rs` | `nsh.json` manifest & capability parser, recursive `.tsx`/`.ts` `oxc` compiler + `/tmp/nsh-cache/` mtime cache |
+| `src/tsx_loader.rs` | `package.json` v1 package/entity manifest & capability parser (`app`/`widget`/`service`/`skill`), recursive `.tsx`/`.ts` `oxc` compiler + `/tmp/nsh-cache/` mtime cache |
 | `src/services.rs` | In-process `ewok.*` services (`fs.*`, `wm.*`, `display.info`, `gpu.info`, `window.background`, `subsurface.*`, `settings.broadcast`, `sys.launch`) |
 | `src/surface_mgr.rs` | `DeskSurfaceSlot`: `deskd` shm surface & window lifecycle, resize, `FRAME_DONE` pacing, cached bilinear wallpapers |
 | `src/renderer.rs` | Direct-to-shm `PaintedFrame` renderer via `libdui` |

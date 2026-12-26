@@ -444,7 +444,7 @@ impl Default for EwokTextEngine {
 impl EwokTextEngine {
     /// Creates a text engine, optionally loading a TrueType/OpenType font file.
     /// When `font_path` is `None`, auto-discovers `SarasaMonoSC-Regular.ttf`
-    /// from common local `ewokos-desktop` locations if present.
+    /// from common local `desktop` locations if present.
     pub fn new(font_path: Option<&Path>) -> Self {
         let candidate = font_path
             .map(PathBuf::from)
@@ -487,9 +487,9 @@ impl EwokTextEngine {
             .parent()
             .and_then(|p| p.parent())
         {
-            candidates.push(repo_root.join("deploy/assets/fonts/SarasaMonoSC-Regular.ttf"));
+            candidates.push(repo_root.join("usr/system/fonts/SarasaMonoSC-Regular.ttf"));
         }
-        candidates.push(PathBuf::from("deploy/assets/fonts/SarasaMonoSC-Regular.ttf"));
+        candidates.push(PathBuf::from("usr/system/fonts/SarasaMonoSC-Regular.ttf"));
         candidates.into_iter().find(|p| p.is_file())
     }
 
@@ -1007,7 +1007,7 @@ mod tests {
     #[test]
     fn builtin_font_metrics_match_dynamic_sfnt_parse() {
         let font_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/assets/fonts/SarasaMonoSC-Regular.ttf");
+            .join("../../usr/system/fonts/SarasaMonoSC-Regular.ttf");
         if !font_path.is_file() {
             return;
         }

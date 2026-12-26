@@ -1,6 +1,6 @@
 # Architecture
 
-`ewokos-desktop` provides the complete native desktop stack for EwokOS (AArch64): the compositor (`deskd`), multi-stream audio mixer (`audiod`), zero-copy X compatibility bridge (`xdeskd`), native Subsurface media/3D engines, the unified on-device NSH multi-app runtime (`/bin/nsh`), and all desktop applications.
+`desktop` (`ewokos/projects/desktop`) provides the complete native desktop stack for EwokOS (AArch64): the compositor (`deskd`), multi-stream audio mixer (`audiod`), zero-copy X compatibility bridge (`xdeskd`), native Subsurface media/3D engines, the unified on-device NSH multi-app runtime (`/bin/nsh`), and all desktop applications.
 
 ## 1. System Layers
 
@@ -17,36 +17,43 @@
 ## 2. Directory Layout
 
 ```text
-apps/                 7 pure-NSH TSX applications (deployed to /apps/<name>/); see apps/README.md
+drivers/              IPC device drivers (/drivers/* -> /dev/*)
+  deskd/              Compositor & minimal window manager (/drivers/deskd -> /dev/desk)
+  xdeskd/             Zero-copy /dev/x -> /dev/desk bridge (/drivers/xdeskd)
+  audiod/             CoreAudio-style multi-stream audio mixer (/drivers/audiod -> /dev/audio)
+  fbdisplayd/         QEMU virt framebuffer display driver (/drivers/virt/fbdisplayd)
+sbin/                 System daemons & boot supervisors (/sbin/*)
+  deskhold/           Boot-hold & nsh-zygote supervisor (/sbin/deskhold)
+  deskvncd/           Native RFB/VNC server (/sbin/deskvncd)
+  cpuboost/           Board CPU frequency boost helper (/sbin/cpuboost)
+bin/                  User CLI tools, media engines & compiler (/bin/*)
+  ewok/               Unified system control CLI (/bin/ewok)
+  media/              Native Subsurface engines: desk_audio.c, desk_video.c, desk_3d.c, ewok_pcm.h
+  taskmgr/            Native Task Manager (/bin/taskmgr)
+  tcc/                Tiny C Compiler (/bin/tcc + /bin/cc)
+libs/
+  protocol/           Desk Protocol headers (include/desk/*.h, single source of truth) & helpers
+  libdesk/            Client library for /dev/desk (connection, SHM surfaces, subsurfaces, windows, events)
+  libdui/             SDF drawing primitives, TrueType fonts, theme loader, NEON SIMD helpers
 nsh/
   platform/           nsh-platform-ewokos: shared pixel-GUI library & host GUI pipeline tests
   runtime/            nsh-ewokos-runtime: on-device /bin/nsh binary & ewok_abi/ (musl-to-EwokOS shim)
-native/
-  deskd/              Compositor & minimal window manager (/drivers/deskd -> /dev/desk)
-  audiod/             CoreAudio-style multi-stream audio mixer (/drivers/audiod -> /dev/audio)
-  xdeskd/             Zero-copy /dev/x -> /dev/desk bridge (/drivers/xdeskd)
-  media/              Native Subsurface engines: desk_audio.c, desk_video.c, desk_3d.c, ewok_pcm.h
-  taskmgr/            Native Task Manager (/bin/taskmgr; monitors both OS processes & in-process NSH apps)
-  deskhold/           Boot-hold helper (/bin/deskhold)
-libs/
-  protocol/           Desk Protocol v1.0 headers (include/desk/*.h, single source of truth) & helpers
-  libdesk/            Client library for /dev/desk (connection, SHM surfaces, subsurfaces, windows, events)
-  libdui/             SDF drawing primitives (rounded rects, strokes, shadows, gradients), TrueType fonts, theme loader
-deploy/
-  init0.rd            EwokOS boot manifest
-  *.json              Default desk, display, font, shell, and theme manifests
-  themes/             5 shipped themes (macos-dark, macos-light, apple-light, midnight-ocean, emerald-noir)
-  assets/             System TrueType font (fonts/) and default wallpaper (wallpapers/)
-scripts/              build-nsh-native.sh, run-qemu.sh, stage-media.sh, sync-image-apps.sh, check-fonts.py
-tests/                Host C unit tests (geometry, protocol, SDF drawing, theme tokens)
-docs/                 Architecture guide, Desk Protocol v1.0 specification, theme token reference
+  precompile/         Host TSX -> QuickJS bytecode (.nshb) precompiler
+apps/                 Pure-NSH TSX app packages (deployed to /apps/<name>/); see apps/README.md
+etc/                  Rootfs /etc/* config (init0.rd, desk.json, display.json, desk/*.json, desk/themes/)
+usr/                  Rootfs /usr/* assets (system/{fonts,wallpapers,logo*.png}, media/{audio,video})
+boards/               Pluggable board descriptors, firmware & overlays (virt, raspi-zero2w, ...)
+patches/              Version-controlled upstream patch stack (patches/nsh/*.patch)
+scripts/              build-nsh-native.sh, run-qemu.sh, stage-media.sh, sync-image-apps.sh, sync-nsh-patches.sh, check-fonts.py
+tests/                Host C unit tests (geometry, protocol, SDF drawing, theme tokens, deskd core, ewok CLI)
+docs/                 Architecture guide, Desk Protocol specification, CLI/app specs, theme token reference
 ```
 
-The Rust workspace lives in the root `Cargo.toml` (`members = ["nsh/platform", "nsh/runtime"]`), with NSH core crate dependencies centralized under `[workspace.dependencies]` (defaulting to `../ewokos-nsh/crates/*`).
+The Rust workspace lives in the root `Cargo.toml` (`members = ["nsh/platform", "nsh/runtime", "nsh/precompile"]`), with NSH core crate dependencies centralized under `[workspace.dependencies]` (defaulting to `../nsh/crates/*`). Any minimal local patches to upstream NSH live under `patches/nsh/` and are applied idempotently via `make nsh-patches` (`scripts/sync-nsh-patches.sh`).
 
 ## 3. Boot & Runtime Flow
 
-1. `/sbin/init` executes `/etc/init0.rd`, starting core drivers and mounting `/drivers/audiod` (`/dev/audio`), `/drivers/deskd` (`/dev/desk`), and `/drivers/xdeskd` (`/dev/x`), then launches `/bin/nsh --daemon --app-id desktop /apps/desktop` in the background and parks on `/bin/deskhold`.
+1. `/sbin/init` executes `/etc/init0.rd`, starting core drivers and mounting `/drivers/audiod` (`/dev/audio`), `/drivers/deskd` (`/dev/desk`), and `/drivers/xdeskd` (`/dev/x`), starts `/sbin/deskvncd`, and parks on `/sbin/deskhold`, which supervises `/bin/nsh --zygote` and the privileged desktop shell (`/bin/nsh --shell`).
 2. `/bin/nsh` connects to `/dev/desk`, loads the shared system font (`SarasaMonoSC-Regular.ttf`) once, compiles `/apps/desktop/*.tsx` via embedded `oxc` (caching output in `/tmp/nsh-cache/`), and renders the desktop wallpaper, MenuBar, and Dock.
 3. Launching an NSH app from the Dock, menu bar, or Finder is intercepted by `nsh/runtime/src/services.rs`, which spawns a new `AppInstance` in-process inside `/bin/nsh`. Launching a native binary (`/bin/taskmgr` or a legacy `/dev/x` app) spawns an independent process via `fork + proc_detach + execv`.
 4. Changing a theme or desktop preference in **System Settings** (`/apps/settings`) persists `/etc/desk/theme.json` and `/etc/desk/shell.json`, writes `/tmp/desk-theme.txt` so `deskd` immediately hot-reloads window chrome tokens and repaints all open windows, and broadcasts `ewok.settings.changed` via `ewok.settings.broadcast` to every running NSH app.
@@ -73,6 +80,6 @@ The Rust workspace lives in the root `Cargo.toml` (`members = ["nsh/platform", "
 
 ## 6. Extension Points
 
-- **Add an NSH app:** Create `apps/<name>/nsh.json` and `apps/<name>/App.tsx`, then run `make deploy-apps`.
+- **Add an NSH package:** Create `apps/<name>/package.json` with its `app`/`widget`/`service`/`skill` entities (see `docs/app-development-spec.md`), then run `make deploy-apps`.
 - **Add an `ewok.*` host service:** Register its name in `nsh/platform/src/services.rs` and implement its handler in `nsh/runtime/src/services.rs`.
 - **Add a system theme:** Drop a JSON file extending `macos-dark` or `macos-light` in `deploy/themes/<name>.json`, then run `make deploy-apps`.

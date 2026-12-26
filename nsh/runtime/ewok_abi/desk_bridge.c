@@ -7,6 +7,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,13 +17,26 @@
 #include <sys/mman.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef WOLFSSL_USER_SETTINGS
+#define WOLFSSL_USER_SETTINGS
+#endif
+#include <wolfssl/wolfcrypt/settings.h>
+#include <wolfssl/ssl.h>
 
 #include <ewoksys/klog.h>
 #include <ewoksys/proc.h>
+#include <ewoksys/proto.h>
+#include <ewoksys/sys.h>
+#include <ewoksys/syscall.h>
 #include <ewoksys/vdevice.h>
 #include <ewoksys/vfs.h>
+#include <procinfo.h>
+#include <sysinfo.h>
 #include <graph/graph_image.h>
 #include <jpeglib.h>
 
@@ -61,6 +75,42 @@ void ewok_zygote_wakeup(int32_t pid) {
     if (pid > 0) {
         proc_wakeup_by(pid, (ewokos_addr_t)0x5A59474Fu);
     }
+}
+
+/* Race-free IPC file publish on EwokOS ramfsd:
+ * Creates `path` with mode 0600, writes all bytes, closes the fd so vfsd
+ * drops `node->refs` to 0, and ONLY THEN flips mode to 0644 via chmod().
+ * Consumers ignore files without (st_mode & 0044) == 0044, guaranteeing they
+ * never unlink a ramfs inode while the writer still holds an open fd. */
+int32_t ewok_write_ready_file(const char* path, const uint8_t* data, size_t len) {
+    if (path == NULL || (data == NULL && len > 0))
+        return -1;
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0)
+        return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w <= 0) {
+            close(fd);
+            (void)unlink(path);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        (void)unlink(path);
+        return -1;
+    }
+    return chmod(path, 0644) == 0 ? 0 : -1;
+}
+
+int32_t ewok_pid_alive(int32_t pid) {
+    if (pid <= 0) return 0;
+    procinfo_t info;
+    if (proc_info(pid, &info) != 0) return 0;
+    if (info.state == UNUSED || info.state == ZOMBIE) return 0;
+    return 1;
 }
 
 /* ---- Desk Connection & Display ------------------------------------------- */
@@ -337,6 +387,59 @@ int32_t ewok_desk_surface_destroy(void* conn, void* surf_handle) {
     int32_t rc = desk_surface_destroy((desk_conn_t*)conn, &hnd->raw);
     free(hnd);
     return rc;
+}
+
+/* Copies the preserved vertical scroll band from the previously presented front
+ * buffer into the active back buffer using ARM64 NEON memcpy (or in-place
+ * non-overlapping row copy when single-buffered).
+ * dy > 0: scrolled down (content moves UP: dst[y] <- src[y + dy]).
+ * dy < 0: scrolled up (content moves DOWN: dst[y - dy] <- src[y]). */
+int32_t ewok_desk_surface_scroll_blit(void* surf_handle,
+                                      int32_t x, int32_t y, int32_t w, int32_t h,
+                                      int32_t dy) {
+    if (surf_handle == NULL || w <= 0 || h <= 0 || dy == 0) return -1;
+    ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)surf_handle;
+    desk_surface_t* s = &hnd->raw;
+    if (!s->used || s->pixels == NULL || s->stride < (uint32_t)s->width * 4u)
+        return -1;
+    if (x < 0 || y < 0 || x + w > (int32_t)s->width || y + h > (int32_t)s->height)
+        return -1;
+    int32_t abs_dy = dy > 0 ? dy : -dy;
+    if (abs_dy >= h)
+        return -1;
+
+    uint32_t stride_px = s->stride / 4u;
+    uint32_t* dst = (uint32_t*)s->pixels;
+    const uint32_t* src = (s->bufs[1] != NULL)
+        ? (const uint32_t*)s->bufs[s->draw_idx ^ 1u]
+        : (const uint32_t*)dst;
+    if (src == NULL)
+        return -1;
+
+    int32_t rows = h - abs_dy;
+    size_t row_bytes = (size_t)w * 4u;
+    if (src != dst) {
+        int32_t src_y0 = dy > 0 ? (y + dy) : y;
+        int32_t dst_y0 = dy > 0 ? y : (y - dy);
+        for (int32_t r = 0; r < rows; r++) {
+            const uint32_t* sr = src + (size_t)(src_y0 + r) * stride_px + (size_t)x;
+            uint32_t* dr = dst + (size_t)(dst_y0 + r) * stride_px + (size_t)x;
+            desk_simd_memcpy(dr, sr, row_bytes);
+        }
+    } else if (dy > 0) {
+        for (int32_t r = 0; r < rows; r++) {
+            const uint32_t* sr = src + (size_t)(y + dy + r) * stride_px + (size_t)x;
+            uint32_t* dr = dst + (size_t)(y + r) * stride_px + (size_t)x;
+            desk_simd_memcpy(dr, sr, row_bytes);
+        }
+    } else {
+        for (int32_t r = rows - 1; r >= 0; r--) {
+            const uint32_t* sr = src + (size_t)(y + r) * stride_px + (size_t)x;
+            uint32_t* dr = dst + (size_t)(y - dy + r) * stride_px + (size_t)x;
+            desk_simd_memcpy(dr, sr, row_bytes);
+        }
+    }
+    return 0;
 }
 
 /* ---- Windows ------------------------------------------------------------- */
@@ -1655,6 +1758,233 @@ int32_t ewok_dev_cmd(const char* dev_path, const char* cmd, char* out, uint32_t 
     return (int32_t)n;
 }
 
+/* ---- Native Hardware Snapshot & Audio Mixer Control --------------------- */
+
+#define EWOK_CTRL_SND_SET_VOLUME 0xF7
+#define EWOK_CTRL_SND_GET_VOLUME 0xF8
+#define EWOK_CTRL_AUDIOD_STREAMS 0xF9
+
+static void append_json_escaped(char* out, uint32_t cap, size_t* pos, const char* s) {
+    if (s == NULL) return;
+    while (*s != '\0' && *pos + 6 < cap) {
+        unsigned char c = (unsigned char)*s++;
+        if (c == '"' || c == '\\') {
+            out[(*pos)++] = '\\';
+            out[(*pos)++] = (char)c;
+        } else if (c == '\n') {
+            out[(*pos)++] = '\\';
+            out[(*pos)++] = 'n';
+        } else if (c == '\r') {
+            out[(*pos)++] = '\\';
+            out[(*pos)++] = 'r';
+        } else if (c == '\t') {
+            out[(*pos)++] = '\\';
+            out[(*pos)++] = 't';
+        } else if (c >= 0x20) {
+            out[(*pos)++] = (char)c;
+        }
+    }
+    if (*pos < cap) out[*pos] = '\0';
+}
+
+static void append_fmt(char* out, uint32_t cap, size_t* pos, const char* fmt, ...) {
+    if (*pos + 1 >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t rem = cap - 1 - *pos;
+        *pos += ((size_t)n < rem) ? (size_t)n : rem;
+    }
+}
+
+int32_t ewok_sys_hardware_json(char* out, uint32_t cap) {
+    if (out == NULL || cap < 256)
+        return -1;
+    out[0] = '\0';
+
+    sys_info_t info;
+    sys_state_t st;
+    memset(&info, 0, sizeof(info));
+    memset(&st, 0, sizeof(st));
+    sys_get_sys_info(&info);
+    syscall1(SYS_GET_SYS_STATE, (ewokos_addr_t)&st);
+
+    ewokos_addr_t kernel_span = info.allocable_phy_mem_base - info.phy_offset;
+    ewokos_addr_t core = st.kernel_ram ? st.kernel_ram : kernel_span;
+    ewokos_addr_t alloc_span = info.allocable_phy_mem_top - info.allocable_phy_mem_base;
+    ewokos_addr_t heap_ram = st.allocable_ram;
+    if (heap_ram == 0 || heap_ram > alloc_span)
+        heap_ram = alloc_span;
+    ewokos_addr_t managed = core + heap_ram;
+    ewokos_addr_t fw_reserved = (info.total_usable_mem_size > managed)
+        ? (info.total_usable_mem_size - managed) : 0;
+    ewokos_addr_t free_alloc = st.mem.free + st.free_1k;
+    ewokos_addr_t free_total = free_alloc + st.mem.kfree;
+    if (free_total > managed)
+        free_total = managed;
+    ewokos_addr_t used_total = managed - free_total;
+    ewokos_addr_t kmalloc_cap = info.kmalloc_size;
+    ewokos_addr_t kmalloc_used = (kmalloc_cap > st.mem.kfree) ? (kmalloc_cap - st.mem.kfree) : 0;
+
+    int32_t total_tasks = syscall0(SYS_GET_PROCS_NUM);
+    int32_t max_tasks = (info.max_task_num > 0) ? (int32_t)info.max_task_num : 4096;
+    int32_t got_procs = 0;
+    int32_t proc_count = 0;
+    procinfo_t* procs = NULL;
+    if (total_tasks > 0 && total_tasks <= max_tasks) {
+        procs = (procinfo_t*)malloc(sizeof(procinfo_t) * (size_t)total_tasks);
+        if (procs != NULL) {
+            int g = syscall2(SYS_GET_PROCS, (ewokos_addr_t)total_tasks, (ewokos_addr_t)procs);
+            if (g > 0) {
+                got_procs = g;
+                for (int i = 0; i < got_procs; i++) {
+                    if (procs[i].type == TASK_TYPE_PROC)
+                        proc_count++;
+                }
+            }
+        }
+    }
+
+    size_t pos = 0;
+    append_fmt(out, cap, &pos, "{\"machine\":\"");
+    append_json_escaped(out, cap, &pos, info.machine);
+    append_fmt(out, cap, &pos, "\",\"arch\":\"");
+    append_json_escaped(out, cap, &pos, info.arch);
+    append_fmt(out, cap, &pos,
+        "\",\"pageSizeKb\":%u,\"cores\":%u,\"uptimeSec\":%llu,\"svcTotal\":%u,"
+        "\"taskCount\":%d,\"procCount\":%d,\"coreBusy\":[",
+        (unsigned)(info.page_size / 1024u),
+        (unsigned)info.cores,
+        (unsigned long long)(st.kernel_usec / 1000000ULL),
+        (unsigned)st.svc_total,
+        (int)(got_procs > 0 ? got_procs : (total_tasks > 0 ? total_tasks : 0)),
+        (int)proc_count);
+
+    uint32_t cores = info.cores;
+    if (cores > MAX_CORE_NUM) cores = MAX_CORE_NUM;
+    for (uint32_t i = 0; i < cores; i++) {
+        uint32_t busy = info.core_procs[i] / 10000u + info.core_kernels[i] / 10000u;
+        if (busy > 100u) busy = 100u;
+        append_fmt(out, cap, &pos, "%s%u", i ? "," : "", (unsigned)busy);
+    }
+
+    append_fmt(out, cap, &pos,
+        "],\"mem\":{\"phyTotal\":%llu,\"usable\":%llu,\"managed\":%llu,\"used\":%llu,"
+        "\"free\":%llu,\"kernelCore\":%llu,\"shm\":%llu,\"dmaUsed\":%llu,"
+        "\"firmware\":%llu,\"kmallocUsed\":%llu,\"kmallocCap\":%llu},"
+        "\"mmio\":{\"phyBase\":\"0x%08llx\",\"size\":%u},\"devices\":{",
+        (unsigned long long)info.total_phy_mem_size,
+        (unsigned long long)info.total_usable_mem_size,
+        (unsigned long long)managed,
+        (unsigned long long)used_total,
+        (unsigned long long)free_total,
+        (unsigned long long)core,
+        (unsigned long long)st.mem.shared,
+        (unsigned long long)st.dma_used,
+        (unsigned long long)fw_reserved,
+        (unsigned long long)kmalloc_used,
+        (unsigned long long)kmalloc_cap,
+        (unsigned long long)info.mmio.phy_base,
+        (unsigned)info.mmio.size);
+
+    static const struct {
+        const char* key;
+        const char* path;
+    } kDevs[] = {
+        { "cpu",    "/dev/cpu" },
+        { "disp0",  "/dev/disp0" },
+        { "g2d0",   "/dev/g2d0" },
+        { "sound0", "/dev/sound0" },
+        { "audio",  "/dev/audio" },
+        { "wl0",    "/dev/wl0" },
+        { "eth0",   "/dev/eth0" },
+        { "net0",   "/dev/net0" },
+        { "bt0",    "/dev/bt0" },
+        { "keyb0",  "/dev/keyb0" },
+        { "keyb1",  "/dev/keyb1" },
+        { "mouse0", "/dev/mouse0" },
+        { "mouse1", "/dev/mouse1" },
+        { "touch0", "/dev/touch0" },
+        { "hid0",   "/dev/hid0" },
+        { "vkeyb",  "/dev/vkeyb" },
+        { "desk",   "/dev/desk" },
+    };
+
+    for (size_t d = 0; d < sizeof(kDevs) / sizeof(kDevs[0]); d++) {
+        int pid = dev_get_pid(kDevs[d].path);
+        const char* drv = "";
+        char cmd_buf[PROC_INFO_MAX_CMD_LEN];
+        cmd_buf[0] = '\0';
+        if (pid > 0 && procs != NULL) {
+            for (int i = 0; i < got_procs; i++) {
+                if (procs[i].pid == pid) {
+                    strncpy(cmd_buf, procs[i].cmd, sizeof(cmd_buf) - 1);
+                    cmd_buf[sizeof(cmd_buf) - 1] = '\0';
+                    char* sp = strchr(cmd_buf, ' ');
+                    if (sp != NULL) *sp = '\0';
+                    drv = cmd_buf;
+                    break;
+                }
+            }
+        }
+        append_fmt(out, cap, &pos,
+            "%s\"%s\":{\"path\":\"%s\",\"present\":%s,\"pid\":%d,\"driver\":\"",
+            d ? "," : "",
+            kDevs[d].key,
+            kDevs[d].path,
+            pid > 0 ? "true" : "false",
+            pid > 0 ? pid : 0);
+        append_json_escaped(out, cap, &pos, drv);
+        append_fmt(out, cap, &pos, "\"}");
+    }
+
+    append_fmt(out, cap, &pos, "}}");
+    if (procs != NULL)
+        free(procs);
+    return (int32_t)pos;
+}
+
+int32_t ewok_audio_query(int32_t* out_vol, int32_t* out_streams) {
+    if (out_vol != NULL) *out_vol = -1;
+    if (out_streams != NULL) *out_streams = 0;
+    if (!ewok_dev_exists("/dev/audio"))
+        return -1;
+    proto_t in, ret;
+    PF->init(&in);
+    PF->init(&ret);
+    int rc = dev_cntl("/dev/audio", EWOK_CTRL_SND_GET_VOLUME, &in, &ret);
+    if (rc == 0 && out_vol != NULL)
+        *out_vol = proto_read_int(&ret);
+    PF->clear(&in);
+    PF->clear(&ret);
+
+    PF->init(&in);
+    PF->init(&ret);
+    int rc2 = dev_cntl("/dev/audio", EWOK_CTRL_AUDIOD_STREAMS, &in, &ret);
+    if (rc2 == 0 && out_streams != NULL)
+        *out_streams = proto_read_int(&ret);
+    PF->clear(&in);
+    PF->clear(&ret);
+    return (rc == 0) ? 0 : -2;
+}
+
+int32_t ewok_audio_set_volume(int32_t vol) {
+    if (!ewok_dev_exists("/dev/audio"))
+        return -1;
+    if (vol < 0) vol = 0;
+    if (vol > 100) vol = 100;
+    proto_t in, ret;
+    PF->init(&in)->addi(&in, vol);
+    PF->init(&ret);
+    int rc = dev_cntl("/dev/audio", EWOK_CTRL_SND_SET_VOLUME, &in, &ret);
+    int res = (rc == 0) ? proto_read_int(&ret) : -2;
+    PF->clear(&in);
+    PF->clear(&ret);
+    return res;
+}
+
 static int resolve_ipv4(const char* host, struct in_addr* out_addr) {
     if (host == NULL || host[0] == '\0' || out_addr == NULL)
         return -1;
@@ -1669,7 +1999,7 @@ static int resolve_ipv4(const char* host, struct in_addr* out_addr) {
 
 static void apply_sock_timeouts(int fd, int32_t timeout_ms) {
     if (timeout_ms < 200) timeout_ms = 200;
-    if (timeout_ms > 15000) timeout_ms = 15000;
+    if (timeout_ms > 120000) timeout_ms = 120000;
     struct timeval tv;
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
@@ -1895,4 +2225,350 @@ int32_t ewok_tcp_recv(int32_t fd, uint8_t* out, uint32_t cap) {
 void ewok_tcp_close(int32_t fd) {
     if (fd >= 0)
         close(fd);
+}
+
+/* ---- Native TLS (wolfSSL) over connected TCP sockets --------------------- */
+
+#define EWOK_TLS_MAX_SLOTS 16
+
+typedef struct {
+    bool         in_use;
+    int          fd;
+    WOLFSSL_CTX* ctx;
+    WOLFSSL*     ssl;
+} ewok_tls_slot_t;
+
+static ewok_tls_slot_t g_tls_slots[EWOK_TLS_MAX_SLOTS];
+static bool g_wolfssl_inited = false;
+
+static int ewok_tls_recv_cb(WOLFSSL* ssl, char* buf, int sz, void* ctx) {
+    (void)ssl;
+    int fd = *(int*)ctx;
+    if (sz <= 0)
+        return WOLFSSL_CBIO_ERR_WANT_READ;
+    errno = 0;
+    int ret = (int)recv(fd, buf, (size_t)sz, 0);
+    if (ret > 0)
+        return ret;
+    if (ret == 0)
+        return WOLFSSL_CBIO_ERR_CONN_CLOSE;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return WOLFSSL_CBIO_ERR_WANT_READ;
+    return WOLFSSL_CBIO_ERR_GENERAL;
+}
+
+static int ewok_tls_send_cb(WOLFSSL* ssl, char* buf, int sz, void* ctx) {
+    (void)ssl;
+    int fd = *(int*)ctx;
+    if (sz <= 0)
+        return 0;
+    errno = 0;
+    int ret = (int)send(fd, buf, (size_t)sz, 0);
+    if (ret > 0)
+        return ret;
+    if (ret == 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return WOLFSSL_CBIO_ERR_WANT_WRITE;
+    return WOLFSSL_CBIO_ERR_GENERAL;
+}
+
+/* Wraps an already-connected blocking TCP fd with TLS + SNI.
+ * On success returns handle 1..=EWOK_TLS_MAX_SLOTS (ownership of fd transfers
+ * to the TLS slot). On failure returns < 0 and leaves fd open for caller. */
+int32_t ewok_tls_wrap(int32_t fd, const char* sni_host) {
+    if (fd < 0)
+        return -1;
+    if (!g_wolfssl_inited) {
+        if (wolfSSL_Init() != WOLFSSL_SUCCESS)
+            return -2;
+        g_wolfssl_inited = true;
+    }
+
+    int slot_idx = -1;
+    for (int i = 0; i < EWOK_TLS_MAX_SLOTS; i++) {
+        if (!g_tls_slots[i].in_use) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0)
+        return -3;
+
+    WOLFSSL_CTX* ctx = wolfSSL_CTX_new(wolfSSLv23_client_method());
+    if (ctx == NULL)
+        return -4;
+    wolfSSL_CTX_SetIORecv(ctx, ewok_tls_recv_cb);
+    wolfSSL_CTX_SetIOSend(ctx, ewok_tls_send_cb);
+    wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, NULL);
+
+    WOLFSSL* ssl = wolfSSL_new(ctx);
+    if (ssl == NULL) {
+        wolfSSL_CTX_free(ctx);
+        return -5;
+    }
+
+    ewok_tls_slot_t* slot = &g_tls_slots[slot_idx];
+    slot->fd = fd;
+    slot->ctx = ctx;
+    slot->ssl = ssl;
+
+    wolfSSL_SSLSetIORecv(ssl, ewok_tls_recv_cb);
+    wolfSSL_SSLSetIOSend(ssl, ewok_tls_send_cb);
+    wolfSSL_SetIOReadCtx(ssl, &slot->fd);
+    wolfSSL_SetIOWriteCtx(ssl, &slot->fd);
+
+    if (sni_host != NULL && sni_host[0] != '\0') {
+        size_t slen = strlen(sni_host);
+        if (slen <= 255) {
+            (void)wolfSSL_UseSNI(ssl, WOLFSSL_SNI_HOST_NAME, sni_host, (unsigned short)slen);
+        }
+    }
+
+    int ret = wolfSSL_connect(ssl);
+    if (ret != WOLFSSL_SUCCESS) {
+        int err = wolfSSL_get_error(ssl, ret);
+        klog("nsh tls: wolfSSL_connect failed (ret=%d err=%d host=%s)\n",
+             ret, err, sni_host ? sni_host : "");
+        wolfSSL_free(ssl);
+        wolfSSL_CTX_free(ctx);
+        memset(slot, 0, sizeof(*slot));
+        return -6;
+    }
+
+    slot->in_use = true;
+    return slot_idx + 1;
+}
+
+int32_t ewok_tls_set_nonblock(int32_t handle, int32_t enable) {
+    if (handle < 1 || handle > EWOK_TLS_MAX_SLOTS)
+        return -1;
+    ewok_tls_slot_t* slot = &g_tls_slots[handle - 1];
+    if (!slot->in_use || slot->fd < 0)
+        return -1;
+    return ewok_tcp_set_nonblock(slot->fd, enable);
+}
+
+int32_t ewok_tls_send(int32_t handle, const uint8_t* data, uint32_t len) {
+    if (handle < 1 || handle > EWOK_TLS_MAX_SLOTS || (data == NULL && len > 0))
+        return -1;
+    ewok_tls_slot_t* slot = &g_tls_slots[handle - 1];
+    if (!slot->in_use || slot->ssl == NULL)
+        return -1;
+    if (len == 0)
+        return 0;
+
+    uint32_t sent = 0;
+    int spins = 0;
+    while (sent < len) {
+        int n = wolfSSL_write(slot->ssl, data + sent, (int)(len - sent));
+        if (n > 0) {
+            sent += (uint32_t)n;
+            spins = 0;
+            continue;
+        }
+        int err = wolfSSL_get_error(slot->ssl, n);
+        if ((err == WOLFSSL_ERROR_WANT_WRITE || err == WOLFSSL_ERROR_WANT_READ) && spins < 200) {
+            spins++;
+            usleep(2000);
+            continue;
+        }
+        return -1;
+    }
+    return (int32_t)sent;
+}
+
+/* Returns >0 bytes read, 0 on EOF, -2 on WANT_READ/WANT_WRITE, -1 on error. */
+int32_t ewok_tls_recv(int32_t handle, uint8_t* out, uint32_t cap) {
+    if (handle < 1 || handle > EWOK_TLS_MAX_SLOTS || out == NULL || cap == 0)
+        return -1;
+    ewok_tls_slot_t* slot = &g_tls_slots[handle - 1];
+    if (!slot->in_use || slot->ssl == NULL)
+        return -1;
+
+    int n = wolfSSL_read(slot->ssl, out, (int)cap);
+    if (n > 0)
+        return (int32_t)n;
+    int err = wolfSSL_get_error(slot->ssl, n);
+    if (err == WOLFSSL_ERROR_WANT_READ || err == WOLFSSL_ERROR_WANT_WRITE)
+        return -2;
+    if (n == 0 && (err == 0 || err == WOLFSSL_ERROR_ZERO_RETURN))
+        return 0;
+    return -1;
+}
+
+void ewok_tls_close(int32_t handle) {
+    if (handle < 1 || handle > EWOK_TLS_MAX_SLOTS)
+        return;
+    ewok_tls_slot_t* slot = &g_tls_slots[handle - 1];
+    if (!slot->in_use)
+        return;
+    if (slot->ssl != NULL) {
+        wolfSSL_shutdown(slot->ssl);
+        wolfSSL_free(slot->ssl);
+    }
+    if (slot->ctx != NULL) {
+        wolfSSL_CTX_free(slot->ctx);
+    }
+    if (slot->fd >= 0) {
+        close(slot->fd);
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
+/* ---- Local Command Execution (/bin/shell -c <cmd>) ----------------------- */
+
+/* Runs `cmd` via `/bin/shell -c`, capturing merged stdout+stderr up to `out_cap - 1`
+ * bytes with a wall-clock timeout (`timeout_ms`). Zero heap allocations after fork(). */
+int32_t ewok_sys_exec(
+    const char* cmd,
+    const char* cwd,
+    int32_t timeout_ms,
+    char* out,
+    uint32_t out_cap,
+    int32_t* out_exit_code,
+    int32_t* out_timed_out,
+    int32_t* out_truncated
+) {
+    if (cmd == NULL || cmd[0] == '\0' || out == NULL || out_cap < 2)
+        return -1;
+    out[0] = '\0';
+    if (out_exit_code != NULL) *out_exit_code = -1;
+    if (out_timed_out != NULL) *out_timed_out = 0;
+    if (out_truncated != NULL) *out_truncated = 0;
+
+    if (timeout_ms < 200) timeout_ms = 200;
+    if (timeout_ms > 30000) timeout_ms = 30000;
+
+    char cmd_buf[4096];
+    char cwd_buf[512];
+    size_t clen = strlen(cmd);
+    if (clen >= sizeof(cmd_buf))
+        return -2;
+    memcpy(cmd_buf, cmd, clen + 1);
+
+    bool has_cwd = (cwd != NULL && cwd[0] != '\0');
+    if (has_cwd) {
+        size_t dlen = strlen(cwd);
+        if (dlen >= sizeof(cwd_buf))
+            return -2;
+        memcpy(cwd_buf, cwd, dlen + 1);
+    } else {
+        cwd_buf[0] = '\0';
+    }
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0)
+        return -3;
+
+    char* argv[4];
+    argv[0] = (char*)"/bin/shell";
+    argv[1] = (char*)"-c";
+    argv[2] = cmd_buf;
+    argv[3] = NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -4;
+    }
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        (void)dup2(pipefd[1], 1);
+        (void)dup2(pipefd[1], 2);
+        close(pipefd[1]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, 0);
+            if (devnull > 2) close(devnull);
+        }
+        if (has_cwd) {
+            (void)chdir(cwd_buf);
+        }
+        execv("/bin/shell", argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+    }
+
+    uint64_t deadline_us = ewok_time_us() + (uint64_t)timeout_ms * 1000u;
+    uint32_t total = 0;
+    uint32_t max_store = out_cap - 1;
+    bool child_exited = false;
+    bool pipe_eof = false;
+    int status = 0;
+    char scratch[1024];
+
+    while (!child_exited || !pipe_eof) {
+        bool made_progress = false;
+        if (!pipe_eof) {
+            for (int r = 0; r < 16; r++) {
+                errno = 0;
+                ssize_t n = read(pipefd[0], scratch, sizeof(scratch));
+                if (n > 0) {
+                    made_progress = true;
+                    if (total < max_store) {
+                        uint32_t room = max_store - total;
+                        uint32_t copy = ((uint32_t)n <= room) ? (uint32_t)n : room;
+                        memcpy(out + total, scratch, copy);
+                        total += copy;
+                        if ((uint32_t)n > room && out_truncated != NULL)
+                            *out_truncated = 1;
+                    } else if (out_truncated != NULL) {
+                        *out_truncated = 1;
+                    }
+                } else if (n == 0) {
+                    pipe_eof = true;
+                    break;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                    break;
+                } else {
+                    pipe_eof = true;
+                    break;
+                }
+            }
+        }
+
+        if (!child_exited) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid || w < 0) {
+                child_exited = true;
+                made_progress = true;
+            }
+        }
+
+        if (child_exited && pipe_eof)
+            break;
+
+        if (ewok_time_us() >= deadline_us) {
+            if (!child_exited) {
+                (void)kill(pid, SIGKILL);
+                (void)waitpid(pid, &status, 0);
+                child_exited = true;
+            }
+            if (out_timed_out != NULL)
+                *out_timed_out = 1;
+            break;
+        }
+
+        if (!made_progress) {
+            usleep(5000);
+        }
+    }
+
+    close(pipefd[0]);
+    out[total] = '\0';
+    if (out_exit_code != NULL) {
+        if (WIFEXITED(status))
+            *out_exit_code = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status))
+            *out_exit_code = 128 + WTERMSIG(status);
+        else
+            *out_exit_code = 0;
+    }
+    return (int32_t)total;
 }

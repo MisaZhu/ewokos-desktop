@@ -735,6 +735,14 @@ uintptr_t __musl_pthread_self(void) {
     return (uintptr_t)(intptr_t)pthread_self();
 }
 
+static uintptr_t g_ewok_main_stack_base = 0;
+static size_t    g_ewok_main_stack_size = 0;
+
+void ewok_set_main_stack_bounds(void* base, size_t size) {
+    g_ewok_main_stack_base = (uintptr_t)base;
+    g_ewok_main_stack_size = size;
+}
+
 int __musl_pthread_attr_init(void* attr) {
     if (attr != NULL) memset(attr, 0, 56);
     return 0;
@@ -744,13 +752,31 @@ int __musl_pthread_attr_destroy(void* attr) { (void)attr; return 0; }
 int __musl_pthread_attr_setstacksize(void* attr, size_t sz) { (void)attr; (void)sz; return 0; }
 int __musl_pthread_attr_getstacksize(const void* attr, size_t* sz) {
     (void)attr;
-    if (sz != NULL) *sz = 256u * 1024u;
+    int local = 0;
+    uintptr_t sp_approx = (uintptr_t)&local;
+    if (sz != NULL) {
+        if (g_ewok_main_stack_size != 0 &&
+            sp_approx >= g_ewok_main_stack_base &&
+            sp_approx < g_ewok_main_stack_base + g_ewok_main_stack_size) {
+            *sz = g_ewok_main_stack_size;
+        } else {
+            *sz = 256u * 1024u;
+        }
+    }
     return 0;
 }
 int __musl_pthread_attr_getstack(const void* attr, void** addr, size_t* sz) {
     (void)attr;
     int local = 0;
-    if (addr != NULL) *addr = (void*)(((uintptr_t)&local) & ~(uintptr_t)0x3FFFFu);
+    uintptr_t sp_approx = (uintptr_t)&local;
+    if (g_ewok_main_stack_size != 0 &&
+        sp_approx >= g_ewok_main_stack_base &&
+        sp_approx < g_ewok_main_stack_base + g_ewok_main_stack_size) {
+        if (addr != NULL) *addr = (void*)g_ewok_main_stack_base;
+        if (sz != NULL)   *sz   = g_ewok_main_stack_size;
+        return 0;
+    }
+    if (addr != NULL) *addr = (void*)(sp_approx & ~(uintptr_t)0x3FFFFu);
     if (sz != NULL) *sz = 256u * 1024u;
     return 0;
 }

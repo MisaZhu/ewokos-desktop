@@ -439,44 +439,11 @@ mount(App);
     );
 }
 
-/// Bundles an EwokOS app entry while exposing sibling `../shared/` as `./shared/`,
-/// matching `nsh/runtime/src/tsx_loader.rs` on-device module resolution.
+/// Bundles an EwokOS package entry directly on disk. All package modules use
+/// standard relative paths into `apps/shared/*` (`../../shared/*` or `../../../shared/*`).
 fn bundle_app_with_shared(entry: &std::path::Path) -> Result<String, nsh_bundler::BundleError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let app_dir = entry.parent().expect("entry has parent dir");
-    let shared_dir = app_dir.parent().map(|p| p.join("shared")).filter(|p| p.is_dir());
-
-    let (bundle_entry, tmp_stage) = if let Some(sdir) = shared_dir {
-        let stage = std::env::temp_dir().join(format!(
-            "nsh_gui_pipeline_stage_{}_{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&stage);
-        fn copy_dir_files(src: &std::path::Path, dst: &std::path::Path) {
-            std::fs::create_dir_all(dst).expect("create stage subdir");
-            for ent in std::fs::read_dir(src).expect("read src dir").flatten() {
-                let p = ent.path();
-                let out = dst.join(ent.file_name());
-                if p.is_dir() {
-                    copy_dir_files(&p, &out);
-                } else {
-                    std::fs::copy(&p, &out).expect("copy stage file");
-                }
-            }
-        }
-        copy_dir_files(app_dir, &stage);
-        copy_dir_files(&sdir, &stage.join("shared"));
-        let staged_entry = stage.join(entry.file_name().expect("entry has filename"));
-        (staged_entry, Some(stage))
-    } else {
-        (entry.to_path_buf(), None)
-    };
-
-    let res = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-        entry: bundle_entry,
+    nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: entry.to_path_buf(),
         minify: false,
         development: true,
         split: false,
@@ -489,17 +456,14 @@ fn bundle_app_with_shared(entry: &std::path::Path) -> Result<String, nsh_bundler
         asset_root_from: None,
         validate_output: true,
         extension: None,
-    });
-    if let Some(stage) = tmp_stage {
-        let _ = std::fs::remove_dir_all(&stage);
-    }
-    res.map(|b| b.code)
+    })
+    .map(|b| b.code)
 }
 
 #[test]
 fn hello_ewokos_fits_inside_1240x1100_viewport() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/hello/App.tsx");
+    let entry = manifest_dir.join("../../apps/hello/app/App.tsx");
     let built = bundle_app_with_shared(&entry).expect("bundle hello-ewokos");
 
     let viewport = Size::new(Points(1240.0), Points(1100.0));
@@ -617,7 +581,7 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/finder/App.tsx");
+    let entry = manifest_dir.join("../../apps/finder/app/App.tsx");
     let built = bundle_app_with_shared(&entry).expect("bundle finder");
 
     let host_channel = HostChannel::new();
@@ -817,8 +781,8 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
     use nsh_core::desktop::{DesktopCommand, WindowPosition};
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop/app/App.tsx");
 
     let viewport = Size::new(Points(1280.0), Points(800.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -1159,10 +1123,10 @@ fn subsurface_media_and_3d_apps_mount_and_paint() {
         .parent()
         .unwrap();
     let cases = [
-        ("apps/music/App.tsx", 980.0_f32, 680.0_f32),
-        ("apps/video/App.tsx", 1060.0_f32, 700.0_f32),
-        ("apps/studio3d/App.tsx", 1080.0_f32, 720.0_f32),
-        ("apps/settings/App.tsx", 860.0_f32, 580.0_f32),
+        ("apps/music/app/App.tsx", 980.0_f32, 680.0_f32),
+        ("apps/video/app/App.tsx", 1060.0_f32, 700.0_f32),
+        ("apps/studio3d/app/App.tsx", 1080.0_f32, 720.0_f32),
+        ("apps/settings/app/App.tsx", 860.0_f32, 580.0_f32),
     ];
     for (rel_path, w, h) in cases {
         let src_path = repo_root.join(rel_path);
@@ -1361,8 +1325,8 @@ mount(App);
 #[test]
 fn desktop_mobile_shell_mounts_and_renders_home_status_and_gesture_bar() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
 
     let viewport = Size::new(Points(420.0), Points(912.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -1403,9 +1367,9 @@ fn desktop_mobile_shell_mounts_and_renders_home_status_and_gesture_bar() {
         call.resolve(serde_json::json!({
             "ok": true,
             "apps": [
-                { "id": "com.ewokos.finder", "shortId": "finder", "name": "Finder", "role": "app", "path": "/apps/finder", "icon": "finder", "category": "utilities", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 10, "pinned": true, "accent": "#2563eb", "native": false },
-                { "id": "com.ewokos.music", "shortId": "music", "name": "Music", "role": "app", "path": "/apps/music", "icon": "music", "category": "media", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 20, "pinned": true, "accent": "#f43f5e", "native": false },
-                { "id": "com.ewokos.studio3d", "shortId": "studio3d", "name": "Studio 3D", "role": "app", "path": "/apps/studio3d", "icon": "studio3d", "category": "graphics", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 50, "pinned": false, "accent": "#06b6d4", "native": false }
+                { "id": "os.app.Finder", "shortId": "finder", "name": "Finder", "role": "app", "path": "/apps/finder", "icon": "finder", "category": "utilities", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 10, "pinned": true, "accent": "#2563eb", "native": false },
+                { "id": "os.app.Music", "shortId": "music", "name": "Music", "role": "app", "path": "/apps/music", "icon": "music", "category": "media", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 20, "pinned": true, "accent": "#f43f5e", "native": false },
+                { "id": "os.app.Studio3d", "shortId": "studio3d", "name": "Studio 3D", "role": "app", "path": "/apps/studio3d", "icon": "studio3d", "category": "graphics", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 50, "pinned": false, "accent": "#06b6d4", "native": false }
             ]
         }));
     });
@@ -1495,13 +1459,13 @@ fn responsive_apps_adapt_cleanly_across_iphone_air_ipad_and_pc() {
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let apps = [
-        ("hello", "../../apps/hello/App.tsx"),
-        ("finder", "../../apps/finder/App.tsx"),
-        ("settings", "../../apps/settings/App.tsx"),
-        ("studio3d", "../../apps/studio3d/App.tsx"),
-        ("music", "../../apps/music/App.tsx"),
-        ("video", "../../apps/video/App.tsx"),
-        ("prism", "../../apps/prism/App.tsx"),
+        ("hello", "../../apps/hello/app/App.tsx"),
+        ("finder", "../../apps/finder/app/App.tsx"),
+        ("settings", "../../apps/settings/app/App.tsx"),
+        ("studio3d", "../../apps/studio3d/app/App.tsx"),
+        ("music", "../../apps/music/app/App.tsx"),
+        ("video", "../../apps/video/app/App.tsx"),
+        ("prism", "../../apps/prism/app/App.tsx"),
     ];
     let viewports: &[(&str, u32, u32)] = &[
         ("iphone_air", 420, 856),
@@ -1695,8 +1659,8 @@ fn desktop_mobile_gestures_control_shade_and_recents_regressions() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
 
     let viewport = Size::new(Points(1376.0), Points(1032.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -1733,7 +1697,7 @@ fn desktop_mobile_gestures_control_shade_and_recents_regressions() {
         call.resolve(json!({
             "ok": true,
             "apps": [
-                { "id": "com.ewokos.settings", "shortId": "settings", "name": "Settings", "role": "app", "path": "/apps/settings", "icon": "settings", "category": "system", "formFactors": ["mobile", "tablet"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 10, "pinned": true, "accent": "#64748b", "native": false }
+                { "id": "os.app.Settings", "shortId": "settings", "name": "Settings", "role": "app", "path": "/apps/settings", "icon": "settings", "category": "system", "formFactors": ["mobile", "tablet"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 10, "pinned": true, "accent": "#64748b", "native": false }
             ]
         }));
     });
@@ -2170,8 +2134,8 @@ fn responsive_reads_nested_ewok_connected_display() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/hello/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/hello/App.tsx");
+    let entry = manifest_dir.join("../../apps/hello/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/hello/app/App.tsx");
 
     let viewport = Size::new(Points(420.0), Points(856.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2228,8 +2192,8 @@ fn settings_compact_ios_grouped_list_pushes_detail_and_navigates_back() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/settings/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/App.tsx");
+    let entry = manifest_dir.join("../../apps/settings/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/app/App.tsx");
 
     let viewport = Size::new(Points(420.0), Points(856.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2304,12 +2268,17 @@ fn settings_compact_ios_grouped_list_pushes_detail_and_navigates_back() {
         call.resolve(json!({ "ok": true, "available": false, "devices": [] }));
     });
 
-    let manifest_raw = std::fs::read_to_string(manifest_dir.join("../../apps/settings/nsh.json"))
-        .expect("read apps/settings/nsh.json");
+    let manifest_raw = std::fs::read_to_string(manifest_dir.join("../../apps/settings/package.json"))
+        .expect("read apps/settings/package.json");
     let manifest_json: serde_json::Value =
-        serde_json::from_str(&manifest_raw).expect("parse apps/settings/nsh.json");
+        serde_json::from_str(&manifest_raw).expect("parse apps/settings/package.json");
+    let settings_entity = manifest_json
+        .get("entities")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find(|e| e.get("type").and_then(|t| t.as_str()) == Some("app")))
+        .expect("settings app entity in package.json");
     let (caps, dropped) = nsh_core::access::Capabilities::from_json_lenient(
-        manifest_json.get("capabilities").expect("capabilities block"),
+        settings_entity.get("capabilities").expect("capabilities block"),
     )
     .expect("parse settings capabilities");
     assert!(dropped.is_empty(), "settings capabilities must have no dropped keys: {dropped:?}");
@@ -2439,7 +2408,7 @@ fn settings_compact_ios_grouped_list_pushes_detail_and_navigates_back() {
     };
     let about_texts = all_texts(&frame_about);
     assert!(
-        about_texts.iter().any(|s| s.contains("DEVICE INFORMATION"))
+        about_texts.iter().any(|s| s.contains("PROCESSOR & MEMORY") || s.contains("HARDWARE SUBSYSTEMS"))
             && about_texts.iter().any(|s| s.contains("EwokOS")),
         "tapping About must push About device information view; got {about_texts:?}"
     );
@@ -2451,8 +2420,8 @@ fn desktop_mobile_recents_ios_cards_tap_switch_and_swipe_up_dismiss() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
 
     let viewport = Size::new(Points(420.0), Points(912.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2838,8 +2807,8 @@ fn settings_wallpaper_click_preserves_scroll_offset_without_jumping() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/settings/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/App.tsx");
+    let entry = manifest_dir.join("../../apps/settings/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/app/App.tsx");
 
     let viewport = Size::new(Points(900.0), Points(680.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2985,8 +2954,8 @@ fn settings_ar_hud_display_color_wraps_and_fits_iphone_portrait() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/settings/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/App.tsx");
+    let entry = manifest_dir.join("../../apps/settings/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/app/App.tsx");
 
     let viewport = Size::new(Points(420.0), Points(912.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -3162,8 +3131,8 @@ fn settings_ar_hud_display_color_wraps_and_fits_iphone_portrait() {
 #[test]
 fn homescreen_uses_ios_horizontal_paging_and_dots_on_iphone_air_and_ipad_highres() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
 
     // 26 mock apps (6 pinned + 20 extra) so both iPhone Air (420x912) and
     // iPad high-res landscape (1376x1032) split cleanly across 2 horizontal pages.
@@ -3302,11 +3271,11 @@ fn terminal_app_mounts_spawns_writes_reads_and_routes_keys() {
     use serde_json::json;
 
     let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/terminal");
-    let app_entry = app_dir.join("App.tsx");
-    assert!(app_entry.is_file(), "apps/terminal/App.tsx must exist");
+    let app_entry = app_dir.join("app/App.tsx");
+    assert!(app_entry.is_file(), "apps/terminal/app/App.tsx must exist");
 
     let built = bundle_app_with_shared(&app_entry)
-        .expect("bundle apps/terminal/App.tsx");
+        .expect("bundle apps/terminal/app/App.tsx");
 
     let viewport = Size {
         width: Points(860.0),
@@ -3782,8 +3751,8 @@ fn virtual_keyboard_control_center_toggle_topmost_and_adaptive_layouts() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop/App.tsx");
-    let built_desk = bundle_app_with_shared(&entry).expect("bundle apps/desktop/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop/app/App.tsx");
+    let built_desk = bundle_app_with_shared(&entry).expect("bundle apps/desktop/app/App.tsx");
 
     let text_engine = EwokTextEngine::new(None);
     let viewport = Size::new(Points(1280.0), Points(800.0));
@@ -3831,12 +3800,17 @@ fn virtual_keyboard_control_center_toggle_topmost_and_adaptive_layouts() {
     host.handle("ewok.window.startMove", |call| call.resolve(json!({ "ok": true })));
     host.handle("ewok.settings.broadcast", |call| call.resolve(json!({ "ok": true })));
 
-    let manifest_raw = std::fs::read_to_string(manifest_dir.join("../../apps/desktop/nsh.json"))
-        .expect("read apps/desktop/nsh.json");
+    let manifest_raw = std::fs::read_to_string(manifest_dir.join("../../apps/desktop/package.json"))
+        .expect("read apps/desktop/package.json");
     let manifest_json: serde_json::Value =
-        serde_json::from_str(&manifest_raw).expect("parse apps/desktop/nsh.json");
+        serde_json::from_str(&manifest_raw).expect("parse apps/desktop/package.json");
+    let desktop_entity = manifest_json
+        .get("entities")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find(|e| e.get("type").and_then(|t| t.as_str()) == Some("app")))
+        .expect("desktop app entity in package.json");
     let (caps, dropped) = nsh_core::access::Capabilities::from_json_lenient(
-        manifest_json.get("capabilities").expect("capabilities block"),
+        desktop_entity.get("capabilities").expect("capabilities block"),
     )
     .expect("parse desktop capabilities");
     assert!(dropped.is_empty(), "desktop capabilities must have no dropped keys: {dropped:?}");
@@ -4135,4 +4109,679 @@ fn virtual_keyboard_control_center_toggle_topmost_and_adaptive_layouts() {
             "opening/closing keyboard must publish non-zero inset then reset to 0; got {insets:?}"
         );
     }
+}
+
+/// Test-side dynamic entity chunk loader matching `tsx_loader::load_embedded_entity_chunks`.
+fn build_test_embed_chunks(
+    apps_root: &std::path::Path,
+    host_id: &str,
+    host_type: &str,
+    chunk_id: &str,
+) -> Result<Vec<nsh_engine::Chunk>, String> {
+    let Some(raw_id) = nsh_core::js::extension_of_chunk(chunk_id) else {
+        return Err(format!("[load_error] unsupported dynamic chunk '{chunk_id}'"));
+    };
+    let (service_channel, entity_id) = match raw_id.strip_prefix("svc.") {
+        Some(sid) if !sid.is_empty() => (true, sid),
+        _ => (false, raw_id),
+    };
+    if entity_id == host_id {
+        return Err(format!("[cycle] circular embed forbidden: '{host_id}' cannot reference itself"));
+    }
+
+    let mut found: Option<(String, std::path::PathBuf, String, String)> = None;
+    let rd = std::fs::read_dir(apps_root).map_err(|e| format!("[load_error] {e}"))?;
+    let mut dirs: Vec<std::path::PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let Some(pkg_name) = dir.file_name().and_then(|n| n.to_str()) else { continue };
+        if pkg_name == "shared" || pkg_name.starts_with('.') { continue; }
+        let manifest_path = dir.join("package.json");
+        if !manifest_path.is_file() { continue; }
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else { continue };
+        let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let Some(entities) = pkg.get("entities").and_then(|v| v.as_array()) else { continue };
+        for ent in entities {
+            if ent.get("id").and_then(|v| v.as_str()) == Some(entity_id) {
+                found = Some((
+                    pkg_name.to_string(),
+                    dir.clone(),
+                    ent.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    ent.get("entry").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                ));
+                break;
+            }
+        }
+        if found.is_some() { break; }
+    }
+    let Some((pkg_name, pkg_dir, target_type, entry_rel)) = found else {
+        return Err(format!("[not_found] entity '{entity_id}' is not installed"));
+    };
+    if service_channel {
+        if target_type != "service" {
+            return Err(format!("[type_mismatch] entity '{entity_id}' has type '{target_type}', expected 'service'"));
+        }
+    } else {
+        if target_type != "widget" && target_type != "app" {
+            return Err(format!("[type_mismatch] entity '{entity_id}' has type '{target_type}' and cannot be embedded as UI"));
+        }
+        if host_type == "widget" && target_type == "app" {
+            return Err(format!("[policy_denied] nesting policy violation: widget '{host_id}' cannot embed app '{entity_id}'"));
+        }
+    }
+
+    fn collect(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut ents: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        ents.sort();
+        for p in ents {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with('.') || matches!(name, "node_modules" | "assets" | "skill") { continue; }
+            if p.is_dir() { collect(root, &p, out); continue; }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "tsx" | "ts" | "jsx" | "js") && !name.contains(".test.") {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    out.push((p.clone(), rel.to_string_lossy().replace('\\', "/")));
+                }
+            }
+        }
+    }
+    fn strip_ext(rel: &str) -> String {
+        for ext in [".tsx", ".ts", ".jsx", ".js"] {
+            if let Some(s) = rel.strip_suffix(ext) { return s.to_string(); }
+        }
+        rel.to_string()
+    }
+
+    let ui_sets: Vec<nsh_core::element::description::SetDescription> =
+        vec![nsh_base::registry().into()];
+    let mut chunks = Vec::new();
+    let shared_dir = apps_root.join("shared");
+    if shared_dir.is_dir() {
+        let mut sfiles = Vec::new();
+        collect(&shared_dir, &shared_dir, &mut sfiles);
+        for (abs, rel) in sfiles {
+            let src = std::fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+            let compiled = nsh_bundler::compile_module(&format!("../shared/{rel}"), &src, &ui_sets)
+                .map_err(|e| format!("compile shared {rel}: {e}"))?;
+            chunks.push(nsh_engine::Chunk::source(format!("__pkg/shared/{}", strip_ext(&rel)), compiled));
+        }
+    }
+    let mut pfiles = Vec::new();
+    collect(&pkg_dir, &pkg_dir, &mut pfiles);
+    for (abs, rel) in pfiles {
+        let src = std::fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+        let compiled = nsh_bundler::compile_module(&format!("__pkg/{pkg_name}/{rel}"), &src, &ui_sets)
+            .map_err(|e| format!("compile {pkg_name}/{rel}: {e}"))?;
+        chunks.push(nsh_engine::Chunk::source(format!("__pkg/{pkg_name}/{}", strip_ext(&rel)), compiled));
+    }
+    let entry_stem = strip_ext(&entry_rel.replace('\\', "/"));
+    let shim = format!(
+        "import * as __mod from \"../__pkg/{pkg_name}/{entry_stem}\";\n\
+         export const __ewokEntity = {{ id: {}, type: {}, pkg: {}, chunkPrefix: {} }};\n\
+         export default __mod;\n",
+        serde_json::to_string(entity_id).unwrap(),
+        serde_json::to_string(&target_type).unwrap(),
+        serde_json::to_string(&pkg_name).unwrap(),
+        serde_json::to_string(&format!("__pkg/{pkg_name}/")).unwrap(),
+    );
+    chunks.push(nsh_engine::Chunk::source(chunk_id.to_string(), shim));
+    Ok(chunks)
+}
+
+fn collect_all_texts(frame: &nsh_platform_ewokos::PaintedFrame) -> String {
+    let mut out = Vec::new();
+    for cmd in &frame.ops {
+        if let nsh_platform_ewokos::DrawCmd::Text { text, .. } = cmd {
+            out.push(text.as_ref());
+        }
+    }
+    out.join(" | ")
+}
+
+#[test]
+fn entity_embedding_hello_embeds_weather_standalone_and_enforces_nesting_and_cycles() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let apps_root = manifest_dir.join("../../apps");
+
+    // Helper that mounts a bundle with dynamic `<Widget>` / `<Application>` chunk loading.
+    let run_with_embed = |code: String, apps_dir: std::path::PathBuf, host_id: &str, host_type: &str| {
+        let viewport = Size::new(Points(1024.0), Points(700.0));
+        let text_engine = EwokTextEngine::default();
+        let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+
+        struct Bridge {
+            control: Option<nsh_engine::EngineControl>,
+            queued: Vec<Result<nsh_engine::Chunk, (String, String)>>,
+        }
+        let bridge = Arc::new(Mutex::new(Bridge { control: None, queued: Vec::new() }));
+        let b_sink = bridge.clone();
+        let hid = host_id.to_string();
+        let htype = host_type.to_string();
+        let sink = TreeSink::new(tree.clone(), Arc::new(|| {})).with_chunk_loader(Arc::new(
+            move |chunk_id: &str| {
+                let res = build_test_embed_chunks(&apps_dir, &hid, &htype, chunk_id);
+                if let Ok(mut g) = b_sink.lock() {
+                    match res {
+                        Ok(chunks) => {
+                            if let Some(ctrl) = &g.control {
+                                for c in chunks { ctrl.chunk_loaded(c); }
+                            } else {
+                                for c in chunks { g.queued.push(Ok(c)); }
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ctrl) = &g.control {
+                                ctrl.chunk_failed(chunk_id.to_string(), err);
+                            } else {
+                                g.queued.push(Err((chunk_id.to_string(), err)));
+                            }
+                        }
+                    }
+                }
+                true
+            },
+        ));
+
+        let host = nsh_engine::HostChannel::new();
+        host.handle("ewok.display.info", |c| {
+            c.resolve(serde_json::json!({ "width": 1024, "height": 700, "scale": 2.0 }));
+        });
+        host.handle("ewok.settings.get", |c| c.resolve(serde_json::json!({})));
+        host.handle("ewok.state.load", |c| c.resolve(serde_json::json!({ "ok": false })));
+        host.handle("ewok.state.save", |c| c.resolve(serde_json::json!({ "ok": true })));
+
+        let wrapped = format!(
+            "globalThis.__EWOK_ROOT_ENTITY = {{ id: {}, type: {} }};\n{code}",
+            serde_json::to_string(host_id).unwrap(),
+            serde_json::to_string(host_type).unwrap(),
+        );
+        let mut cfg = EngineConfig::new(App::Js(Bundle::source(wrapped)));
+        cfg.viewport = viewport;
+        cfg.environment = ewokos_environment(1024, 700, ColorScheme::Dark);
+        cfg.header_heights = NO_NATIVE_HEADER;
+        cfg.ui_sets = vec![nsh_base::registry()];
+        cfg.cache = CacheOptions::off();
+        cfg.host = host;
+
+        let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start engine");
+        let control = engine.control();
+        if let Ok(mut g) = bridge.lock() {
+            g.control = Some(control.clone());
+            for item in g.queued.drain(..) {
+                match item {
+                    Ok(c) => control.chunk_loaded(c),
+                    Err((id, msg)) => control.chunk_failed(id, msg),
+                }
+            }
+        }
+        for _ in 0..10 {
+            settle(&tree, &control, &mut engine);
+        }
+        let mut src_images = SourceImageCache::default();
+        let mut img_table = ImageTable::new();
+        let frame = {
+            let t = tree.lock().unwrap();
+            paint_main(&t, &text_engine, &mut src_images, &mut img_table)
+        };
+        let texts = collect_all_texts(&frame);
+        let (max_r, max_b) = max_rect_extents(&frame);
+        (texts, max_r, max_b, tree)
+    };
+
+    // 1. Hello app embeds `os.widget.Weather` via `<Widget id="os.widget.Weather" params={{ scene: "rain", city: "上海" }} />`
+    let hello_code = bundle_app_with_shared(&apps_root.join("hello/app/App.tsx"))
+        .expect("bundle hello");
+    let (hello_texts, max_r, max_b, _) =
+        run_with_embed(hello_code, apps_root.clone(), "os.app.Hello", "app");
+    assert!(
+        hello_texts.contains("上海") && hello_texts.contains("13°") && hello_texts.contains("降雨"),
+        "hello app must paint embedded Weather widget (上海 / 13° / 降雨), got: {hello_texts}"
+    );
+    assert!(max_r <= 1024 && max_b <= 700, "hello + embedded weather overflowed: {max_r}x{max_b}");
+
+    // 2. `os.widget.Weather` still runs standalone as its own root widget
+    let weather_code = bundle_app_with_shared(&apps_root.join("weather/widget/WeatherWidget.tsx"))
+        .expect("bundle weather standalone");
+    let (weather_texts, _, _, _) =
+        run_with_embed(weather_code, apps_root.clone(), "os.widget.Weather", "widget");
+    assert!(
+        weather_texts.contains("旧金山") && weather_texts.contains("21°") && weather_texts.contains("晴朗"),
+        "weather standalone must paint default sunny card, got: {weather_texts}"
+    );
+
+    // 3. Build a temporary multi-package sandbox to test:
+    //    (a) widget -> <Application> FORBIDDEN
+    //    (b) cycle A -> B -> A FORBIDDEN
+    //    (c) app -> <Application id="os.app.Hello" params="tab=controls" /> ALLOWED (same-level)
+    let tmp = std::env::temp_dir().join(format!("nsh_embed_rules_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("shared")).unwrap();
+    for ent in std::fs::read_dir(apps_root.join("shared")).unwrap().flatten() {
+        if ent.path().is_file() {
+            std::fs::copy(ent.path(), tmp.join("shared").join(ent.file_name())).unwrap();
+        }
+    }
+    // Copy hello into sandbox for same-level app-in-app + widget->app rejection tests.
+    fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for ent in std::fs::read_dir(src).unwrap().flatten() {
+            let p = ent.path();
+            let out = dst.join(ent.file_name());
+            if p.is_dir() { copy_tree(&p, &out); } else { std::fs::copy(&p, &out).unwrap(); }
+        }
+    }
+    copy_tree(&apps_root.join("hello"), &tmp.join("hello"));
+    copy_tree(&apps_root.join("weather"), &tmp.join("weather"));
+
+    // Sandbox widget that illegally tries to embed `<Application id="os.app.Hello" />`
+    std::fs::create_dir_all(tmp.join("badwidget/widget")).unwrap();
+    std::fs::write(
+        tmp.join("badwidget/package.json"),
+        r#"{"name":"@ewok/badwidget","version":"0.1.0","entities":[
+            {"id":"os.widget.Bad","type":"widget","entry":"widget/BadWidget.tsx"}
+        ]}"#,
+    ).unwrap();
+    std::fs::write(
+        tmp.join("badwidget/widget/BadWidget.tsx"),
+        r#"import { View } from "nsh";
+           import { Application } from "../../shared/embed";
+           export default function BadWidget() {
+             return <View><Application id="os.app.Hello" /></View>;
+           }"#,
+    ).unwrap();
+
+    // Sandbox cyclic widgets: LoopA -> LoopB -> LoopA
+    std::fs::create_dir_all(tmp.join("loopa/widget")).unwrap();
+    std::fs::write(
+        tmp.join("loopa/package.json"),
+        r#"{"name":"@ewok/loopa","version":"0.1.0","entities":[
+            {"id":"os.widget.LoopA","type":"widget","entry":"widget/LoopA.tsx"}
+        ]}"#,
+    ).unwrap();
+    std::fs::write(
+        tmp.join("loopa/widget/LoopA.tsx"),
+        r#"import { View } from "nsh";
+           import { Widget } from "../../shared/embed";
+           export default function LoopA() {
+             return <View><Widget id="os.widget.LoopB" /></View>;
+           }"#,
+    ).unwrap();
+
+    std::fs::create_dir_all(tmp.join("loopb/widget")).unwrap();
+    std::fs::write(
+        tmp.join("loopb/package.json"),
+        r#"{"name":"@ewok/loopb","version":"0.1.0","entities":[
+            {"id":"os.widget.LoopB","type":"widget","entry":"widget/LoopB.tsx"}
+        ]}"#,
+    ).unwrap();
+    std::fs::write(
+        tmp.join("loopb/widget/LoopB.tsx"),
+        r#"import { View } from "nsh";
+           import { Widget } from "../../shared/embed";
+           export default function LoopB() {
+             return <View><Widget id="os.widget.LoopA" /></View>;
+           }"#,
+    ).unwrap();
+
+    // Host test app embedding BadWidget, LoopA, and same-level `<Application id="os.app.Hello" params="tab=controls" />`
+    std::fs::create_dir_all(tmp.join("host/app")).unwrap();
+    std::fs::write(
+        tmp.join("host/app/BadHost.tsx"),
+        r#"import { mount, View } from "nsh";
+           import { Window } from "nsh/desktop";
+           import { Widget } from "../../shared/embed";
+           mount(() => <Window id="main"><View><Widget id="os.widget.Bad" /></View></Window>);"#,
+    ).unwrap();
+    std::fs::write(
+        tmp.join("host/app/LoopHost.tsx"),
+        r#"import { mount, View } from "nsh";
+           import { Window } from "nsh/desktop";
+           import { Widget } from "../../shared/embed";
+           mount(() => <Window id="main"><View><Widget id="os.widget.LoopA" /></View></Window>);"#,
+    ).unwrap();
+    std::fs::write(
+        tmp.join("host/app/AppInAppHost.tsx"),
+        r#"import { mount, View } from "nsh";
+           import { Window } from "nsh/desktop";
+           import { Application } from "../../shared/embed";
+           mount(() => <Window id="main"><View style={{ flex: 1 }}><Application id="os.app.Hello" params="tab=controls" style={{ flex: 1 }} /></View></Window>);"#,
+    ).unwrap();
+
+    // (a) App -> Widget -> Application MUST BE BLOCKED!
+    let bad_code = bundle_app_with_shared(&tmp.join("host/app/BadHost.tsx")).unwrap();
+    let (bad_texts, _, _, _) = run_with_embed(bad_code, tmp.clone(), "os.app.Host", "app");
+    assert!(
+        bad_texts.contains("Embed Blocked") && bad_texts.contains("Widget cannot embed Application"),
+        "nested widget->app must be blocked, got: {bad_texts}"
+    );
+
+    // (b) App -> LoopA -> LoopB -> LoopA MUST BE BLOCKED!
+    let loop_code = bundle_app_with_shared(&tmp.join("host/app/LoopHost.tsx")).unwrap();
+    let (loop_texts, _, _, _) = run_with_embed(loop_code, tmp.clone(), "os.app.Host", "app");
+    assert!(
+        loop_texts.contains("Embed Blocked") && loop_texts.contains("Circular embed forbidden"),
+        "circular widget embed must be blocked, got: {loop_texts}"
+    );
+
+    // (c) App -> `<Application id="os.app.Hello" params="tab=controls" />` MUST SUCCEED inline
+    //     (including 2-level nesting: Host App -> Hello App -> Weather Widget)!
+    let app_in_app_code = bundle_app_with_shared(&tmp.join("host/app/AppInAppHost.tsx")).unwrap();
+    let (aia_texts, _, _, _) = run_with_embed(app_in_app_code, tmp.clone(), "os.app.Host", "app");
+    assert!(
+        aia_texts.contains("Interactive buttons")
+            && aia_texts.contains("Active View | Controls")
+            && aia_texts.contains("上海")
+            && aia_texts.contains("13°"),
+        "same-level app->app embed with query-string params='tab=controls' must render inline (plus nested weather widget), got: {aia_texts}"
+    );
+
+    // (d) Missing Widget/Application shows calm neutral placeholder (NOT red Embed Blocked),
+    //     custom `errorFallback` receives structured `err.code === "not_found"`,
+    //     and `tryLoadService` loads existing service while returning null for missing service!
+    std::fs::write(
+        tmp.join("host/app/MissingAndServiceHost.tsx"),
+        r#"import { mount, signal, Text, View } from "nsh";
+           import { Window } from "nsh/desktop";
+           import { Widget } from "../../shared/embed";
+           import { tryLoadService } from "../../shared/entity";
+           function Demo() {
+             const svcStatus = signal("loading");
+             void Promise.all([
+               tryLoadService<{ actions: { getState: () => { city: string } } }>("os.service.Weather"),
+               tryLoadService("os.service.DoesNotExist"),
+             ]).then(([okSvc, missingSvc]) => {
+               const city = okSvc?.actions.getState().city ?? "none";
+               svcStatus.set(`svc:${city}:${missingSvc === null ? "null" : "unexpected"}`);
+             });
+             return (
+               <View style={{ flexDirection: "column", gap: 8, padding: 12 }}>
+                 <Widget id="os.widget.DoesNotExist" />
+                 <Widget
+                   id="os.widget.OptionalGone"
+                   errorFallback={(err) => <Text>{`custom:${err.code}:${err.entityId}`}</Text>}
+                 />
+                 <Text>{() => svcStatus()}</Text>
+               </View>
+             );
+           }
+           mount(() => <Window id="main"><Demo /></Window>);"#,
+    ).unwrap();
+    let miss_code = bundle_app_with_shared(&tmp.join("host/app/MissingAndServiceHost.tsx")).unwrap();
+    let (miss_texts, _, _, _) = run_with_embed(miss_code, tmp.clone(), "os.app.Host", "app");
+    assert!(
+        miss_texts.contains("Widget 暂不可用")
+            && miss_texts.contains("未安装 os.widget.DoesNotExist")
+            && miss_texts.contains("重试")
+            && !miss_texts.contains("Embed Blocked")
+            && miss_texts.contains("custom:not_found:os.widget.OptionalGone")
+            && miss_texts.contains("svc:旧金山:null"),
+        "missing entity UX + custom errorFallback + tryLoadService graceful degradation failed, got: {miss_texts}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn entity_state_and_control_operates_hello_and_embedded_weather() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let apps_root = manifest_dir.join("../../apps");
+
+    let viewport = Size::new(Points(1024.0), Points(700.0));
+    let text_engine = EwokTextEngine::default();
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+
+    struct Bridge {
+        control: Option<nsh_engine::EngineControl>,
+        queued: Vec<Result<nsh_engine::Chunk, (String, String)>>,
+    }
+    let bridge = Arc::new(Mutex::new(Bridge {
+        control: None,
+        queued: Vec::new(),
+    }));
+    let b_sink = bridge.clone();
+    let apps_dir = apps_root.clone();
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {})).with_chunk_loader(Arc::new(
+        move |chunk_id: &str| {
+            let res = build_test_embed_chunks(&apps_dir, "os.app.Hello", "app", chunk_id);
+            if let Ok(mut g) = b_sink.lock() {
+                match res {
+                    Ok(chunks) => {
+                        if let Some(ctrl) = &g.control {
+                            for c in chunks {
+                                ctrl.chunk_loaded(c);
+                            }
+                        } else {
+                            for c in chunks {
+                                g.queued.push(Ok(c));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(ctrl) = &g.control {
+                            ctrl.chunk_failed(chunk_id.to_string(), err);
+                        } else {
+                            g.queued.push(Err((chunk_id.to_string(), err)));
+                        }
+                    }
+                }
+            }
+            true
+        },
+    ));
+
+    let latest_state: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let replies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let host = nsh_engine::HostChannel::new();
+    host.handle("ewok.display.info", |c| {
+        c.resolve(serde_json::json!({ "width": 1024, "height": 700, "scale": 2.0 }));
+    });
+    host.handle("ewok.settings.get", |c| c.resolve(serde_json::json!({})));
+    host.handle("ewok.state.load", |c| {
+        c.resolve(serde_json::json!({ "ok": false }))
+    });
+    host.handle("ewok.state.save", |c| {
+        c.resolve(serde_json::json!({ "ok": true }))
+    });
+    let st_cap = latest_state.clone();
+    host.handle("ewok.entity.publishState", move |c| {
+        if let Some(root) = c.data().get("root") {
+            *st_cap.lock().unwrap() = Some(root.clone());
+        }
+        c.resolve(serde_json::json!({ "ok": true }));
+    });
+    let rep_cap = replies.clone();
+    host.handle("ewok.entity.controlReply", move |c| {
+        if let Some(resp) = c.data().get("response") {
+            rep_cap.lock().unwrap().push(resp.clone());
+        }
+        c.resolve(serde_json::json!({ "ok": true }));
+    });
+
+    let hello_code =
+        bundle_app_with_shared(&apps_root.join("hello/app/App.tsx")).expect("bundle hello");
+    let wrapped = format!(
+        "globalThis.__EWOK_ROOT_ENTITY = {{ id: \"os.app.Hello\", type: \"app\" }};\n{hello_code}"
+    );
+    let mut bundle = Bundle::source(wrapped);
+    let mut caps = nsh_core::access::Capabilities::all();
+    caps.host.push("ewok.*".to_string());
+    let mut pol = nsh_engine::Policy::development();
+    pol.declared = Some(caps);
+    bundle.policy = pol;
+    let mut cfg = EngineConfig::new(App::Js(bundle));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(1024, 700, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host.clone();
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start engine");
+    let control = engine.control();
+    if let Ok(mut g) = bridge.lock() {
+        g.control = Some(control.clone());
+        for item in g.queued.drain(..) {
+            match item {
+                Ok(c) => control.chunk_loaded(c),
+                Err((id, msg)) => control.chunk_failed(id, msg),
+            }
+        }
+    }
+    for _ in 0..12 {
+        settle(&tree, &control, &mut engine);
+    }
+
+    let send_ctrl = |engine: &mut LocalEngine<EwokTextEngine>, req: serde_json::Value| -> serde_json::Value {
+        let before = replies.lock().unwrap().len();
+        let mut msg = req;
+        msg["replyPath"] = serde_json::json!("/tmp/nsh-ctrl/rep.test.json");
+        let _ = host.send("ewok.entity.controlRequest", msg);
+        for _ in 0..6 {
+            settle(&tree, &control, engine);
+        }
+        let guard = replies.lock().unwrap();
+        assert!(
+            guard.len() > before,
+            "controlRequest did not produce controlReply"
+        );
+        guard.last().unwrap().clone()
+    };
+
+    // 1. Verify initial published state tree includes Hello + hosted Weather
+    let init = latest_state
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Hello should publish initial state envelope");
+    assert_eq!(init["entityId"], "os.app.Hello");
+    assert_eq!(init["state"]["tab"], "general");
+    assert_eq!(init["state"]["count"], 3);
+    let weather_env = &init["hosted"][0];
+    assert_eq!(weather_env["entityId"], "os.widget.Weather");
+    assert_eq!(weather_env["region"], "weather");
+    assert_eq!(weather_env["state"]["city"], "上海");
+    assert_eq!(weather_env["state"]["scene"], "rain");
+    let weather_inst_id = weather_env["instanceId"].as_str().unwrap().to_string();
+
+    // 2. Agent directly controls embedded Weather via its instanceId (even with p<pid>: prefix)
+    let r1 = send_ctrl(
+        &mut engine,
+        serde_json::json!({
+            "instanceId": format!("p164:{weather_inst_id}"),
+            "action": "setCity",
+            "payload": { "city": "东京" }
+        }),
+    );
+    assert_eq!(r1["ok"], true, "setCity failed: {r1}");
+    assert_eq!(r1["state"]["city"], "东京", "unexpected r1: {r1}");
+
+    let r2 = send_ctrl(
+        &mut engine,
+        serde_json::json!({
+            "instanceId": weather_inst_id,
+            "action": "setScene",
+            "payload": { "scene": "snow" }
+        }),
+    );
+    assert_eq!(r2["ok"], true, "setScene failed: {r2}");
+    assert_eq!(r2["state"]["scene"], "snow");
+    assert_eq!(r2["state"]["temp"], -2);
+
+    // 3. Agent controls Hello itself (`setTab`, `increment`, `addNote`) — embedded Weather MUST stay mounted!
+    let r3 = send_ctrl(
+        &mut engine,
+        serde_json::json!({
+            "entityId": "os.app.Hello",
+            "action": "setTab",
+            "payload": { "tab": "controls" }
+        }),
+    );
+    assert_eq!(r3["ok"], true);
+    assert_eq!(r3["state"]["tab"], "controls");
+
+    let r4 = send_ctrl(
+        &mut engine,
+        serde_json::json!({
+            "entityId": "os.app.Hello",
+            "action": "increment",
+            "payload": { "by": 4 }
+        }),
+    );
+    assert_eq!(r4["ok"], true);
+    assert_eq!(r4["state"]["count"], 7);
+
+    let r5 = send_ctrl(
+        &mut engine,
+        serde_json::json!({
+            "entityId": "os.app.Hello",
+            "action": "addNote",
+            "payload": { "text": "Agent Hello" }
+        }),
+    );
+    assert_eq!(r5["ok"], true);
+    assert!(r5["state"]["latestEvent"].as_str().unwrap().contains("Note: Agent Hello"));
+
+    // Verify painted UI reflects BOTH Hello updates AND preserved embedded Weather state!
+    let mut src_images = SourceImageCache::default();
+    let mut img_table = ImageTable::new();
+    let frame = {
+        let t = tree.lock().unwrap();
+        paint_main(&t, &text_engine, &mut src_images, &mut img_table)
+    };
+    let texts = collect_all_texts(&frame);
+    assert!(
+        texts.contains("东京")
+            && texts.contains("-2°")
+            && texts.contains("降雪")
+            && texts.contains("Note: Agent Hello")
+            && texts.contains("58%"),
+        "painted UI should show both updated Hello (58%, Note: Agent Hello) and preserved embedded Weather (东京, -2°, 降雪), got: {texts}"
+    );
+
+    // Confirm embedded Weather instanceId did NOT change across Hello state mutations.
+    let mid = latest_state.lock().unwrap().clone().unwrap();
+    assert_eq!(mid["hosted"][0]["instanceId"], weather_inst_id);
+    assert_eq!(mid["hosted"][0]["state"]["city"], "东京");
+    assert_eq!(mid["hosted"][0]["state"]["scene"], "snow");
+
+    // 4. WebOS-aligned parent-to-child routing via `targetWidget: "weather"` AND auto-forward
+    let r6 = send_ctrl(
+        &mut engine,
+        serde_json::json!({
+            "entityId": "os.app.Hello",
+            "targetWidget": "weather",
+            "action": "setScene",
+            "payload": { "scene": "night" }
+        }),
+    );
+    assert_eq!(r6["ok"], true, "targetWidget routing failed: {r6}");
+    assert_eq!(r6["widget"]["state"]["scene"], "night");
+
+    let r7 = send_ctrl(
+        &mut engine,
+        serde_json::json!({
+            "entityId": "os.app.Hello",
+            "action": "cycleScene",
+            "payload": {}
+        }),
+    );
+    assert_eq!(r7["ok"], true, "auto-forward cycleScene failed: {r7}");
+    assert_eq!(r7["widget"]["state"]["scene"], "sunny");
+
+    // 5. Optimistic concurrency (`expectedRevision`) rejects stale revision
+    let stale = send_ctrl(
+        &mut engine,
+        serde_json::json!({
+            "entityId": "os.app.Hello",
+            "action": "reset",
+            "expectedRevision": 1
+        }),
+    );
+    assert_eq!(stale["ok"], false);
+    assert_eq!(stale["error"], "stale_state");
 }

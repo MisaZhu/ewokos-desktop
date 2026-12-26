@@ -227,6 +227,45 @@ impl Hasher for Fnv64Hasher {
     }
 }
 
+/// Viewport & offset snapshot for a visible `ViewKind::Scroll` node in a [`PaintedFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollSnapshot {
+    /// Scroll node identifier.
+    pub node_id: u64,
+    /// Clipped visible viewport rect `[x, y, w, h]` in surface pixels.
+    pub clip: [i32; 4],
+    /// Rounded clip corner radius (`0` for standard rectangular scroll views).
+    pub clip_radius: i32,
+    /// Integer horizontal scroll offset in surface pixels.
+    pub offset_x: i32,
+    /// Integer vertical scroll offset in surface pixels.
+    pub offset_y: i32,
+    /// Index of this scroll container's `ClipPush` in `PaintedFrame::ops`.
+    pub op_start: usize,
+    /// Exclusive end index of scrolled content ops (excluding trailing overlay scrollbar).
+    pub op_inner_end: usize,
+    /// Index of this scroll container's matching `ClipPop` in `PaintedFrame::ops`.
+    pub op_end: usize,
+    /// Whether an overlay scrollbar thumb op was emitted between `op_inner_end` and `op_end`.
+    pub has_scrollbar: bool,
+}
+
+/// Verified zero-artifact vertical scroll-blit plan between two consecutive frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollBlitPlan {
+    /// Full scroll viewport rect `[x, y, w, h]` (used as `deskd` commit damage).
+    pub clip: [i32; 4],
+    /// Sub-rect `[x, y, w, h]` safe to copy vertically from front -> back buffer.
+    pub copy_rect: [i32; 4],
+    /// Vertical scroll delta (`> 0`: scrolled down / content shifts UP by `dy` px;
+    /// `< 0`: scrolled up / content shifts DOWN by `-dy` px).
+    pub dy: i32,
+    /// Primary newly exposed strip to repaint via `render_frame`.
+    pub exposed_rect: [i32; 4],
+    /// Optional secondary rects to repaint (rounded corner strips or overlay scrollbar column).
+    pub extra_rects: [Option<[i32; 4]>; 3],
+}
+
 /// Output of painting one frame of a [`ViewTree`].
 #[derive(Debug, Default)]
 pub struct PaintedFrame {
@@ -236,6 +275,8 @@ pub struct PaintedFrame {
     pub ops: Vec<DrawCmd>,
     /// Fast 64-bit content fingerprint for O(1) frame equality rejection.
     pub hash: u64,
+    /// Visible scroll view snapshots recorded during `paint_root`.
+    pub scrolls: Vec<ScrollSnapshot>,
 }
 
 impl PaintedFrame {
@@ -532,6 +573,280 @@ impl PaintedFrame {
         }
         best.map(|(_, r)| r)
     }
+
+    /// Detects whether `self` differs from `prev` solely by a vertical scroll
+    /// inside one `ViewKind::Scroll` container, returning an exact pixel-copy
+    /// and exposed-strip repaint plan.
+    ///
+    /// Returns `None` if anything outside the scroll viewport changed, if any
+    /// scrolled op inside the preserved band changed beyond a pure `(0, -dy)`
+    /// translation, or if the scroll jump exceeds the viewport height.
+    pub fn detect_scroll_blit(
+        &self,
+        prev: &PaintedFrame,
+        viewport_w: i32,
+        viewport_h: i32,
+    ) -> Option<ScrollBlitPlan> {
+        if viewport_w <= 0 || viewport_h <= 0 || self.clear != prev.clear {
+            return None;
+        }
+        if self.scrolls.is_empty() || self.scrolls.len() != prev.scrolls.len() {
+            return None;
+        }
+
+        // Find the unique scroll container whose vertical offset changed.
+        let mut changed_idx: Option<usize> = None;
+        for (i, (c, p)) in self.scrolls.iter().zip(prev.scrolls.iter()).enumerate() {
+            if c.node_id != p.node_id || c.clip != p.clip || c.clip_radius != p.clip_radius {
+                return None;
+            }
+            if c.offset_x != p.offset_x {
+                return None;
+            }
+            if c.offset_y != p.offset_y {
+                if changed_idx.is_some() {
+                    return None;
+                }
+                changed_idx = Some(i);
+            }
+        }
+        let idx = changed_idx?;
+        let c = self.scrolls[idx];
+        let p = prev.scrolls[idx];
+        let dy = c.offset_y - p.offset_y;
+        if dy == 0 {
+            return None;
+        }
+
+        if p.op_end >= prev.ops.len()
+            || c.op_end >= self.ops.len()
+            || p.op_start >= p.op_inner_end
+            || p.op_inner_end > p.op_end
+            || c.op_start >= c.op_inner_end
+            || c.op_inner_end > c.op_end
+        {
+            return None;
+        }
+
+        // Clamp scroll viewport to surface bounds.
+        let cx0 = c.clip[0].max(0);
+        let cy0 = c.clip[1].max(0);
+        let cx1 = (c.clip[0] + c.clip[2]).min(viewport_w);
+        let cy1 = (c.clip[1] + c.clip[3]).min(viewport_h);
+        let cw = cx1 - cx0;
+        let ch = cy1 - cy0;
+        if cw <= 16 || ch <= 32 {
+            return None;
+        }
+
+        let r = c.clip_radius.max(0);
+        let copy_y0 = cy0 + r;
+        let copy_y1 = cy1 - r;
+        let copy_h = copy_y1 - copy_y0;
+        if copy_h <= 32 || dy.abs() >= copy_h - 12 {
+            return None;
+        }
+
+        // If an overlay scrollbar was or is visible, exclude its 10px right column
+        // from the blitted band and repaint that thin column cleanly.
+        let has_sb = p.has_scrollbar || c.has_scrollbar;
+        let sb_w = if has_sb && cw > 24 { 10 } else { 0 };
+        let copy_w = cw - sb_w;
+        if copy_w <= 8 {
+            return None;
+        }
+
+        // 1. Every op outside this scroll container's ClipPush..ClipPop must match identically.
+        if prev.ops[..p.op_start] != self.ops[..c.op_start]
+            || prev.ops[p.op_start] != self.ops[c.op_start]
+            || prev.ops[p.op_end + 1..] != self.ops[c.op_end + 1..]
+        {
+            return None;
+        }
+
+        // 2. Preserved destination Y band (in `self` coordinates).
+        let (pres_y0, pres_y1) = if dy > 0 {
+            (copy_y0, copy_y1 - dy)
+        } else {
+            (copy_y0 - dy, copy_y1)
+        };
+        if pres_y1 <= pres_y0 {
+            return None;
+        }
+
+        // 3. Linear O(N) verification that every op inside the preserved band
+        //    shifted strictly by `(0, -dy)` with zero other visual changes.
+        let p_inner = &prev.ops[p.op_start + 1..p.op_inner_end];
+        let c_inner = &self.ops[c.op_start + 1..c.op_inner_end];
+        if !verify_shifted_scroll_ops(p_inner, c_inner, dy, pres_y0, pres_y1) {
+            return None;
+        }
+
+        let exposed_rect = if dy > 0 {
+            [cx0, copy_y1 - dy, copy_w, dy]
+        } else {
+            [cx0, copy_y0, copy_w, -dy]
+        };
+        let mut extra_rects = [None, None, None];
+        let mut ei = 0;
+        if r > 0 {
+            extra_rects[ei] = Some([cx0, cy0, cw, r]);
+            ei += 1;
+            extra_rects[ei] = Some([cx0, cy1 - r, cw, r]);
+            ei += 1;
+        }
+        if sb_w > 0 && ei < 3 {
+            extra_rects[ei] = Some([cx0 + copy_w, cy0, sb_w, ch]);
+        }
+
+        Some(ScrollBlitPlan {
+            clip: [cx0, cy0, cw, ch],
+            copy_rect: [cx0, copy_y0, copy_w, copy_h],
+            dy,
+            exposed_rect,
+            extra_rects,
+        })
+    }
+}
+
+#[inline]
+fn op_eq_shifted_y(prev: &DrawCmd, curr: &DrawCmd, shift_y: i32) -> bool {
+    match (prev, curr) {
+        (
+            DrawCmd::ClipPush { x: x0, y: y0, w: w0, h: h0, radius: r0 },
+            DrawCmd::ClipPush { x: x1, y: y1, w: w1, h: h1, radius: r1 },
+        ) => x0 == x1 && y0.wrapping_add(shift_y) == *y1 && w0 == w1 && h0 == h1 && r0 == r1,
+        (DrawCmd::ClipPop, DrawCmd::ClipPop) => true,
+        (
+            DrawCmd::Rect { x: x0, y: y0, w: w0, h: h0, fill: f0, radius: r0 },
+            DrawCmd::Rect { x: x1, y: y1, w: w1, h: h1, fill: f1, radius: r1 },
+        ) => x0 == x1 && y0.wrapping_add(shift_y) == *y1 && w0 == w1 && h0 == h1 && f0 == f1 && r0 == r1,
+        (
+            DrawCmd::Gradient { x: x0, y: y0, w: w0, h: h0, c0: a0, c1: b0, horizontal: hz0, radius: r0 },
+            DrawCmd::Gradient { x: x1, y: y1, w: w1, h: h1, c0: a1, c1: b1, horizontal: hz1, radius: r1 },
+        ) => {
+            x0 == x1
+                && y0.wrapping_add(shift_y) == *y1
+                && w0 == w1
+                && h0 == h1
+                && a0 == a1
+                && b0 == b1
+                && hz0 == hz1
+                && r0 == r1
+        }
+        (
+            DrawCmd::Border { x: x0, y: y0, w: w0, h: h0, stroke: s0, stroke_w: sw0, radius: r0 },
+            DrawCmd::Border { x: x1, y: y1, w: w1, h: h1, stroke: s1, stroke_w: sw1, radius: r1 },
+        ) => {
+            x0 == x1
+                && y0.wrapping_add(shift_y) == *y1
+                && w0 == w1
+                && h0 == h1
+                && s0 == s1
+                && sw0 == sw1
+                && r0 == r1
+        }
+        (
+            DrawCmd::Shadow { x: x0, y: y0, w: w0, h: h0, radius: r0, blur: b0, dx: dx0, dy: dy0, color: c0 },
+            DrawCmd::Shadow { x: x1, y: y1, w: w1, h: h1, radius: r1, blur: b1, dx: dx1, dy: dy1, color: c1 },
+        ) => {
+            x0 == x1
+                && y0.wrapping_add(shift_y) == *y1
+                && w0 == w1
+                && h0 == h1
+                && r0 == r1
+                && b0 == b1
+                && dx0 == dx1
+                && dy0 == dy1
+                && c0 == c1
+        }
+        (
+            DrawCmd::Text { x: x0, y: y0, w: w0, h: h0, text: t0, size: sz0, color: c0, bold: b0, role: rl0 },
+            DrawCmd::Text { x: x1, y: y1, w: w1, h: h1, text: t1, size: sz1, color: c1, bold: b1, role: rl1 },
+        ) => {
+            x0 == x1
+                && y0.wrapping_add(shift_y) == *y1
+                && w0 == w1
+                && h0 == h1
+                && sz0 == sz1
+                && c0 == c1
+                && b0 == b1
+                && rl0 == rl1
+                && t0 == t1
+        }
+        (
+            DrawCmd::Image { id: id0, x: x0, y: y0, w: w0, h: h0 },
+            DrawCmd::Image { id: id1, x: x1, y: y1, w: w1, h: h1 },
+        ) => id0 == id1 && x0 == x1 && y0.wrapping_add(shift_y) == *y1 && w0 == w1 && h0 == h1,
+        _ => false,
+    }
+}
+
+/// Skips an op (or balanced nested `ClipPush..ClipPop` subtree) if its Y range
+/// after adding `shift_y` does not intersect `[pres_y0, pres_y1)`.
+fn next_preserved_op(ops: &[DrawCmd], mut i: usize, shift_y: i32, pres_y0: i32, pres_y1: i32) -> usize {
+    while i < ops.len() {
+        match ops[i] {
+            DrawCmd::ClipPush { y, h, .. } => {
+                let sy0 = y.wrapping_add(shift_y);
+                let sy1 = sy0.wrapping_add(h);
+                if sy1 <= pres_y0 || sy0 >= pres_y1 {
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < ops.len() && depth > 0 {
+                        match ops[i] {
+                            DrawCmd::ClipPush { .. } => depth += 1,
+                            DrawCmd::ClipPop => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                return i;
+            }
+            DrawCmd::ClipPop => return i,
+            _ => {
+                if let Some([_, by, _, bh]) = ops[i].bounds() {
+                    let sy0 = by.wrapping_add(shift_y);
+                    let sy1 = sy0.wrapping_add(bh);
+                    if sy1 <= pres_y0 || sy0 >= pres_y1 {
+                        i += 1;
+                        continue;
+                    }
+                }
+                return i;
+            }
+        }
+    }
+    i
+}
+
+fn verify_shifted_scroll_ops(
+    p_inner: &[DrawCmd],
+    c_inner: &[DrawCmd],
+    dy: i32,
+    pres_y0: i32,
+    pres_y1: i32,
+) -> bool {
+    let shift_y = -dy;
+    let mut pi = 0usize;
+    let mut ci = 0usize;
+    loop {
+        pi = next_preserved_op(p_inner, pi, shift_y, pres_y0, pres_y1);
+        ci = next_preserved_op(c_inner, ci, 0, pres_y0, pres_y1);
+        match (p_inner.get(pi), c_inner.get(ci)) {
+            (None, None) => return true,
+            (Some(po), Some(co)) => {
+                if !op_eq_shifted_y(po, co, shift_y) {
+                    return false;
+                }
+                pi += 1;
+                ci += 1;
+            }
+            _ => return false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -567,6 +882,7 @@ struct PaintCtx<'a> {
     viewport_w: i32,
     viewport_h: i32,
     ops: Vec<DrawCmd>,
+    scrolls: Vec<ScrollSnapshot>,
 }
 
 /// Walks `tree` from [`ROOT_ID`] and produces a strongly-typed display list.
@@ -618,6 +934,7 @@ pub fn paint_root(
         viewport_w,
         viewport_h,
         ops: Vec::with_capacity(256),
+        scrolls: Vec::with_capacity(2),
     };
 
     let full_clip = RectI {
@@ -643,6 +960,7 @@ pub fn paint_root(
         clear,
         ops: ctx.ops,
         hash: hasher.finish(),
+        scrolls: ctx.scrolls,
     }
 }
 
@@ -712,7 +1030,7 @@ impl<'a> PaintCtx<'a> {
             || (node.kind == ViewKind::Image && radius > 0);
 
         let (own_clip_rect, clip_radius) = if let Some(cp) = node.style.clip_path() {
-            let (rect, _) = cp.resolve(node.frame.size);
+            let rect = cp.bounds(node.frame.size);
             (
                 RectI {
                     x0: (fx + rect.origin.x.0).round() as i32,
@@ -736,6 +1054,8 @@ impl<'a> PaintCtx<'a> {
             return;
         }
 
+        let box_visible = !node_box.intersect(clip).is_empty();
+
         // 1. Outer drop shadows (drawn underneath background & outside clip).
         if w > 0
             && h > 0
@@ -752,6 +1072,16 @@ impl<'a> PaintCtx<'a> {
                 let sw = w + spread * 2;
                 let sh_h = h + spread * 2;
                 if sw <= 0 || sh_h <= 0 {
+                    continue;
+                }
+                let pad = blur.max(0) + 2;
+                let sh_box = RectI {
+                    x0: x - spread + dx - pad,
+                    y0: y - spread + dy - pad,
+                    x1: x - spread + dx + sw + pad,
+                    y1: y - spread + dy + sh_h + pad,
+                };
+                if sh_box.intersect(clip).is_empty() {
                     continue;
                 }
                 let col = nsp::color_to_argb(sh.color, opacity);
@@ -784,7 +1114,7 @@ impl<'a> PaintCtx<'a> {
         }
 
         // 2. Background fill & linear gradients.
-        if w > 0 && h > 0 && !node_box.intersect(clip).is_empty() {
+        if w > 0 && h > 0 && box_visible {
             if !node.style.background_color.is_transparent() {
                 let fill = nsp::color_to_argb(node.style.background_color, opacity);
                 if (fill >> 24) != 0 {
@@ -800,6 +1130,11 @@ impl<'a> PaintCtx<'a> {
 
         // 3. Push clip rect (with rounded corners when `clip_radius > 0`) for children & inner content.
         let pushed_clip = clips_self && !child_clip.is_empty();
+        let scroll_op_start = if node.kind == ViewKind::Scroll && pushed_clip {
+            Some(self.ops.len())
+        } else {
+            None
+        };
         if pushed_clip {
             self.push_op(DrawCmd::ClipPush {
                 x: own_clip_rect.x0,
@@ -810,23 +1145,32 @@ impl<'a> PaintCtx<'a> {
             });
         }
 
-        // 4. Kind-specific content.
+        // 4. Kind-specific content (culled against active clip).
         match node.kind {
-            ViewKind::Text => self.paint_text(node, fx, fy, opacity, child_clip),
-            ViewKind::Input => self.paint_input(node, fx, fy, opacity),
-            ViewKind::Image => self.paint_image(node, x, y, w, h, opacity),
+            ViewKind::Text => {
+                if node_box.y1 >= child_clip.y0 - 8 && node_box.y0 <= child_clip.y1 + 8 {
+                    self.paint_text(node, fx, fy, opacity, child_clip);
+                }
+            }
+            ViewKind::Input if box_visible => self.paint_input(node, fx, fy, opacity),
+            ViewKind::Image if box_visible => self.paint_image(node, x, y, w, h, opacity),
             _ => {}
         }
 
-        // 5. Recurse into children (applying scroll offset for Scroll views).
-        let (child_ox, child_oy) = if node.kind == ViewKind::Scroll {
-            (fx - node.scroll.offset.x.0, fy - node.scroll.offset.y.0)
+        // 5. Recurse into children (snapping Scroll offsets to integer physical
+        //    pixels so every scrolled child translates uniformly with zero jitter).
+        let (scroll_ox_i, scroll_oy_i, child_ox, child_oy) = if node.kind == ViewKind::Scroll {
+            let ox = node.scroll.offset.x.0.round() as i32;
+            let oy = node.scroll.offset.y.0.round() as i32;
+            (ox, oy, fx - ox as f32, fy - oy as f32)
         } else {
-            (fx, fy)
+            (0, 0, fx, fy)
         };
         for &child_id in &node.children {
             self.paint_node(child_id, child_ox, child_oy, opacity, child_clip);
         }
+
+        let scroll_inner_end = self.ops.len();
 
         // 6. macOS-style overlay scrollbar thumb (hidden by default at rest,
         //    shown only while actively scrolled by the user).
@@ -838,15 +1182,36 @@ impl<'a> PaintCtx<'a> {
         {
             self.paint_scrollbar(node, x, y, w, h, opacity);
         }
+        let has_scrollbar = self.ops.len() > scroll_inner_end;
 
         // 7. Pop clip rect before drawing borders/outlines so edges stay crisp.
         if pushed_clip {
+            let op_end = self.ops.len();
             self.push_op(DrawCmd::ClipPop);
+            if let Some(op_start) = scroll_op_start
+                && self.ops.len() > op_end
+            {
+                self.scrolls.push(ScrollSnapshot {
+                    node_id: u64::from(id),
+                    clip: [
+                        child_clip.x0,
+                        child_clip.y0,
+                        child_clip.x1 - child_clip.x0,
+                        child_clip.y1 - child_clip.y0,
+                    ],
+                    clip_radius,
+                    offset_x: scroll_ox_i,
+                    offset_y: scroll_oy_i,
+                    op_start,
+                    op_inner_end: scroll_inner_end,
+                    op_end,
+                    has_scrollbar,
+                });
+            }
         }
 
         // 8. Borders (uniform rounded outline or per-side edges).
-        if w > 0 && h > 0 && node.style.borders.is_visible() && !node_box.intersect(clip).is_empty()
-        {
+        if w > 0 && h > 0 && node.style.borders.is_visible() && box_visible {
             self.paint_borders(node, x, y, w, h, radius, opacity);
         }
 
@@ -854,17 +1219,25 @@ impl<'a> PaintCtx<'a> {
         let out_w = node.style.outline.width.0.round() as i32;
         if out_w > 0 && !node.style.outline.color.is_transparent() && w > 0 && h > 0 {
             let off = node.style.outline.offset.0.round() as i32;
-            let col = nsp::color_to_argb(node.style.outline.color, opacity);
-            if (col >> 24) != 0 {
-                self.push_op(DrawCmd::Border {
-                    x: x - off - out_w,
-                    y: y - off - out_w,
-                    w: w + (off + out_w) * 2,
-                    h: h + (off + out_w) * 2,
-                    stroke: col,
-                    stroke_w: out_w.max(1),
-                    radius: (radius + off + out_w).max(0),
-                });
+            let out_box = RectI {
+                x0: x - off - out_w,
+                y0: y - off - out_w,
+                x1: x + w + off + out_w,
+                y1: y + h + off + out_w,
+            };
+            if !out_box.intersect(clip).is_empty() {
+                let col = nsp::color_to_argb(node.style.outline.color, opacity);
+                if (col >> 24) != 0 {
+                    self.push_op(DrawCmd::Border {
+                        x: x - off - out_w,
+                        y: y - off - out_w,
+                        w: w + (off + out_w) * 2,
+                        h: h + (off + out_w) * 2,
+                        stroke: col,
+                        stroke_w: out_w.max(1),
+                        radius: (radius + off + out_w).max(0),
+                    });
+                }
             }
         }
     }
@@ -1311,7 +1684,99 @@ mod tests {
             clear,
             ops,
             hash: hasher.finish(),
+            scrolls: Vec::new(),
         }
+    }
+
+    fn make_scroll_frame(offset_y: i32, has_sb: bool, extra_changed: bool) -> PaintedFrame {
+        let mut ops = vec![
+            // Static header outside scroll view
+            DrawCmd::Rect {
+                x: 0,
+                y: 0,
+                w: 480,
+                h: 56,
+                fill: if extra_changed { 0xFF22_3344 } else { 0xFF11_2233 },
+                radius: 0,
+            },
+            // Scroll clip [0, 56, 480, 600]
+            DrawCmd::ClipPush {
+                x: 0,
+                y: 56,
+                w: 480,
+                h: 600,
+                radius: 0,
+            },
+        ];
+        // 10 cards stacked vertically
+        for i in 0..10 {
+            let cy = 66 + i * 100 - offset_y;
+            if cy + 80 > 56 && cy < 656 {
+                ops.push(DrawCmd::Rect {
+                    x: 16,
+                    y: cy,
+                    w: 448,
+                    h: 80,
+                    fill: 0xFFFF_FFFF,
+                    radius: 12,
+                });
+            }
+        }
+        let op_inner_end = ops.len();
+        if has_sb {
+            ops.push(DrawCmd::Rect {
+                x: 473,
+                y: 60 + offset_y / 4,
+                w: 4,
+                h: 48,
+                fill: 0x6694_A3B8,
+                radius: 2,
+            });
+        }
+        let op_end = ops.len();
+        ops.push(DrawCmd::ClipPop);
+        let mut f = make_frame(0xFFF5_F5F7, ops);
+        f.scrolls.push(ScrollSnapshot {
+            node_id: 42,
+            clip: [0, 56, 480, 600],
+            clip_radius: 0,
+            offset_x: 0,
+            offset_y,
+            op_start: 1,
+            op_inner_end,
+            op_end,
+            has_scrollbar: has_sb,
+        });
+        f
+    }
+
+    #[test]
+    fn detect_scroll_blit_down_and_up() {
+        let f0 = make_scroll_frame(100, false, false);
+        let f1 = make_scroll_frame(120, false, false);
+        let plan = f1.detect_scroll_blit(&f0, 480, 666).expect("down scroll blit");
+        assert_eq!(plan.dy, 20);
+        assert_eq!(plan.clip, [0, 56, 480, 600]);
+        assert_eq!(plan.copy_rect, [0, 56, 480, 600]);
+        assert_eq!(plan.exposed_rect, [0, 636, 480, 20]);
+        assert_eq!(plan.extra_rects, [None, None, None]);
+
+        let plan_up = f0.detect_scroll_blit(&f1, 480, 666).expect("up scroll blit");
+        assert_eq!(plan_up.dy, -20);
+        assert_eq!(plan_up.exposed_rect, [0, 56, 480, 20]);
+    }
+
+    #[test]
+    fn detect_scroll_blit_excludes_scrollbar_and_rejects_chrome_change() {
+        let f0 = make_scroll_frame(100, true, false);
+        let f1 = make_scroll_frame(118, true, false);
+        let plan = f1.detect_scroll_blit(&f0, 480, 666).expect("scrollbar blit");
+        assert_eq!(plan.copy_rect, [0, 56, 470, 600]);
+        assert_eq!(plan.exposed_rect, [0, 638, 470, 18]);
+        assert_eq!(plan.extra_rects[0], Some([470, 56, 10, 600]));
+
+        let f2 = make_scroll_frame(118, true, true);
+        assert!(f2.detect_scroll_blit(&f0, 480, 666).is_none());
     }
 
     #[test]

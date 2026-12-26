@@ -1,0 +1,6 @@
+{
+  "name": "@ewok/shared",
+  "version": "1.0.0",
+  "description": "Shared EwokOS UI tokens, shell SDK, entity helpers, icons, IME, and virtual keyboard library",
+  "entities": []
+}

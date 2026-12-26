@@ -19,7 +19,7 @@ use crate::desk_ffi::{
     wm_policy,
 };
 use crate::hibernate;
-use crate::tsx_loader::{discover_apps_registry, load_session_shell};
+use crate::tsx_loader::{discover_apps_registry, discover_entities_registry, load_session_shell};
 
 static NEXT_SUB_SEQ: AtomicU32 = AtomicU32::new(1);
 
@@ -105,6 +105,12 @@ pub enum RuntimeAction {
     /// Push an updated `ewok.wm.windows` snapshot to subscribed shell/clients
     /// (used when a hibernated tombstone is resumed or discarded).
     RefreshWmWindows,
+    /// Publish this process's WebOS-aligned `{ root, hosted[] }` entity state
+    /// snapshot into `/tmp/nsh-ctrl/state.<pid>.json`.
+    PublishEntityState {
+        /// Serialized root entity state envelope (including nested `hosted[]`).
+        root: Value,
+    },
 }
 
 /// Sends one command line to a Subsurface worker (preferring lock-free SHM).
@@ -172,6 +178,17 @@ pub fn dispatch_service(
                 reply: Ok(json!({
                     "ok": true,
                     "apps": discover_apps_registry(role, ff),
+                })),
+                action: None,
+            }
+        }
+        "entities.list" => {
+            let kind = args.get("type").and_then(Value::as_str);
+            let pkg = args.get("package").and_then(Value::as_str);
+            ServiceOutcome {
+                reply: Ok(json!({
+                    "ok": true,
+                    "entities": discover_entities_registry(kind, pkg),
                 })),
                 action: None,
             }
@@ -447,8 +464,11 @@ pub fn dispatch_service(
             };
             let w = (w_raw as u32) & !1u32;
             let h = (h_raw as u32) & !1u32;
-            if !(640..=3840).contains(&w)
-                || !(480..=3840).contains(&h)
+            let (short_s, long_s) = if w < h { (w, h) } else { (h, w) };
+            if short_s < 320
+                || long_s < 480
+                || w > 3840
+                || h > 3840
                 || (w as u64) * (h as u64) > (3840u64 * 2160u64)
             {
                 return ServiceOutcome {
@@ -460,58 +480,25 @@ pub fn dispatch_service(
                 };
             }
             if !runtime_is_privileged_shell {
-                // Persist /etc/display.json and delegate the privileged deskd
-                // mode change to `--shell` (deskd will broadcast DISPLAY_CHANGED).
-                let mut cfg = std::fs::read_to_string("/etc/display.json")
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default();
-                cfg.insert("width".to_string(), json!(w));
-                cfg.insert("height".to_string(), json!(h));
-                cfg.entry("depth".to_string()).or_insert_with(|| json!(32));
-                cfg.entry("rotate".to_string()).or_insert_with(|| json!(0));
-                let persisted = serde_json::to_string_pretty(&Value::Object(cfg))
-                    .ok()
-                    .and_then(|text| {
-                        let _ = std::fs::remove_file("/etc/display.json");
-                        std::fs::write("/etc/display.json", format!("{text}\n")).ok()
-                    })
-                    .is_some();
-                let (long_s, short_s) = if w > h { (w, h) } else { (h, w) };
-                let scale: f32 = if short_s > 0
-                    && short_s <= 1440
-                    && long_s >= 2200
-                    && (long_s as u64) * 100 >= (short_s as u64) * 185
-                {
-                    3.0
-                } else if long_s >= 2200 {
-                    2.0
-                } else if long_s >= 1600 {
-                    1.5
-                } else {
-                    1.0
-                };
-                let log_w = ((w as f32) / scale).round() as u32;
-                let log_h = ((h as f32) / scale).round() as u32;
-                return ServiceOutcome {
-                    reply: Ok(json!({
-                        "ok": true,
-                        "delegated": true,
-                        "persisted": persisted,
-                        "width": log_w,
-                        "height": log_h,
-                        "physicalWidth": w,
-                        "physicalHeight": h,
-                        "scale": scale,
-                    })),
-                    action: Some(RuntimeAction::ForwardShellCommand {
-                        command: json!({
-                            "op": "display.setMode",
-                            "width": w,
-                            "height": h,
-                        }),
+                // Delegate synchronously to `--shell` and return its real result.
+                // Never overwrite /etc/display.json before hardware accepts the mode!
+                let reply = match crate::app_host::send_shell_command_sync(
+                    json!({
+                        "op": "display.setMode",
+                        "width": w,
+                        "height": h,
                     }),
+                    4000,
+                ) {
+                    Some(v) => v,
+                    None => json!({
+                        "ok": false,
+                        "error": "shell did not respond to display.setMode",
+                    }),
+                };
+                return ServiceOutcome {
+                    reply: Ok(reply),
+                    action: None,
                 };
             }
             let rc = desk.set_display_mode(0, w, h);
@@ -880,6 +867,22 @@ pub fn dispatch_service(
             }
         }
         "sys.launch" => svc_sys_launch(args),
+        "sys.exec" => ServiceOutcome {
+            reply: Ok(svc_sys_exec(args)),
+            action: None,
+        },
+        "sys.hardware" => ServiceOutcome {
+            reply: Ok(svc_sys_hardware(desk)),
+            action: None,
+        },
+        "audio.info" => ServiceOutcome {
+            reply: Ok(svc_audio_info()),
+            action: None,
+        },
+        "audio.setVolume" => ServiceOutcome {
+            reply: Ok(svc_audio_set_volume(args)),
+            action: None,
+        },
         "gpu.info" => ServiceOutcome {
             reply: Ok(svc_gpu_info(desk)),
             action: None,
@@ -936,6 +939,41 @@ pub fn dispatch_service(
                         "isolateShell": true,
                     });
                     let serialized = serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n";
+                    if !runtime_is_privileged_shell {
+                        let rep = crate::app_host::send_shell_command_sync(
+                            json!({
+                                "op": "shell.switch",
+                                "shell": shell,
+                            }),
+                            5000,
+                        );
+                        let ok = rep
+                            .as_ref()
+                            .and_then(|v| v.get("ok"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !ok {
+                            let err = rep
+                                .as_ref()
+                                .and_then(|v| v.get("error"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("shell did not respond to switchShell");
+                            return ServiceOutcome {
+                                reply: Ok(json!({ "ok": false, "error": err })),
+                                action: None,
+                            };
+                        }
+                        let _ = std::fs::write("/tmp/desk-session.json", &serialized);
+                        let _ = std::fs::write("/etc/desk/session.json", &serialized);
+                        return ServiceOutcome {
+                            reply: Ok(json!({
+                                "ok": true,
+                                "shell": shell,
+                                "mode": mode,
+                            })),
+                            action: None,
+                        };
+                    }
                     if let Err(err) = std::fs::write("/tmp/desk-session.json", &serialized) {
                         return ServiceOutcome {
                             reply: Ok(json!({
@@ -1222,6 +1260,88 @@ pub fn dispatch_service(
             reply: Ok(svc_bt_cmd(args)),
             action: None,
         },
+        "entity.publishState" => {
+            let root = args.get("root").cloned().unwrap_or(Value::Null);
+            if root.is_object() {
+                ServiceOutcome {
+                    reply: Ok(json!({ "ok": true, "pid": std::process::id() })),
+                    action: Some(RuntimeAction::PublishEntityState { root }),
+                }
+            } else {
+                ServiceOutcome {
+                    reply: Err("entity.publishState: missing root object".to_string()),
+                    action: None,
+                }
+            }
+        }
+        "entity.controlReply" => {
+            let reply_path = args.get("replyPath").and_then(Value::as_str).unwrap_or("");
+            let response = args.get("response").cloned().unwrap_or_else(|| json!({}));
+            let ok = crate::entity_ctrl::write_control_reply(
+                reply_path,
+                std::process::id(),
+                caller_win_id,
+                response,
+            );
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": ok })),
+                action: None,
+            }
+        }
+        "entity.instances" => {
+            let entity_filter = args.get("entityId").and_then(Value::as_str);
+            let type_filter = args.get("type").and_then(Value::as_str);
+            let pid_filter = args
+                .get("pid")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let win_filter = args
+                .get("winId")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32);
+            let instances = crate::entity_ctrl::list_instances(
+                entity_filter,
+                type_filter,
+                pid_filter,
+                win_filter,
+            );
+            ServiceOutcome {
+                reply: Ok(json!({ "ok": true, "instances": instances })),
+                action: None,
+            }
+        }
+        "entity.state" => {
+            let instance_id = args.get("instanceId").and_then(Value::as_str);
+            let entity_id = args.get("entityId").and_then(Value::as_str);
+            let win_id = args
+                .get("winId")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32);
+            let pid = args.get("pid").and_then(Value::as_u64).map(|v| v as u32);
+            ServiceOutcome {
+                reply: Ok(crate::entity_ctrl::get_state(
+                    instance_id,
+                    entity_id,
+                    win_id,
+                    pid,
+                )),
+                action: None,
+            }
+        }
+        "entity.control" => {
+            let timeout_ms = args
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(3000);
+            ServiceOutcome {
+                reply: Ok(crate::entity_ctrl::send_control(
+                    args,
+                    std::process::id(),
+                    timeout_ms,
+                )),
+                action: None,
+            }
+        }
         other => ServiceOutcome {
             reply: Err(format!("unknown service: ewok.{other}")),
             action: None,
@@ -1620,9 +1740,10 @@ pub fn looks_like_nsh_app(path: &str) -> bool {
         );
     }
     if p.is_dir() {
-        return p.join("nsh.json").exists()
+        return p.join("package.json").exists()
+            || p.join("app/App.tsx").exists()
             || p.join("App.tsx").exists()
-            || p.join("src/App.tsx").exists()
+            || p.join("bundle.nshb").exists()
             || p.join("bundle.js").exists()
             || p.join("bundle.nshc").exists();
     }
@@ -1671,6 +1792,291 @@ fn svc_gpu_info(desk: &DeskConn) -> Value {
             "fps": 0,
         })
     }
+}
+
+fn decode_rpi_revision(rev: u32) -> Option<(&'static str, &'static str, &'static str, String)> {
+    // New-style Raspberry Pi revision code has bit 23 set.
+    if (rev & (1 << 23)) == 0 {
+        return None;
+    }
+    let board_type = (rev >> 4) & 0xFF;
+    let proc_id = (rev >> 12) & 0xF;
+    let mfg_id = (rev >> 16) & 0xF;
+    let pcb_rev = rev & 0xF;
+
+    let model = match board_type {
+        0x08 => "Raspberry Pi 3 Model B",
+        0x0D => "Raspberry Pi 3 Model B+",
+        0x0E => "Raspberry Pi 3 Model A+",
+        0x11 => "Raspberry Pi 4 Model B",
+        0x12 => "Raspberry Pi Zero 2 W",
+        0x13 => "Raspberry Pi 400",
+        0x14 => "Raspberry Pi Compute Module 4",
+        0x17 => "Raspberry Pi 5",
+        _ => "Raspberry Pi",
+    };
+    let soc = match (board_type, proc_id) {
+        (0x12, _) => "Broadcom BCM2710A1 (ARM Cortex-A53)",
+        (_, 0) => "Broadcom BCM2835 (ARM1176JZF-S)",
+        (_, 1) => "Broadcom BCM2836 (ARM Cortex-A7)",
+        (_, 2) => "Broadcom BCM2837 (ARM Cortex-A53)",
+        (_, 3) => "Broadcom BCM2711 (ARM Cortex-A72)",
+        (_, 4) => "Broadcom BCM2712 (ARM Cortex-A76)",
+        _ => "Broadcom ARM SoC",
+    };
+    let manufacturer = match mfg_id {
+        0 => "Sony UK",
+        1 => "Egoman",
+        2 => "Embest",
+        3 => "Sony Japan",
+        4 => "Embest",
+        5 => "Stadium",
+        _ => "Raspberry Pi",
+    };
+    Some((model, soc, manufacturer, format!("1.{pcb_rev}")))
+}
+
+fn friendly_board_identity(machine: &str) -> (&'static str, &'static str) {
+    match machine {
+        "raspberry-pi2w" | "raspi2w" => (
+            "Raspberry Pi Zero 2 W",
+            "Broadcom BCM2710A1 (ARM Cortex-A53)",
+        ),
+        "raspi3" | "raspberry-pi3" => ("Raspberry Pi 3", "Broadcom BCM2837 (ARM Cortex-A53)"),
+        "raspi4" | "raspberry-pi4" => ("Raspberry Pi 4", "Broadcom BCM2711 (ARM Cortex-A72)"),
+        "raspi5" | "raspberry-pi5" => ("Raspberry Pi 5", "Broadcom BCM2712 (ARM Cortex-A76)"),
+        "virt" | "aarch64-virt" => ("QEMU ARM64 Virtual Machine", "QEMU Virtual ARMv8-A CPU"),
+        "miyoo" => ("Miyoo Mini", "SigmaStar SSD202D (Cortex-A7)"),
+        "rk3566" | "rk3568" => ("Rockchip RK356x Board", "Rockchip RK3566/3568 (Cortex-A55)"),
+        _ => ("EwokOS Hardware Platform", "ARM64 Processor"),
+    }
+}
+
+fn svc_audio_info() -> Value {
+    let mixer_present = crate::desk_ffi::dev_exists("/dev/audio");
+    let hw_present = crate::desk_ffi::dev_exists("/dev/sound0");
+    let (volume, active_streams) = crate::desk_ffi::audio_query().unwrap_or((-1, 0));
+    json!({
+        "ok": true,
+        "available": mixer_present || hw_present,
+        "mixerAvailable": mixer_present,
+        "hwAvailable": hw_present,
+        "mixerDev": "/dev/audio",
+        "hwDev": "/dev/sound0",
+        "volume": if volume >= 0 { volume } else { 100 },
+        "volumeKnown": volume >= 0,
+        "activeStreams": active_streams.max(0),
+        "maxStreams": 16,
+        "sampleRate": 48000,
+        "channels": 2,
+        "bitDepth": 16,
+        "format": "48 kHz · 16-bit S16LE · Stereo",
+    })
+}
+
+fn svc_audio_set_volume(args: &Value) -> Value {
+    let Some(vol) = args.get("volume").and_then(Value::as_i64) else {
+        return json!({ "ok": false, "error": "missing volume (0..100)" });
+    };
+    match crate::desk_ffi::audio_set_volume(vol as i32) {
+        Ok(applied) => json!({ "ok": true, "volume": applied }),
+        Err(rc) => json!({
+            "ok": false,
+            "error": format!("failed to set audio volume (rc={rc})"),
+        }),
+    }
+}
+
+fn svc_sys_hardware(desk: &DeskConn) -> Value {
+    let snap: Value = crate::desk_ffi::sys_hardware_json()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({}));
+
+    let machine = snap
+        .get("machine")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let arch = snap
+        .get("arch")
+        .and_then(Value::as_str)
+        .unwrap_or("aarch64");
+    let (default_model, default_soc) = friendly_board_identity(machine);
+
+    let mut board_model = default_model.to_string();
+    let mut soc_name = default_soc.to_string();
+    let mut manufacturer = String::new();
+    let mut pcb_rev = String::new();
+    let mut board_rev_hex = String::new();
+    let mut serial = String::new();
+    let mut board_mac = String::new();
+    let mut firmware_rev_hex = String::new();
+    let mut temp_c: Option<f64> = None;
+    let mut temp_max_c: Option<f64> = None;
+    let mut core_voltage_v: Option<f64> = None;
+    let mut sdram_voltage_v: Option<f64> = None;
+    let mut clocks_mhz = serde_json::Map::new();
+    let mut arm_mem_bytes: u64 = 0;
+    let mut gpu_mem_bytes: u64 = 0;
+    let mut active_power: Vec<String> = Vec::new();
+    let mut cpu_telemetry_available = false;
+
+    if crate::desk_ffi::dev_exists("/dev/cpu") {
+        if let Ok(raw) = crate::desk_ffi::dev_cmd("/dev/cpu", "info") {
+            if let Ok(ci) = serde_json::from_str::<Value>(&raw) {
+                cpu_telemetry_available = true;
+                if let Some(fw) = ci.get("firmware") {
+                    if let Some(h) = fw.get("revision_hex").and_then(Value::as_str) {
+                        firmware_rev_hex = h.to_string();
+                    }
+                }
+                if let Some(b) = ci.get("board") {
+                    if let Some(rev_u) = b.get("revision").and_then(Value::as_u64) {
+                        if let Some((m, s, mfg, pcb)) = decode_rpi_revision(rev_u as u32) {
+                            board_model = m.to_string();
+                            soc_name = s.to_string();
+                            manufacturer = mfg.to_string();
+                            pcb_rev = pcb;
+                        }
+                    }
+                    if let Some(h) = b.get("revision_hex").and_then(Value::as_str) {
+                        board_rev_hex = h.to_string();
+                    }
+                    if let Some(s) = b.get("serial").and_then(Value::as_str) {
+                        serial = s.to_string();
+                    }
+                    if let Some(m) = b.get("mac").and_then(Value::as_str) {
+                        board_mac = m.to_string();
+                    }
+                }
+                if let Some(t) = ci.get("temperature") {
+                    if t.get("current_available").and_then(Value::as_bool) == Some(true) {
+                        if let Some(mc) = t.get("current_millic").and_then(Value::as_f64) {
+                            temp_c = Some((mc / 100.0).round() / 10.0);
+                        }
+                    }
+                    if t.get("max_available").and_then(Value::as_bool) == Some(true) {
+                        if let Some(mc) = t.get("max_millic").and_then(Value::as_f64) {
+                            temp_max_c = Some((mc / 100.0).round() / 10.0);
+                        }
+                    }
+                }
+                if let Some(vs) = ci.get("voltages").and_then(Value::as_array) {
+                    for v in vs {
+                        let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+                        if v.get("current_available").and_then(Value::as_bool) != Some(true) {
+                            continue;
+                        }
+                        if let Some(uv) = v.get("current_uv").and_then(Value::as_f64) {
+                            let volts = (uv / 1000.0).round() / 1000.0;
+                            if name == "core" {
+                                core_voltage_v = Some(volts);
+                            } else if name == "sdram_c" {
+                                sdram_voltage_v = Some(volts);
+                            }
+                        }
+                    }
+                }
+                if let Some(cs) = ci.get("clocks").and_then(Value::as_array) {
+                    for c in cs {
+                        let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                        if c.get("current_available").and_then(Value::as_bool) != Some(true) {
+                            continue;
+                        }
+                        let hz = c.get("current_hz").and_then(Value::as_u64).unwrap_or(0);
+                        if hz > 0 && !name.is_empty() && !name.starts_with("id_") {
+                            clocks_mhz.insert(name.to_string(), json!((hz + 500_000) / 1_000_000));
+                        }
+                    }
+                }
+                if let Some(mem) = ci.get("memory") {
+                    arm_mem_bytes = mem
+                        .get("arm")
+                        .and_then(|x| x.get("size"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    gpu_mem_bytes = mem
+                        .get("gpu")
+                        .and_then(|x| x.get("size"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                }
+                if let Some(pw) = ci.get("power").and_then(Value::as_array) {
+                    for p in pw {
+                        if p.get("on").and_then(Value::as_bool) == Some(true) {
+                            if let Some(name) = p.get("name").and_then(Value::as_str) {
+                                if !name.starts_with("id_") {
+                                    active_power.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut audio = svc_audio_info();
+    if let Some(devs) = snap.get("devices") {
+        if let Some(obj) = audio.as_object_mut() {
+            let hw_drv = devs
+                .get("sound0")
+                .and_then(|d| d.get("driver"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mix_drv = devs
+                .get("audio")
+                .and_then(|d| d.get("driver"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            obj.insert("hwDriver".to_string(), json!(hw_drv));
+            obj.insert("mixerDriver".to_string(), json!(mix_drv));
+        }
+    }
+
+    let gpu = svc_gpu_info(desk);
+
+    json!({
+        "ok": true,
+        "machine": machine,
+        "arch": arch,
+        "pageSizeKb": snap.get("pageSizeKb").and_then(Value::as_u64).unwrap_or(4),
+        "board": {
+            "model": board_model,
+            "soc": soc_name,
+            "manufacturer": manufacturer,
+            "pcbRev": pcb_rev,
+            "revisionHex": board_rev_hex,
+            "serial": serial,
+            "mac": board_mac,
+            "firmwareRevisionHex": firmware_rev_hex,
+            "telemetryAvailable": cpu_telemetry_available,
+            "tempC": temp_c,
+            "tempMaxC": temp_max_c,
+            "coreVoltageV": core_voltage_v,
+            "sdramVoltageV": sdram_voltage_v,
+            "clocksMHz": Value::Object(clocks_mhz),
+            "armMemBytes": arm_mem_bytes,
+            "gpuMemBytes": gpu_mem_bytes,
+            "activePowerDomains": active_power,
+        },
+        "cpu": {
+            "cores": snap.get("cores").and_then(Value::as_u64).unwrap_or(1),
+            "coreBusy": snap.get("coreBusy").cloned().unwrap_or_else(|| json!([])),
+            "uptimeSec": snap.get("uptimeSec").and_then(Value::as_u64).unwrap_or(0),
+            "svcTotal": snap.get("svcTotal").and_then(Value::as_u64).unwrap_or(0),
+            "taskCount": snap.get("taskCount").and_then(Value::as_u64).unwrap_or(0),
+            "procCount": snap.get("procCount").and_then(Value::as_u64).unwrap_or(0),
+        },
+        "mem": snap.get("mem").cloned().unwrap_or_else(|| json!({})),
+        "mmio": snap.get("mmio").cloned().unwrap_or_else(|| json!({})),
+        "devices": snap.get("devices").cloned().unwrap_or_else(|| json!({})),
+        "audio": audio,
+        "gpu": gpu,
+        "runtime": {
+            "zygoteActive": crate::app_host::zygote_is_active(),
+            "isolation": "per-app-process",
+        },
+    })
 }
 
 fn resolve_win_id(args: &Value, caller_win_id: i32) -> i32 {
@@ -2259,45 +2665,91 @@ fn svc_net_probe(args: &Value) -> Value {
     }
 }
 
-fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()?),
-        None => (host_port, 80u16),
-    };
-    if host.is_empty() || port == 0 {
-        return None;
+fn extract_http_headers(args: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(map) = args.get("headers").and_then(Value::as_object) {
+        for (k, v) in map {
+            let val = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if !k.trim().is_empty() {
+                out.push((k.trim().to_string(), val));
+            }
+        }
     }
-    Some((host.to_string(), port, path.to_string()))
+    out
+}
+
+fn svc_sys_exec(args: &Value) -> Value {
+    let command = args
+        .get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if command.is_empty() {
+        return json!({ "ok": false, "error": "missing command" });
+    }
+    let cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let timeout_ms = args
+        .get("timeoutMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(10_000)
+        .clamp(200, 30_000) as i32;
+
+    match crate::desk_ffi::sys_exec(command, cwd, timeout_ms) {
+        Ok(res) => json!({
+            "ok": !res.timed_out && res.exit_code == 0,
+            "exitCode": res.exit_code,
+            "output": res.output,
+            "timedOut": res.timed_out,
+            "truncated": res.truncated,
+        }),
+        Err(rc) => json!({
+            "ok": false,
+            "exitCode": -1,
+            "output": "",
+            "error": format!("exec failed (rc={rc})"),
+        }),
+    }
 }
 
 fn svc_net_fetch(args: &Value) -> Value {
-    let (host, port, path) = if let Some(url) = args.get("url").and_then(Value::as_str) {
-        match parse_http_url(url) {
+    let parsed = if let Some(url) = args.get("url").and_then(Value::as_str) {
+        match crate::http_transport::ParsedUrl::parse(url) {
             Some(parts) => parts,
             None => {
                 return json!({
                     "ok": false,
-                    "error": "invalid url (only http://host[:port][/path] supported)",
+                    "error": "invalid url (expected http:// or https://)",
                 });
             }
         }
     } else {
         let host = args.get("host").and_then(Value::as_str).unwrap_or("").trim();
+        let https = args.get("https").and_then(Value::as_bool).unwrap_or(false);
         let port = args
             .get("port")
             .and_then(Value::as_u64)
             .filter(|&p| p > 0 && p <= 65535)
-            .unwrap_or(80) as u16;
+            .unwrap_or(if https { 443 } else { 80 }) as u16;
         let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
         if host.is_empty() {
             return json!({ "ok": false, "error": "missing url or host" });
         }
-        (host.to_string(), port, path.to_string())
+        crate::http_transport::ParsedUrl {
+            https,
+            host: host.to_string(),
+            port,
+            path: path.to_string(),
+        }
     };
 
     let method = args
@@ -2307,59 +2759,47 @@ fn svc_net_fetch(args: &Value) -> Value {
         .trim()
         .to_uppercase();
     let method = match method.as_str() {
-        "GET" | "POST" | "PUT" | "DELETE" | "HEAD" => method,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => method,
         _ => return json!({ "ok": false, "error": "unsupported HTTP method" }),
     };
     let timeout_ms = args
         .get("timeoutMs")
         .and_then(Value::as_i64)
-        .unwrap_or(4000)
-        .clamp(200, 15000) as i32;
+        .unwrap_or(15_000)
+        .clamp(200, 120_000) as i32;
     let body_str = args.get("body").and_then(Value::as_str);
+    let headers = extract_http_headers(args);
+    let proxy = args
+        .get("proxy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let t0 = crate::desk_ffi::time_us();
-    match crate::desk_ffi::net_http_request(
-        &host,
-        port,
+    match crate::http_transport::http_fetch(
+        &parsed,
         &method,
-        &path,
+        &headers,
         body_str.map(str::as_bytes),
+        proxy,
         timeout_ms,
     ) {
-        Ok(raw) => {
-            let latency_ms = crate::desk_ffi::time_us().saturating_sub(t0) / 1000;
-            let (head, body) = match raw.find("\r\n\r\n") {
-                Some(pos) => (&raw[..pos], &raw[pos + 4..]),
-                None => match raw.find("\n\n") {
-                    Some(pos) => (&raw[..pos], &raw[pos + 2..]),
-                    None => (raw.as_str(), ""),
-                },
-            };
-            let mut lines = head.lines();
-            let status_line = lines.next().unwrap_or("").trim().to_string();
-            let status = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(0);
-            let mut headers = serde_json::Map::new();
-            for line in lines {
-                if let Some((k, v)) = line.split_once(':') {
-                    headers.insert(k.trim().to_lowercase(), Value::String(v.trim().to_string()));
-                }
+        Ok(resp) => {
+            let mut hdr_map = serde_json::Map::new();
+            for (k, v) in resp.headers {
+                hdr_map.insert(k, Value::String(v));
             }
             json!({
-                "ok": status > 0,
-                "status": status,
-                "statusLine": status_line,
-                "headers": Value::Object(headers),
-                "body": body,
-                "latencyMs": latency_ms,
+                "ok": resp.status > 0,
+                "status": resp.status,
+                "statusLine": resp.status_line,
+                "headers": Value::Object(hdr_map),
+                "body": resp.body,
+                "latencyMs": resp.latency_ms,
             })
         }
-        Err(rc) => json!({
+        Err(err) => json!({
             "ok": false,
-            "error": format!("http request failed (rc={rc})"),
+            "error": err,
         }),
     }
 }
@@ -2427,16 +2867,44 @@ fn svc_sse_open(args: &Value) -> Value {
     if url.is_empty() {
         return json!({ "ok": false, "error": "missing sse url" });
     }
+    let method = args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .trim()
+        .to_uppercase();
+    let headers = extract_http_headers(args);
+    let body = args
+        .get("body")
+        .and_then(Value::as_str)
+        .map(|s| s.as_bytes().to_vec());
     let last_event_id = args
         .get("lastEventId")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let proxy = args
+        .get("proxy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let timeout_ms = args
         .get("timeoutMs")
         .and_then(Value::as_i64)
-        .unwrap_or(6000)
-        .clamp(200, 15000) as i32;
-    match crate::sse_client::sse_open(url, last_event_id, timeout_ms) {
+        .unwrap_or(30_000)
+        .clamp(200, 120_000) as i32;
+    let opts = crate::sse_client::SseOpenOptions {
+        url: url.to_string(),
+        method,
+        headers,
+        body,
+        last_event_id,
+        proxy,
+        timeout_ms,
+    };
+    match crate::sse_client::sse_open_with_options(opts) {
         Ok(id) => json!({ "ok": true, "id": id }),
         Err(err) => json!({ "ok": false, "error": err }),
     }
@@ -2527,6 +2995,10 @@ fn svc_wifi_state() -> Value {
         "auth": parsed.get("auth").and_then(Value::as_str).unwrap_or(""),
         "cipher": parsed.get("cipher").and_then(Value::as_str).unwrap_or(""),
         "mac": parsed.get("mac").and_then(Value::as_str).unwrap_or(""),
+        "type": parsed.get("type").and_then(Value::as_str).unwrap_or(""),
+        "rxFrames": parsed.get("rx_frames").and_then(Value::as_u64).unwrap_or(0),
+        "txFrames": parsed.get("tx_frames").and_then(Value::as_u64).unwrap_or(0),
+        "sdioErrors": parsed.get("sdio_cmd_fails").and_then(Value::as_u64).unwrap_or(0),
         "net": net,
     })
 }
@@ -2663,6 +3135,9 @@ fn svc_bt_state() -> Value {
     let scanning = parse_bt_kv_i64(&raw, "scanning=").unwrap_or(0) != 0;
     let device_count = parse_bt_kv_i64(&raw, "devices=").unwrap_or(0);
     let pending = parse_bt_kv_i64(&raw, "pending=").unwrap_or(0);
+    let le_supported = parse_bt_kv_i64(&raw, "le_supported=").unwrap_or(0) != 0;
+    let le_state = parse_bt_kv_i64(&raw, "le_state=").unwrap_or(0);
+    let hogp_sub = parse_bt_kv_i64(&raw, "hogp_sub=").unwrap_or(0) != 0;
     json!({
         "ok": true,
         "available": true,
@@ -2671,6 +3146,9 @@ fn svc_bt_state() -> Value {
         "scanning": scanning,
         "deviceCount": device_count,
         "pending": pending,
+        "leSupported": le_supported,
+        "leState": le_state,
+        "hogpSub": hogp_sub,
         "raw": raw.trim(),
     })
 }
@@ -2696,6 +3174,8 @@ fn svc_bt_devices() -> Value {
         let rssi = parse_bt_kv_i64(line, "rssi=").unwrap_or(0);
         let connected = parse_bt_kv_i64(line, "connected=").unwrap_or(0) != 0;
         let paired = parse_bt_kv_i64(line, "paired=").unwrap_or(0) != 0;
+        let le = parse_bt_kv_i64(line, "le=").unwrap_or(0) != 0;
+        let appearance = parse_bt_kv_i64(line, "appearance=").unwrap_or(0);
         let name = line
             .find("name=")
             .map(|i| line[i + 5..].trim())
@@ -2708,6 +3188,8 @@ fn svc_bt_devices() -> Value {
             "rssi": rssi,
             "connected": connected,
             "paired": paired,
+            "le": le,
+            "appearance": appearance,
         }));
     }
     json!({ "ok": true, "available": true, "devices": devices })

@@ -1,0 +1,45 @@
+# Raspberry Pi Zero 2 W (BCM2710A1) boot configuration for EwokOS Desktop
+#
+# Memory split note:
+#   EwokOS raspix kernel (`hw_info_arch.c`) sets allocable_phy_mem_top to
+#   512MB - 64MB = 448MB (0x1C000000) and allocates pages top-down.
+#   Reserving 48MB for VideoCore places GPU RAM strictly at 464..512MB
+#   (0x1D000000..0x20000000), leaving a 16MB safety guard band so ARM kalloc
+#   can never overlap VideoCore firmware or the HDMI framebuffer.
+gpu_mem=48
+gpu_mem_512=48
+
+[all]
+arm_64bit=1
+enable_uart=1
+uart_2ndstage=0
+core_freq=250
+# Lock Cortex-A53 to rated 1000 MHz (Pi firmware otherwise idles at 600 MHz
+# because EwokOS has no Linux cpufreq governor). Keep core_freq=250 unchanged
+# so mini-UART / SDIO / SPI dividers stay exact.
+arm_freq=1000
+arm_freq_min=1000
+disable_overscan=1
+
+# Lock HDMI to clean CEA 720p60 (1280x720@60Hz) matching /etc/display.json so
+# 2K/4K monitors never negotiate an unsupported high-bandwidth mode or exceed
+# the 48MB VideoCore RAM budget. Boost TMDS signal for Zero 2 W mini-HDMI.
+hdmi_force_hotplug=1
+hdmi_group=1
+hdmi_mode=4
+hdmi_drive=2
+config_hdmi_boost=5
+# Allow both landscape (up to 1280x800) and portrait (e.g. 720x1280, 768x1024,
+# 600x1024, 480x800) framebuffers within the 48MB VideoCore VRAM budget.
+max_framebuffer_width=1280
+max_framebuffer_height=1280
+
+[pi02]
+core_freq=250
+dtparam=spi=on
+dtparam=i2c_arm=on
+
+[pi3]
+core_freq=250
+dtparam=spi=on
+dtparam=i2c_arm=on

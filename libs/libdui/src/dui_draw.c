@@ -249,11 +249,77 @@ void dui_draw_rrect_outline(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h
     if (t <= 0) return;
     int32_t x0, y0, x1, y1;
     if (!clip_rect(g, x, y, w, h, &x0, &y0, &x1, &y1)) return;
+    if ((color >> 24) == 0u) return;
     if (r < 0) r = 0;
+
+    /* Fast path for square outlines: 100% NEON span_fill, zero SDF/sqrtf. */
+    if (r == 0) {
+        int32_t top_end = y + t;
+        int32_t bot_start = y + h - t;
+        int32_t lx1 = x + t;
+        int32_t rx0 = x + w - t;
+        for (int32_t py = y0; py < y1; py++) {
+            if (py < top_end || py >= bot_start) {
+                span_fill(g, py, x0, x1, color);
+            } else {
+                int32_t a1 = lx1 < x1 ? lx1 : x1;
+                if (a1 > x0) span_fill(g, py, x0, a1, color);
+                int32_t b0 = rx0 > x0 ? rx0 : x0;
+                if (x1 > b0) span_fill(g, py, b0, x1, color);
+            }
+        }
+        return;
+    }
+
     float fx = (float)x, fy = (float)y, fw = (float)w, fh = (float)h, fr = (float)r;
     float ft = (float)t;
+    /* Straight edge bounds strictly outside corner squares (preserve exact fr for SDF). */
+    int32_t max_r = (w < h ? w : h) / 2;
+    int32_t eff_r = r > max_r ? max_r : r;
+    int32_t cr = eff_r + 2;
+    if (cr < t + 1) cr = t + 1;
+    int32_t top_end = y + t;
+    int32_t bot_start = y + h - t;
+    int32_t mid_y0 = y + cr;
+    int32_t mid_y1 = y + h - cr;
+    int32_t mid_x0 = x + cr;
+    int32_t mid_x1 = x + w - cr;
+    int32_t lx1 = x + t;
+    int32_t rx0 = x + w - t;
+
     for (int32_t py = y0; py < y1; py++) {
-        /* t + 1 inside the outline is past its inner edge: nothing to draw */
+        /* Pure vertical straight middle rows: left & right t-px edges are 100% opaque. */
+        if (py >= mid_y0 && py < mid_y1) {
+            int32_t a1 = lx1 < x1 ? lx1 : x1;
+            if (a1 > x0) span_fill(g, py, x0, a1, color);
+            int32_t b0 = rx0 > x0 ? rx0 : x0;
+            if (x1 > b0) span_fill(g, py, b0, x1, color);
+            continue;
+        }
+        /* Pure horizontal straight top/bottom rows: center span between corners is 100% solid. */
+        if ((py < top_end || py >= bot_start) && mid_x1 > mid_x0) {
+            int32_t hm0 = mid_x0 > x0 ? mid_x0 : x0;
+            int32_t hm1 = mid_x1 < x1 ? mid_x1 : x1;
+            for (int32_t px = x0; px < hm0; px++) {
+                float d = rrect_sdf((float)px + 0.5f, (float)py + 0.5f, fx, fy, fw, fh, fr);
+                int32_t outer = sdf_cov256(d);
+                float ci = f_clamp(0.5f + d + ft, 0.0f, 1.0f);
+                int32_t inner = (int32_t)(ci * 256.0f + 0.5f);
+                put_px(g, px, py, color, (uint32_t)(outer < inner ? outer : inner));
+            }
+            if (hm1 > hm0) {
+                span_fill(g, py, hm0, hm1, color);
+            }
+            for (int32_t px = hm1; px < x1; px++) {
+                float d = rrect_sdf((float)px + 0.5f, (float)py + 0.5f, fx, fy, fw, fh, fr);
+                int32_t outer = sdf_cov256(d);
+                float ci = f_clamp(0.5f + d + ft, 0.0f, 1.0f);
+                int32_t inner = (int32_t)(ci * 256.0f + 0.5f);
+                put_px(g, px, py, color, (uint32_t)(outer < inner ? outer : inner));
+            }
+            continue;
+        }
+        /* Corner arc rows: skip interior [s0, s1) and evaluate SDF only on corner pixels. */
         int32_t s0, s1;
         inner_span_in(py, x, y, w, h, r, t + 1, x0, x1, &s0, &s1);
         for (int32_t px = x0; px < x1; px++) {
@@ -262,9 +328,7 @@ void dui_draw_rrect_outline(gfx_t* g, int32_t x, int32_t y, int32_t w, int32_t h
                 continue;
             }
             float d = rrect_sdf((float)px + 0.5f, (float)py + 0.5f, fx, fy, fw, fh, fr);
-            /* outer edge coverage */
             int32_t outer = sdf_cov256(d);
-            /* inner edge coverage: inside at d <= -t */
             float ci = f_clamp(0.5f + d + ft, 0.0f, 1.0f);
             int32_t inner = (int32_t)(ci * 256.0f + 0.5f);
             int32_t cov = outer < inner ? outer : inner;

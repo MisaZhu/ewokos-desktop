@@ -1,0 +1,109 @@
+--- a/crates/nsh-base/src/term/mod.rs
++++ b/crates/nsh-base/src/term/mod.rs
+@@ -163,6 +163,10 @@
+     /// The size the latest layout gave while it waits to be applied, and
+     /// when: a drag of the box's edge lays it out every frame.
+     pending: Rc<Cell<Option<(TerminalSize, Instant)>>>,
++    /// Target row count while a resize waits out [`RESIZE_SETTLE`], used to
++    /// keep the bottom-aligned row list anchored at the top without jumping
++    /// downward during enlarge or blanking out during shrink.
++    pending_rows: Signal<Option<u16>>,
+     /// The component's owner: the wait for a pending size runs under it,
+     /// not under whatever asked for the size (the effect that sizes the
+     /// grid to a new font, which runs again and would cancel it).
+@@ -322,6 +326,36 @@
+ impl Term {
+     fn screen_size(&self, emu: &dyn TerminalEmulator) -> TerminalSize {
+         emu.screen_size().or(self.size.get()).unwrap_or_default()
++    }
++
++    /// Returns `(total_lines, displayed_screen_rows)` for the row list and IME
++    /// cursor sink. While a layout resize waits out [`RESIZE_SETTLE`], matches
++    /// the exact trailing blank-row delta `emu.resize` will apply so
++    /// `ListAlignment::Bottom` never shifts existing rows vertically.
++    fn displayed_counts(&self, emu: &dyn TerminalEmulator) -> (usize, usize) {
++        let emu_lines = emu.line_count();
++        let emu_rows = self.screen_size(emu).rows as usize;
++        let Some(target_rows) = self.pending_rows.get().map(|r| r as usize) else {
++            return (emu_lines, emu_rows);
++        };
++        if target_rows > emu_rows {
++            return (emu_lines + (target_rows - emu_rows), target_rows);
++        }
++        if target_rows < emu_rows && emu_lines > 0 {
++            let want_drop = emu_rows - target_rows;
++            let first_screen = emu_lines.saturating_sub(emu_rows);
++            let cursor_abs = first_screen + emu.cursor_position().row as usize;
++            let mut drop_blank = 0usize;
++            while drop_blank < want_drop && drop_blank < emu_lines {
++                let idx = emu_lines - 1 - drop_blank;
++                if idx <= cursor_abs || !emu.line(idx).runs.is_empty() {
++                    break;
++                }
++                drop_blank += 1;
++            }
++            return (emu_lines - drop_blank, emu_rows.saturating_sub(drop_blank));
++        }
++        (emu_lines, emu_rows)
+     }
+ 
+     fn focus(&self) {
+@@ -400,8 +434,14 @@
+         }
+         if self.size.get() == Some(size) {
+             self.pending.set(None);
++            if self.pending_rows.get_untracked().is_some() {
++                self.pending_rows.set(None);
++            }
+             return;
+         }
++        if self.pending_rows.get_untracked() != Some(size.rows) {
++            self.pending_rows.set(Some(size.rows));
++        }
+         let at = now() + RESIZE_SETTLE;
+         if self.pending.replace(Some((size, at))).is_none() {
+             self.resize_after(RESIZE_SETTLE);
+@@ -434,10 +474,16 @@
+         // The first layout reports its size even when it is the one the
+         // emulator starts at.
+         if self.size.get() == Some(size) {
++            if self.pending_rows.get_untracked().is_some() {
++                self.pending_rows.set(None);
++            }
+             return;
+         }
+         self.size.set(Some(size));
+         self.emu.borrow_mut().resize(size);
++        if self.pending_rows.get_untracked().is_some() {
++            self.pending_rows.set(None);
++        }
+         self.rev.update(|r| *r += 1);
+         self.cx
+             .emit(TerminalEvent::Resize(size.cols as u32, size.rows as u32));
+@@ -619,6 +665,7 @@
+         emu: Rc::new(RefCell::new(emu)),
+         size: Rc::new(Cell::new(None)),
+         pending: Rc::new(Cell::new(None)),
++        pending_rows: signal(None),
+         owner: Owner::current(),
+         rev: signal(0),
+         cx,
+@@ -666,7 +713,8 @@
+         let term = term.clone();
+         move || {
+             term.rev.get();
+-            term.emu.borrow().line_count()
++            let emu = term.emu.borrow();
++            term.displayed_counts(emu.as_ref()).0
+         }
+     };
+     let row_term = term.clone();
+@@ -1176,7 +1224,7 @@
+             let at = emu.cursor_position();
+             let frame = term.rows_frame.get();
+             let lh = lh.get();
+-            let rows = term.screen_size(emu.as_ref()).rows as f32;
++            let rows = term.displayed_counts(emu.as_ref()).1 as f32;
+             let above = (frame.size.height - lh * rows).max(Points(0.0));
+             point(
+                 frame.origin.x + cell_width.get() * at.col as f32,

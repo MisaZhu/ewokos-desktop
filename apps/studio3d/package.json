@@ -1,0 +1,161 @@
+{
+  "name": "@ewok/studio3d",
+  "version": "1.0.0",
+  "description": "Real-time GPU Subsurface 3D showcase studio for EwokOS",
+  "files": [
+    "app/",
+    "service/",
+    "widgets/",
+    "skill/",
+    "bundle.nshb"
+  ],
+  "entities": [
+    {
+      "id": "os.service.Studio3d",
+      "type": "service",
+      "name": "Studio 3D Service",
+      "entry": "service/studio3dService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless desk-3d subsurface renderer controller (scene, shading, lighting, camera orbit, zoom, fps)",
+      "capabilities": {
+        "host": [
+          "ewok.gpu.info",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      },
+      "actions": [
+        {
+          "key": "setScene",
+          "description": "Switch 3D scene (0..3)"
+        },
+        {
+          "key": "setShade",
+          "description": "Switch shading mode (0..3)"
+        },
+        {
+          "key": "setLight",
+          "description": "Switch lighting preset (0..2)"
+        },
+        {
+          "key": "orbit",
+          "description": "Orbit camera by (dyaw, dpitch)"
+        },
+        {
+          "key": "adjustZoom",
+          "description": "Adjust camera zoom delta"
+        },
+        {
+          "key": "toggleSpin",
+          "description": "Toggle auto-rotation"
+        },
+        {
+          "key": "cycleRefresh",
+          "description": "Cycle target refresh rate (60 / 120 / MAX)"
+        },
+        {
+          "key": "reset",
+          "description": "Reset camera transform"
+        }
+      ]
+    },
+    {
+      "id": "os.widget.Studio3dViewport",
+      "type": "widget",
+      "name": "Studio 3D Viewport",
+      "entry": "widgets/viewport/Studio3dViewportWidget.tsx",
+      "dependsOn": [
+        "os.service.Studio3d"
+      ],
+      "stateParams": [
+        {
+          "key": "scene",
+          "type": "number"
+        },
+        {
+          "key": "shade",
+          "type": "number"
+        },
+        {
+          "key": "light",
+          "type": "number"
+        },
+        {
+          "key": "fps",
+          "type": "number"
+        },
+        {
+          "key": "triangles",
+          "type": "number"
+        }
+      ],
+      "controlParams": [
+        {
+          "key": "setScene",
+          "description": "Select 3D mesh scene"
+        },
+        {
+          "key": "setShade",
+          "description": "Select shading mode"
+        },
+        {
+          "key": "toggleSpin",
+          "description": "Toggle auto-rotation"
+        }
+      ]
+    },
+    {
+      "id": "os.app.Studio3d",
+      "type": "app",
+      "shortId": "studio3d",
+      "name": "Studio 3D",
+      "role": "app",
+      "entry": "app/App.tsx",
+      "icon": "studio3d",
+      "category": "graphics",
+      "formFactors": [
+        "desktop",
+        "tablet",
+        "mobile"
+      ],
+      "orientation": "any",
+      "launchMode": "singleInstance",
+      "dockOrder": 50,
+      "pinned": false,
+      "accent": "#06b6d4",
+      "dependsOn": [
+        "os.service.Studio3d",
+        "os.widget.Studio3dViewport"
+      ],
+      "window": {
+        "title": "Studio 3D — GPU Subsurface",
+        "width": 1160,
+        "height": 760,
+        "minWidth": 360,
+        "minHeight": 260
+      },
+      "capabilities": {
+        "windows": true,
+        "host": [
+          "ewok.fs.read",
+          "ewok.gpu.info",
+          "ewok.window.setBackdrop",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      }
+    },
+    {
+      "id": "os.skill.Studio3d",
+      "type": "skill",
+      "name": "studio3d",
+      "entry": "skill/SKILL.md",
+      "description": "Control real-time 3D scene rendering, shading, lighting, camera orbit, and target FPS in Studio 3D."
+    }
+  ]
+}

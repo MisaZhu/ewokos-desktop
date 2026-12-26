@@ -113,6 +113,8 @@ static void test_sizes(void) {
     CHECK(desk_rep_payload_size(DESK_REQ_INJECT_INPUT) == 0);
     CHECK(desk_req_payload_size(DESK_REQ_CAPTURE_FRAME) == 24);
     CHECK(desk_rep_payload_size(DESK_REQ_CAPTURE_FRAME) == 24);
+    CHECK(sizeof(desk_capture_copyrect_t) == 16);
+    CHECK((DESK_CAPTURE_REP_HAS_COPYRECT & DESK_CAPTURE_DIRTY_PACK(127, 127, 127, 127)) == 0);
     CHECK(desk_evt_payload_size(DESK_EVT_DISPLAY_POWER) == 16);
     CHECK(desk_evt_payload_size(DESK_EVT_THEME_CHANGED) == 16);
     /* v1.3 theme RPC, WM policy, phased gestures, insets & lifecycle */

@@ -18,9 +18,15 @@ target/
 apps/*/.nsh/
 apps/*/bundle.js
 apps/*/bundle.nshc
+apps/*/bundle.nshb
 
 # WIP apps (excluded from git until complete)
 apps/agent/
+
+# Local per-board credential/config overrides (e.g. Wi-Fi network.json)
+boards/*/overlay.local/
+**/etc/wlan/network.json
+etc/wlan/network.json
 
 # OS & editor metadata
 .DS_Store

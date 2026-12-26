@@ -461,10 +461,17 @@ pub struct EwokGpuInfo {
 }
 
 unsafe extern "C" {
+    #[cfg(not(test))]
     fn ewok_klog_write(ptr: *const u8, len: usize);
+    #[cfg(not(test))]
     fn ewok_time_us() -> u64;
+    #[cfg(not(test))]
     fn ewok_sleep_ms(ms: u32);
     fn ewok_zygote_wakeup(pid: i32);
+    #[cfg(not(test))]
+    fn ewok_write_ready_file(path: *const c_char, data: *const u8, len: usize) -> i32;
+    #[cfg(not(test))]
+    fn ewok_pid_alive(pid: i32) -> i32;
 
     fn ewok_desk_connect(dev_path: *const c_char) -> *mut c_void;
     fn ewok_desk_connect_ex(dev_path: *const c_char, flags: u32) -> *mut c_void;
@@ -616,6 +623,14 @@ unsafe extern "C" {
         out_pixels: *mut *mut u32,
     ) -> i32;
     fn ewok_desk_surface_destroy(conn: *mut c_void, surf: *mut c_void) -> i32;
+    fn ewok_desk_surface_scroll_blit(
+        surf: *mut c_void,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        dy: i32,
+    ) -> i32;
 
     fn ewok_desk_win_create(
         conn: *mut c_void,
@@ -863,6 +878,12 @@ unsafe extern "C" {
     );
     fn ewok_dev_exists(dev_path: *const c_char) -> i32;
     fn ewok_dev_cmd(dev_path: *const c_char, cmd: *const c_char, out: *mut u8, cap: u32) -> i32;
+    #[cfg(not(test))]
+    fn ewok_sys_hardware_json(out: *mut u8, cap: u32) -> i32;
+    #[cfg(not(test))]
+    fn ewok_audio_query(out_vol: *mut i32, out_streams: *mut i32) -> i32;
+    #[cfg(not(test))]
+    fn ewok_audio_set_volume(vol: i32) -> i32;
     fn ewok_net_tcp_probe(
         host: *const c_char,
         port: u16,
@@ -881,21 +902,55 @@ unsafe extern "C" {
         out: *mut u8,
         out_cap: u32,
     ) -> i32;
+    #[cfg(not(test))]
     fn ewok_tcp_connect(host: *const c_char, port: u16, timeout_ms: i32) -> i32;
+    #[cfg(not(test))]
     fn ewok_tcp_set_nonblock(fd: i32, enable: i32) -> i32;
+    #[cfg(not(test))]
     fn ewok_tcp_send(fd: i32, data: *const u8, len: u32) -> i32;
+    #[cfg(not(test))]
     fn ewok_tcp_recv(fd: i32, out: *mut u8, cap: u32) -> i32;
+    #[cfg(not(test))]
     fn ewok_tcp_close(fd: i32);
+    #[cfg(not(test))]
+    fn ewok_tls_wrap(fd: i32, sni_host: *const c_char) -> i32;
+    #[cfg(not(test))]
+    fn ewok_tls_set_nonblock(handle: i32, enable: i32) -> i32;
+    #[cfg(not(test))]
+    fn ewok_tls_send(handle: i32, data: *const u8, len: u32) -> i32;
+    #[cfg(not(test))]
+    fn ewok_tls_recv(handle: i32, out: *mut u8, cap: u32) -> i32;
+    #[cfg(not(test))]
+    fn ewok_tls_close(handle: i32);
+    #[cfg(not(test))]
+    #[allow(clippy::too_many_arguments)]
+    fn ewok_sys_exec(
+        cmd: *const c_char,
+        cwd: *const c_char,
+        timeout_ms: i32,
+        out: *mut u8,
+        out_cap: u32,
+        out_exit_code: *mut i32,
+        out_timed_out: *mut i32,
+        out_truncated: *mut i32,
+    ) -> i32;
 }
 
 /// Logs a line to EwokOS serial `klog`.
 pub fn klog_line(msg: &str) {
-    let mut s = String::with_capacity(msg.len() + 1);
-    s.push_str(msg);
-    if !s.ends_with('\n') {
-        s.push('\n');
+    #[cfg(test)]
+    {
+        let _ = msg;
     }
-    unsafe { ewok_klog_write(s.as_ptr(), s.len()) };
+    #[cfg(not(test))]
+    {
+        let mut s = String::with_capacity(msg.len() + 1);
+        s.push_str(msg);
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        unsafe { ewok_klog_write(s.as_ptr(), s.len()) };
+    }
 }
 
 /// Drops the full-screen wallpaper copy once no large repaint has used it for `idle_us`.
@@ -919,18 +974,67 @@ pub fn mem_stat() -> [u64; 5] {
 
 /// Monotonic timestamp in microseconds from `deskd`.
 pub fn time_us() -> u64 {
-    unsafe { ewok_time_us() }
+    #[cfg(test)]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+    #[cfg(not(test))]
+    {
+        unsafe { ewok_time_us() }
+    }
 }
 
 /// Sleeps `ms` milliseconds.
 pub fn sleep_ms(ms: u32) {
-    unsafe { ewok_sleep_ms(ms) }
+    #[cfg(test)]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+    }
+    #[cfg(not(test))]
+    {
+        unsafe { ewok_sleep_ms(ms) }
+    }
 }
 
 /// Wakes `/bin/nsh --zygote` immediately via EwokOS `proc_wakeup_by` cross-core IPI.
 pub fn zygote_wakeup(pid: i32) {
     if pid > 0 {
         unsafe { ewok_zygote_wakeup(pid) };
+    }
+}
+
+/// Atomically publishes an IPC queue file on EwokOS `ramfsd`: writes under mode
+/// `0600`, closes the fd completely (`node->refs == 0`), and only then marks it
+/// ready with `chmod(0644)` so consumers never `unlink()` an open ramfs inode.
+pub fn write_ready_file(path: &str, data: &[u8]) -> bool {
+    #[cfg(test)]
+    {
+        std::fs::write(path, data).is_ok()
+    }
+    #[cfg(not(test))]
+    {
+        let Ok(cpath) = CString::new(path) else {
+            return false;
+        };
+        unsafe { ewok_write_ready_file(cpath.as_ptr(), data.as_ptr(), data.len()) == 0 }
+    }
+}
+
+/// Returns `true` if `pid` refers to a live (non-zombie) EwokOS process.
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(test)]
+    {
+        pid > 0
+    }
+    #[cfg(not(test))]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        unsafe { ewok_pid_alive(pid as i32) != 0 }
     }
 }
 
@@ -1302,6 +1406,17 @@ impl DeskConn {
     /// Destroys a previously created surface.
     pub fn destroy_surface(&self, surf: &EwokSurfaceInfo) -> i32 {
         unsafe { ewok_desk_surface_destroy(self.raw, surf.handle) }
+    }
+
+    /// Copies the preserved vertical scroll band from the previously presented
+    /// front buffer into the active back buffer via ARM64 NEON memcpy.
+    pub fn scroll_blit(&self, surf: &EwokSurfaceInfo, rect: [i32; 4], dy: i32) -> bool {
+        if surf.handle.is_null() {
+            return false;
+        }
+        unsafe {
+            ewok_desk_surface_scroll_blit(surf.handle, rect[0], rect[1], rect[2], rect[3], dy) == 0
+        }
     }
 
     /// Creates a `deskd` window bound to `surf`.
@@ -2031,6 +2146,57 @@ pub fn dev_cmd(dev_path: &str, cmd: &str) -> Result<String, i32> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Queries live EwokOS kernel hardware snapshot (CPU, memory, uptime, mounted
+/// hardware device nodes and their driver binaries) as a JSON string.
+#[cfg(not(test))]
+/// Snapshot kernel hardware/memory/CPU/driver telemetry as a JSON string.
+pub fn sys_hardware_json() -> Option<String> {
+    let mut buf = vec![0u8; 16_384];
+    let n = unsafe { ewok_sys_hardware_json(buf.as_mut_ptr(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(test)]
+/// Snapshot kernel hardware/memory/CPU/driver telemetry as a JSON string.
+pub fn sys_hardware_json() -> Option<String> {
+    None
+}
+
+/// Queries `/dev/audio` (`audiod`) master volume (`0..100`) and active stream count.
+#[cfg(not(test))]
+/// Query `/dev/audio` master volume (0..100) and active stream count.
+pub fn audio_query() -> Option<(i32, i32)> {
+    let mut vol: i32 = -1;
+    let mut streams: i32 = 0;
+    let rc = unsafe { ewok_audio_query(&mut vol, &mut streams) };
+    if rc == 0 { Some((vol, streams)) } else { None }
+}
+
+#[cfg(test)]
+/// Query `/dev/audio` master volume (0..100) and active stream count.
+pub fn audio_query() -> Option<(i32, i32)> {
+    None
+}
+
+/// Sets `/dev/audio` (`audiod`) master volume (`0..100`).
+#[cfg(not(test))]
+/// Set `/dev/audio` master output volume (clamped to 0..100).
+pub fn audio_set_volume(vol: i32) -> Result<i32, i32> {
+    let clamped = vol.clamp(0, 100);
+    let rc = unsafe { ewok_audio_set_volume(clamped) };
+    if rc == 0 { Ok(clamped) } else { Err(rc) }
+}
+
+#[cfg(test)]
+/// Set `/dev/audio` master output volume (clamped to 0..100).
+pub fn audio_set_volume(vol: i32) -> Result<i32, i32> {
+    Ok(vol.clamp(0, 100))
+}
+
 /// Performs a real TCP connect probe via EwokOS `libsocket` (`/dev/net0`),
 /// returning the measured round-trip handshake time in milliseconds.
 pub fn net_tcp_probe(host: &str, port: u16, timeout_ms: i32) -> Result<i32, i32> {
@@ -2080,14 +2246,28 @@ pub fn net_http_request(
 
 /// Connects a raw TCP socket via EwokOS `libsocket` (`/dev/net0`).
 pub fn tcp_connect(host: &str, port: u16, timeout_ms: i32) -> Result<i32, i32> {
-    let chost = CString::new(host).map_err(|_| -1)?;
-    let fd = unsafe { ewok_tcp_connect(chost.as_ptr(), port, timeout_ms) };
-    if fd >= 0 { Ok(fd) } else { Err(fd) }
+    #[cfg(test)]
+    {
+        host_test_tcp::connect(host, port, timeout_ms)
+    }
+    #[cfg(not(test))]
+    {
+        let chost = CString::new(host).map_err(|_| -1)?;
+        let fd = unsafe { ewok_tcp_connect(chost.as_ptr(), port, timeout_ms) };
+        if fd >= 0 { Ok(fd) } else { Err(fd) }
+    }
 }
 
 /// Toggles `O_NONBLOCK` on an open TCP socket fd.
 pub fn tcp_set_nonblock(fd: i32, enable: bool) -> i32 {
-    unsafe { ewok_tcp_set_nonblock(fd, if enable { 1 } else { 0 }) }
+    #[cfg(test)]
+    {
+        host_test_tcp::set_nonblock(fd, enable)
+    }
+    #[cfg(not(test))]
+    {
+        unsafe { ewok_tcp_set_nonblock(fd, if enable { 1 } else { 0 }) }
+    }
 }
 
 /// Sends all bytes on a TCP socket fd.
@@ -2095,8 +2275,15 @@ pub fn tcp_send(fd: i32, data: &[u8]) -> Result<usize, i32> {
     if data.is_empty() {
         return Ok(0);
     }
-    let rc = unsafe { ewok_tcp_send(fd, data.as_ptr(), data.len() as u32) };
-    if rc >= 0 { Ok(rc as usize) } else { Err(rc) }
+    #[cfg(test)]
+    {
+        host_test_tcp::send(fd, data)
+    }
+    #[cfg(not(test))]
+    {
+        let rc = unsafe { ewok_tcp_send(fd, data.as_ptr(), data.len() as u32) };
+        if rc >= 0 { Ok(rc as usize) } else { Err(rc) }
+    }
 }
 
 /// Outcome of a single TCP `recv` call.
@@ -2116,19 +2303,272 @@ pub fn tcp_recv(fd: i32, out: &mut [u8]) -> TcpRecv {
     if out.is_empty() {
         return TcpRecv::Data(0);
     }
-    let rc = unsafe { ewok_tcp_recv(fd, out.as_mut_ptr(), out.len() as u32) };
-    if rc > 0 {
-        TcpRecv::Data(rc as usize)
-    } else if rc == 0 {
-        TcpRecv::Eof
-    } else if rc == -2 {
-        TcpRecv::WouldBlock
-    } else {
-        TcpRecv::Err(rc)
+    #[cfg(test)]
+    {
+        host_test_tcp::recv(fd, out)
+    }
+    #[cfg(not(test))]
+    {
+        let rc = unsafe { ewok_tcp_recv(fd, out.as_mut_ptr(), out.len() as u32) };
+        if rc > 0 {
+            TcpRecv::Data(rc as usize)
+        } else if rc == 0 {
+            TcpRecv::Eof
+        } else if rc == -2 {
+            TcpRecv::WouldBlock
+        } else {
+            TcpRecv::Err(rc)
+        }
     }
 }
 
 /// Closes a TCP socket fd.
 pub fn tcp_close(fd: i32) {
-    unsafe { ewok_tcp_close(fd) };
+    #[cfg(test)]
+    {
+        host_test_tcp::close(fd);
+    }
+    #[cfg(not(test))]
+    {
+        unsafe { ewok_tcp_close(fd) };
+    }
+}
+
+/// Wraps an already-connected blocking TCP fd in native wolfSSL TLS (+ SNI).
+/// On success, ownership of `fd` transfers to the returned TLS handle.
+pub fn tls_wrap(fd: i32, sni_host: &str) -> Result<i32, i32> {
+    #[cfg(test)]
+    {
+        let _ = (fd, sni_host);
+        Err(-99)
+    }
+    #[cfg(not(test))]
+    {
+        let csni = CString::new(sni_host).map_err(|_| -1)?;
+        let handle = unsafe { ewok_tls_wrap(fd, csni.as_ptr()) };
+        if handle > 0 { Ok(handle) } else { Err(handle) }
+    }
+}
+
+/// Toggles `O_NONBLOCK` on the socket underlying a TLS handle.
+pub fn tls_set_nonblock(handle: i32, enable: bool) -> i32 {
+    #[cfg(test)]
+    {
+        let _ = (handle, enable);
+        -1
+    }
+    #[cfg(not(test))]
+    {
+        unsafe { ewok_tls_set_nonblock(handle, if enable { 1 } else { 0 }) }
+    }
+}
+
+/// Sends all bytes through a TLS handle.
+pub fn tls_send(handle: i32, data: &[u8]) -> Result<usize, i32> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(test)]
+    {
+        let _ = (handle, data);
+        Err(-99)
+    }
+    #[cfg(not(test))]
+    {
+        let rc = unsafe { ewok_tls_send(handle, data.as_ptr(), data.len() as u32) };
+        if rc >= 0 { Ok(rc as usize) } else { Err(rc) }
+    }
+}
+
+/// Performs one `wolfSSL_read` on a TLS handle.
+pub fn tls_recv(handle: i32, out: &mut [u8]) -> TcpRecv {
+    if out.is_empty() {
+        return TcpRecv::Data(0);
+    }
+    #[cfg(test)]
+    {
+        let _ = (handle, out);
+        TcpRecv::Err(-99)
+    }
+    #[cfg(not(test))]
+    {
+        let rc = unsafe { ewok_tls_recv(handle, out.as_mut_ptr(), out.len() as u32) };
+        if rc > 0 {
+            TcpRecv::Data(rc as usize)
+        } else if rc == 0 {
+            TcpRecv::Eof
+        } else if rc == -2 {
+            TcpRecv::WouldBlock
+        } else {
+            TcpRecv::Err(rc)
+        }
+    }
+}
+
+/// Shuts down and closes a TLS handle along with its underlying TCP fd.
+pub fn tls_close(handle: i32) {
+    #[cfg(test)]
+    {
+        let _ = handle;
+    }
+    #[cfg(not(test))]
+    {
+        unsafe { ewok_tls_close(handle) };
+    }
+}
+
+/// Result of executing a local command via `/bin/shell -c`.
+#[derive(Debug, Clone)]
+pub struct ExecResult {
+    /// Process exit status (`128 + sig` if killed by a signal).
+    pub exit_code: i32,
+    /// Captured merged stdout + stderr text.
+    pub output: String,
+    /// True if the command exceeded `timeout_ms` and was killed.
+    pub timed_out: bool,
+    /// True if output exceeded the 64 KiB capture cap.
+    pub truncated: bool,
+}
+
+/// Executes `cmd` via `/bin/shell -c` with merged stdout/stderr capture and timeout.
+pub fn sys_exec(cmd: &str, cwd: Option<&str>, timeout_ms: i32) -> Result<ExecResult, i32> {
+    #[cfg(test)]
+    {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(cmd);
+        if let Some(dir) = cwd.filter(|s| !s.is_empty()) {
+            command.current_dir(dir);
+        }
+        let _ = timeout_ms;
+        let out = command.output().map_err(|_| -4)?;
+        let mut combined = out.stdout;
+        combined.extend_from_slice(&out.stderr);
+        let max_len = 65_535;
+        let truncated = combined.len() > max_len;
+        if truncated {
+            combined.truncate(max_len);
+        }
+        Ok(ExecResult {
+            exit_code: out.status.code().unwrap_or(-1),
+            output: String::from_utf8_lossy(&combined).into_owned(),
+            timed_out: false,
+            truncated,
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let ccmd = CString::new(cmd).map_err(|_| -1)?;
+        let ccwd = match cwd.filter(|s| !s.is_empty()) {
+            Some(d) => Some(CString::new(d).map_err(|_| -1)?),
+            None => None,
+        };
+        let mut buf = vec![0u8; 65_536];
+        let mut exit_code: i32 = -1;
+        let mut timed_out: i32 = 0;
+        let mut truncated: i32 = 0;
+        let n = unsafe {
+            ewok_sys_exec(
+                ccmd.as_ptr(),
+                ccwd.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                timeout_ms,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut exit_code,
+                &mut timed_out,
+                &mut truncated,
+            )
+        };
+        if n < 0 {
+            return Err(n);
+        }
+        buf.truncate(n as usize);
+        Ok(ExecResult {
+            exit_code,
+            output: String::from_utf8_lossy(&buf).into_owned(),
+            timed_out: timed_out != 0,
+            truncated: truncated != 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod host_test_tcp {
+    use super::TcpRecv;
+    use std::collections::HashMap;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    struct Table {
+        next_fd: i32,
+        sockets: HashMap<i32, TcpStream>,
+    }
+
+    fn table() -> &'static Mutex<Table> {
+        static TBL: OnceLock<Mutex<Table>> = OnceLock::new();
+        TBL.get_or_init(|| {
+            Mutex::new(Table {
+                next_fd: 100,
+                sockets: HashMap::new(),
+            })
+        })
+    }
+
+    pub(super) fn connect(host: &str, port: u16, timeout_ms: i32) -> Result<i32, i32> {
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| -2)?
+            .next()
+            .ok_or(-2)?;
+        let timeout = Duration::from_millis(timeout_ms.clamp(200, 120_000) as u64);
+        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| -4)?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let mut t = table().lock().map_err(|_| -1)?;
+        let fd = t.next_fd;
+        t.next_fd += 1;
+        t.sockets.insert(fd, stream);
+        Ok(fd)
+    }
+
+    pub(super) fn set_nonblock(fd: i32, enable: bool) -> i32 {
+        let Ok(t) = table().lock() else { return -1 };
+        let Some(s) = t.sockets.get(&fd) else { return -1 };
+        if enable {
+            let _ = s.set_read_timeout(None);
+            let _ = s.set_write_timeout(None);
+        }
+        if s.set_nonblocking(enable).is_ok() { 0 } else { -1 }
+    }
+
+    pub(super) fn send(fd: i32, data: &[u8]) -> Result<usize, i32> {
+        let mut t = table().lock().map_err(|_| -1)?;
+        let s = t.sockets.get_mut(&fd).ok_or(-1)?;
+        s.write_all(data).map_err(|_| -1)?;
+        Ok(data.len())
+    }
+
+    pub(super) fn recv(fd: i32, out: &mut [u8]) -> TcpRecv {
+        let Ok(mut t) = table().lock() else {
+            return TcpRecv::Err(-1);
+        };
+        let Some(s) = t.sockets.get_mut(&fd) else {
+            return TcpRecv::Err(-1);
+        };
+        match s.read(out) {
+            Ok(0) => TcpRecv::Eof,
+            Ok(n) => TcpRecv::Data(n),
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                TcpRecv::WouldBlock
+            }
+            Err(_) => TcpRecv::Err(-1),
+        }
+    }
+
+    pub(super) fn close(fd: i32) {
+        if let Ok(mut t) = table().lock() {
+            t.sockets.remove(&fd);
+        }
+    }
 }

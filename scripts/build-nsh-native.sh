@@ -16,7 +16,13 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-EWOKOS_DIR="${EWOKOS_DIR:-$ROOT/../ewokos}"
+if [ -n "${EWOKOS_DIR:-}" ]; then
+    EWOKOS_DIR="$EWOKOS_DIR"
+elif [ -d "$ROOT/../../system/basic" ] || [ -d "$ROOT/../../kernel" ]; then
+    EWOKOS_DIR="$(cd "$ROOT/../.." && pwd)"
+else
+    EWOKOS_DIR="$ROOT/../ewokos"
+fi
 EWOK_SDK="${EWOKOS_SDK:-$EWOKOS_DIR/system/build_aarch64/virt}"
 if [ -z "${EWOK_TC:-}" ]; then
     CC_PATH="$(command -v aarch64-none-elf-gcc 2>/dev/null || true)"
@@ -48,7 +54,8 @@ NEWLIB_INC="$EWOK_TC_ROOT/aarch64-none-elf/include"
 LIBGCC="$("$EWOK_CC" -print-libgcc-file-name)"
 COMPAT_H="$ROOT/nsh/runtime/ewok_abi/ewok_compat.h"
 
-OUT_DIR="$ROOT/build/ewokos/aarch64"
+OUT_DIR="${EWOK_OUT:-$ROOT/build/ewokos/aarch64}"
+BOARD_BSP_LIBS="${BOARD_BSP_LIBS:--lbsp -larch_virt}"
 OBJ_DIR="$OUT_DIR/obj/nsh/runtime/ewok_abi"
 mkdir -p "$OBJ_DIR"
 
@@ -56,12 +63,13 @@ FEATURES="${NSH_RUNTIME_FEATURES:-${NSH_FEATURES:-profile-slim}}"
 RUST_LIB="$ROOT/target/aarch64-unknown-linux-musl/release/libnsh_ewokos_runtime.a"
 NSH_BIN="$OUT_DIR/nsh"
 FEATURES_STAMP="$OUT_DIR/.nsh-features"
+BUILD_SIG="${FEATURES}|${EWOK_SDK}|${BOARD_BSP_LIBS}"
 
 prev_features=""
 if [ -f "$FEATURES_STAMP" ]; then
     prev_features="$(cat "$FEATURES_STAMP" 2>/dev/null || true)"
 fi
-if [ "$prev_features" != "$FEATURES" ]; then
+if [ "$prev_features" != "$BUILD_SIG" ]; then
     FORCE_NSH=1
 fi
 
@@ -112,7 +120,7 @@ for f in main_entry musl_shim desk_bridge term_bridge; do
         -march=armv8-a -Wall -Wextra -fPIC \
         -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
         -Wno-unused-parameter -mno-outline-atomics -std=gnu11 \
-        -D__ewokos__=1 -DARCH_BOOST -O3 \
+        -D__ewokos__=1 -DARCH_BOOST -DWOLFSSL_USER_SETTINGS -O3 \
         -I"$EWOK_SDK/include" \
         -I"$ROOT/libs/protocol/include" \
         -I"$ROOT/libs/protocol/include/desk" \
@@ -132,9 +140,9 @@ echo "[nsh-native] linking $OUT_DIR/nsh"
     "$OUT_DIR/libdesk.a" \
     "$OUT_DIR/libdui.a" \
     -L"$EWOK_SDK/lib" \
-    -lsocket -ldisplayman -ldisplay -lgraph -lfont -lfreetype -liconbuf \
+    -lwolfssl -lsocket -ldisplayman -ldisplay -lgraph -lfont -lfreetype -liconbuf \
     -lg2dclient -lpng -ljpeg -lgif -ltga -lsvg -lz -lopenlibm -lkeyb -lmouse \
-    -lbsp -larch_virt -ltinyjson \
+    $BOARD_BSP_LIBS -ltinyjson \
     --start-group -lewoksys -lc -lgloss -lopenlibm "$LIBGCC" --end-group \
     -o "$OUT_DIR/nsh.unstripped"
 
@@ -149,5 +157,5 @@ fi
 
 cp "$OUT_DIR/nsh.unstripped" "$OUT_DIR/nsh"
 "$EWOK_STRIP" --strip-all "$OUT_DIR/nsh"
-printf '%s' "$FEATURES" > "$FEATURES_STAMP"
+printf '%s' "$BUILD_SIG" > "$FEATURES_STAMP"
 ls -lh "$OUT_DIR/nsh"

@@ -1,5 +1,5 @@
 //! The EwokOS services an app calls through `host.call("ewok.<name>", data)`
-//! (from `"nsh/host"`; the app's `nsh.json` grants them with
+//! (from `"nsh/host"`; the package's `package.json` entity grants them with
 //! `"capabilities": { "host": ["ewok.*"] }`).
 //!
 //! All services are answered locally in-process by `/bin/nsh` (`runtime/src/services.rs`).
@@ -32,6 +32,7 @@ pub const SERVICES: &[&str] = &[
     "fs.read",
     "fs.write",
     "apps.list",
+    "entities.list",
     "wm.subscribe",
     "wm.list",
     "wm.activate",
@@ -42,6 +43,10 @@ pub const SERVICES: &[&str] = &[
     "wm.setPolicy",
     "wm.setMinTarget",
     "sys.launch",
+    "sys.exec",
+    "sys.hardware",
+    "audio.info",
+    "audio.setVolume",
     "display.info",
     "display.setMode",
     "display.setConfig",
@@ -108,6 +113,11 @@ pub const SERVICES: &[&str] = &[
     "bt.state",
     "bt.devices",
     "bt.cmd",
+    "entity.publishState",
+    "entity.controlReply",
+    "entity.instances",
+    "entity.state",
+    "entity.control",
 ];
 
 /// A service call from the app, waiting for the runtime loop.

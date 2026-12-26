@@ -661,6 +661,10 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
     uint32_t fb_lin = g_font.srgb_to_lin[cb];
     uint32_t solid = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
     uint32_t rgb = (cr << 16) | (cg << 8) | cb;
+    bool have_prev_opaque = false;
+    uint32_t prev_dst = 0u;
+    uint32_t prev_dr_lin = 0u, prev_dg_lin = 0u, prev_db_lin = 0u;
+    const uint8_t* prev_cov_lut = g_font.cov_dark;
 
     for (int32_t j = sy0; j < sy1; j++) {
         const uint8_t* srow = gl->buf + (size_t)j * (size_t)bw;
@@ -686,6 +690,49 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
 
             uint32_t dst = drow[dx + i];
             uint32_t da = dst >> 24;
+
+            /* Fast path for opaque destination (99% of UI text on flat cards):
+             * cache unpacked linear RGB & polarity LUT across repeated bg pixels. */
+            if (da == 255u) {
+                if (!have_prev_opaque || dst != prev_dst) {
+                    uint32_t dr = (dst >> 16) & 0xFFu;
+                    uint32_t dg = (dst >> 8) & 0xFFu;
+                    uint32_t db = dst & 0xFFu;
+                    uint32_t bg_luma = (dr * 77u + dg * 150u + db * 29u) >> 8;
+                    prev_dst = dst;
+                    prev_dr_lin = g_font.srgb_to_lin[dr];
+                    prev_dg_lin = g_font.srgb_to_lin[dg];
+                    prev_db_lin = g_font.srgb_to_lin[db];
+                    prev_cov_lut = (fg_luma > bg_luma) ? g_font.cov_light : g_font.cov_dark;
+                    have_prev_opaque = true;
+                }
+                uint32_t eff = prev_cov_lut[cov];
+                uint32_t a;
+                if (ca == 255u) {
+                    a = eff;
+                } else {
+                    uint32_t t = ca * eff + 128u;
+                    a = (t + (t >> 8)) >> 8;
+                }
+                if (a == 0u)
+                    continue;
+                if (a == 255u) {
+                    drow[dx + i] = solid;
+                    continue;
+                }
+                uint32_t inv = 255u - a;
+                uint32_t lr = fr_lin * a + prev_dr_lin * inv + 128u;
+                uint32_t lg = fg_lin * a + prev_dg_lin * inv + 128u;
+                uint32_t lb = fb_lin * a + prev_db_lin * inv + 128u;
+                lr = (lr + (lr >> 8)) >> 8;
+                lg = (lg + (lg >> 8)) >> 8;
+                lb = (lb + (lb >> 8)) >> 8;
+                drow[dx + i] = 0xFF000000u |
+                        ((uint32_t)lin16_to_srgb8(lr) << 16) |
+                        ((uint32_t)lin16_to_srgb8(lg) << 8) |
+                        (uint32_t)lin16_to_srgb8(lb);
+                continue;
+            }
 
             /* Apply polarity-matched stem curve so both dark-on-light and
              * light-on-dark glyphs keep even visual weight and smooth edges. */
@@ -723,37 +770,23 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
             }
 
             uint32_t inv = 255u - a;
-            if (da == 255u) {
-                /* Fast zero-division opaque-dest gamma-correct blend in linear light. */
-                uint32_t lr = fr_lin * a + (uint32_t)g_font.srgb_to_lin[dr] * inv + 128u;
-                uint32_t lg = fg_lin * a + (uint32_t)g_font.srgb_to_lin[dg] * inv + 128u;
-                uint32_t lb = fb_lin * a + (uint32_t)g_font.srgb_to_lin[db] * inv + 128u;
-                lr = (lr + (lr >> 8)) >> 8;
-                lg = (lg + (lg >> 8)) >> 8;
-                lb = (lb + (lb >> 8)) >> 8;
-                drow[dx + i] = 0xFF000000u |
-                        ((uint32_t)lin16_to_srgb8(lr) << 16) |
-                        ((uint32_t)lin16_to_srgb8(lg) << 8) |
-                        (uint32_t)lin16_to_srgb8(lb);
-            } else {
-                /* Straight-alpha Porter-Duff over translucent surface (menus,
-                 * Dock, transparent menubar) in linear light. */
-                uint32_t dw_t = da * inv + 128u;
-                uint32_t dw = (dw_t + (dw_t >> 8)) >> 8;
-                uint32_t out_a = a + dw;
-                if (out_a == 0u) {
-                    drow[dx + i] = 0u;
-                    continue;
-                }
-                if (out_a > 255u) out_a = 255u;
-                uint32_t lr = (fr_lin * a + (uint32_t)g_font.srgb_to_lin[dr] * dw + (out_a >> 1)) / out_a;
-                uint32_t lg = (fg_lin * a + (uint32_t)g_font.srgb_to_lin[dg] * dw + (out_a >> 1)) / out_a;
-                uint32_t lb = (fb_lin * a + (uint32_t)g_font.srgb_to_lin[db] * dw + (out_a >> 1)) / out_a;
-                drow[dx + i] = (out_a << 24) |
-                        ((uint32_t)lin16_to_srgb8(lr) << 16) |
-                        ((uint32_t)lin16_to_srgb8(lg) << 8) |
-                        (uint32_t)lin16_to_srgb8(lb);
+            /* Straight-alpha Porter-Duff over translucent surface (menus,
+             * Dock, transparent menubar) in linear light. */
+            uint32_t dw_t = da * inv + 128u;
+            uint32_t dw = (dw_t + (dw_t >> 8)) >> 8;
+            uint32_t out_a = a + dw;
+            if (out_a == 0u) {
+                drow[dx + i] = 0u;
+                continue;
             }
+            if (out_a > 255u) out_a = 255u;
+            uint32_t lr = (fr_lin * a + (uint32_t)g_font.srgb_to_lin[dr] * dw + (out_a >> 1)) / out_a;
+            uint32_t lg = (fg_lin * a + (uint32_t)g_font.srgb_to_lin[dg] * dw + (out_a >> 1)) / out_a;
+            uint32_t lb = (fb_lin * a + (uint32_t)g_font.srgb_to_lin[db] * dw + (out_a >> 1)) / out_a;
+            drow[dx + i] = (out_a << 24) |
+                    ((uint32_t)lin16_to_srgb8(lr) << 16) |
+                    ((uint32_t)lin16_to_srgb8(lg) << 8) |
+                    (uint32_t)lin16_to_srgb8(lb);
         }
     }
 }

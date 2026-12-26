@@ -4,7 +4,7 @@
 //! double-buffered swapchains (`DESK_SURFACE_FLAG_DOUBLE_BUFFER`) and exact
 //! per-buffer dirty-rect tracking for partial rendering and minimal damage commits.
 
-use nsh_platform_ewokos::paint::PaintedFrame;
+use nsh_platform_ewokos::paint::{PaintedFrame, ScrollBlitPlan};
 use nsh_platform_ewokos::raster::ImageTable;
 use nsh_platform_ewokos::windows::{Role, Surface};
 use serde_json::Value;
@@ -45,6 +45,14 @@ fn union_rect_raw(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     let x1 = (a[0] + a[2]).max(b[0] + b[2]);
     let y1 = (a[1] + a[3]).max(b[1] + b[3]);
     [x0, y0, x1 - x0, y1 - y0]
+}
+
+#[inline]
+fn rect_contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
+    inner[0] >= outer[0]
+        && inner[1] >= outer[1]
+        && inner[0] + inner[2] <= outer[0] + outer[2]
+        && inner[1] + inner[3] <= outer[1] + outer[3]
 }
 
 #[inline]
@@ -115,8 +123,12 @@ pub struct DeskSurfaceSlot {
     bg_spec: Option<(String, String)>,
     /// Optional live compositor capture mirror overlay (v1.2).
     pub capture_preview: Option<CapturePreview>,
+    /// Avoid spamming klog if `CAPTURE_FRAME` fails repeatedly.
+    pub capture_err_logged: bool,
     /// Cached last rendered frame (for resize / background repaints / frame diffing).
     last_frame: Option<PaintedFrame>,
+    /// Verified vertical scroll-blit plan valid when `buf[front]` matches the previous frame.
+    pending_scroll_blit: Option<ScrollBlitPlan>,
     /// Last title sent to `deskd`.
     last_title: String,
     /// Last flags sent to `deskd`.
@@ -201,7 +213,9 @@ impl DeskSurfaceSlot {
             commit_damage: None,
             bg_spec: None,
             capture_preview: None,
+            capture_err_logged: false,
             last_frame: None,
+            pending_scroll_blit: None,
             last_title: title.to_string(),
             last_flags: wflags,
             was_maximized: conf.state == win_state::MAXIMIZED,
@@ -264,6 +278,7 @@ impl DeskSurfaceSlot {
         self.buf_damage = [None, None];
         self.commit_full_dirty = true;
         self.commit_damage = None;
+        self.pending_scroll_blit = None;
         self.dirty = true;
     }
 
@@ -544,15 +559,32 @@ impl DeskSurfaceSlot {
     ///
     /// Returns `true` if the frame changed and the surface was marked dirty.
     pub fn update_frame(&mut self, frame: PaintedFrame) -> bool {
+        let was_clean = !self.dirty;
+        self.pending_scroll_blit = None;
         if let Some(ref prev) = self.last_frame {
             if prev.content_eq(&frame) {
                 return false;
             }
-            let dmg = frame.compute_dirty_rect(
-                prev,
-                self.surf.width as i32,
-                self.surf.height as i32,
-            );
+            let sw = self.surf.width as i32;
+            let sh = self.surf.height as i32;
+            if was_clean
+                && self.bg_spec.is_none()
+                && let Some(plan) = frame.detect_scroll_blit(prev, sw, sh)
+            {
+                for b in 0..2 {
+                    if !self.buf_full_dirty[b] {
+                        merge_damage(&mut self.buf_damage[b], plan.clip);
+                    }
+                }
+                if !self.commit_full_dirty {
+                    merge_damage(&mut self.commit_damage, plan.clip);
+                }
+                self.pending_scroll_blit = Some(plan);
+                self.dirty = true;
+                self.last_frame = Some(frame);
+                return true;
+            }
+            let dmg = frame.compute_dirty_rect(prev, sw, sh);
             match dmg {
                 Some(r) => {
                     for b in 0..2 {
@@ -622,17 +654,39 @@ impl DeskSurfaceSlot {
         let idx = if dbl { self.draw_idx } else { 0 };
         let has_capture = self.capture_preview.is_some();
 
-        let paint_clip = if has_capture || self.buf_full_dirty[idx] {
-            None
-        } else {
-            self.buf_damage[idx]
-        };
-
         let bg_ref = self
             .bg_spec
             .as_ref()
             .map(|(p, f)| (p.as_str(), f.as_str()));
-        render_frame(&self.surf, frame, images, bg_ref, paint_clip);
+
+        // Fast path: pure vertical scroll — NEON-copy preserved pixel band from
+        // front -> back buffer and rasterize only the newly exposed strip.
+        let scroll_blitted = if let Some(plan) = self.pending_scroll_blit.take()
+            && !has_capture
+            && bg_ref.is_none()
+            && !self.buf_full_dirty[idx]
+            && self
+                .buf_damage[idx]
+                .is_none_or(|d| rect_contains(plan.clip, d))
+            && desk.scroll_blit(&self.surf, plan.copy_rect, plan.dy)
+        {
+            render_frame(&self.surf, frame, images, None, Some(plan.exposed_rect));
+            for extra in plan.extra_rects.into_iter().flatten() {
+                render_frame(&self.surf, frame, images, None, Some(extra));
+            }
+            true
+        } else {
+            false
+        };
+
+        if !scroll_blitted {
+            let paint_clip = if has_capture || self.buf_full_dirty[idx] {
+                None
+            } else {
+                self.buf_damage[idx]
+            };
+            render_frame(&self.surf, frame, images, bg_ref, paint_clip);
+        }
 
         let next_opaque = if self.alpha && matches!(self.role, Role::Normal | Role::Dialog) {
             Some(frame.compute_opaque_rect(self.surf.width as i32, self.surf.height as i32))
@@ -641,7 +695,7 @@ impl DeskSurfaceSlot {
         };
 
         if let Some(ref cp) = self.capture_preview {
-            let _ = desk.capture_blit(
+            let cap_rc = desk.capture_blit(
                 &self.surf,
                 cp.target_win_id,
                 cp.x,
@@ -651,6 +705,17 @@ impl DeskSurfaceSlot {
                 cp.radius,
                 cp.include_cursor,
             );
+            if cap_rc != 0 {
+                if !self.capture_err_logged {
+                    self.capture_err_logged = true;
+                    crate::desk_ffi::klog_line(&format!(
+                        "nsh: capture_blit failed win={} target={} rc={cap_rc}",
+                        self.conf.win_id, cp.target_win_id
+                    ));
+                }
+            } else {
+                self.capture_err_logged = false;
+            }
         }
 
         if let Some(next) = next_opaque {

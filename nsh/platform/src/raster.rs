@@ -167,6 +167,21 @@ fn decode_source(
     } else if source.uri.starts_with("data:") {
         let (_, bytes) = nsh_core::image::decode_data_uri(&source.uri).ok()?;
         bytes
+    } else if let Some(rel) = source.uri.strip_prefix("asset:/system/") {
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") || rel.contains('\\') {
+            return None;
+        }
+        let sys_path = std::path::Path::new("/usr/system").join(rel);
+        if sys_path.is_file() {
+            std::fs::read(sys_path).ok()?
+        } else if cfg!(not(target_os = "linux")) {
+            let host_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../usr/system")
+                .join(rel);
+            std::fs::read(host_path).ok()?
+        } else {
+            return None;
+        }
     } else if source.uri.starts_with("asset:/") {
         assets?.read(&source.uri).ok()?
     } else if let Some(path) = source.uri.strip_prefix("file://") {

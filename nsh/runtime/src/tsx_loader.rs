@@ -1,9 +1,13 @@
-//! Native on-device NSH app loader supporting:
-//! 1. Multi-file `.tsx`/`.ts`/`.jsx`/`.js` apps compiled directly on EwokOS via
-//!    pure-Rust `oxc` (`nsh_bundler::compile_module`) + QuickJS `Bundle.chunks`,
-//!    with mtime-validated on-device JS caching in `/tmp/nsh-cache/`.
-//! 2. Prebuilt `bundle.js` / `bundle.nshc` fallback (zero-compile fast path).
-//! 3. Full `nsh.json` manifest loading (`id`, `name`, `window`, `capabilities`).
+//! Native on-device EwokOS package & NSH app loader (`package.json`):
+//! 1. Unified npm-compatible `package.json` with top-level `"entities": [...]`
+//!    covering `app`, `widget`, `service`, and `skill`.
+//!    Decoupled from upstream `nsh`'s own `nsh.json` reader so future `nsh`
+//!    upgrades never conflict with EwokOS's package specification.
+//! 2. Prebuilt `bundle.nshb` (QuickJS bytecode pack for entry + chunks) fast
+//!    path, with on-device `oxc` (`nsh_bundler::compile_module`) + `/tmp/nsh-cache/`
+//!    mtime-validated fallback.
+//! 3. Nested package layout (`app/`, `service/`, `widget/`, `widgets/`, `skill/`)
+//!    with automatic root entry shim and `../shared/*` canonical chunk ids.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,15 +24,19 @@ use crate::desk_ffi::klog_line;
 
 /// Resolved NSH app ready to launch inside `MultiAppRuntime`.
 pub struct LoadedApp {
-    /// Logical app id (from `nsh.json` `"id"`, CLI override, or directory name).
+    /// Logical app id (CLI override, `package.json` `entities[].id`, or directory name).
     pub app_id: String,
+    /// Canonical dotted entity id (`package.json` `entities[].id`, e.g. `"os.app.Terminal"`).
+    pub entity_id: String,
+    /// Entity kind (`"app"` or `"widget"` for standalone widgets).
+    pub entity_type: String,
     /// Short alias (e.g. `"finder"`, `"music"`).
     pub short_id: String,
     /// App role: `"app"` (default) or `"shell"`.
     pub role: String,
     /// Human-readable default window title.
     pub title: String,
-    /// App root directory (used for `assets/` resolution).
+    /// Package root directory (used for `assets/` resolution).
     pub root_dir: PathBuf,
     /// Whether this app may hibernate (snapshot + exit) after extended background idle.
     pub hibernatable: bool,
@@ -37,23 +45,49 @@ pub struct LoadedApp {
 }
 
 impl LoadedApp {
-    /// Returns `true` when this app declares `"role": "shell"` in `nsh.json`.
+    /// Returns `true` when this package's launchable app declares `"role": "shell"`.
     pub fn is_shell(&self) -> bool {
         self.role == "shell"
     }
 }
 
-/// Returns `true` if `path` is an installed NSH shell directory (`nsh.json`
-/// declares `"role": "shell"`). Rejects non-shell apps and missing paths.
+/// Reads `<root>/package.json` and returns it only when it declares top-level `"entities": [...]`.
+pub fn read_package(root: &Path) -> Option<Value> {
+    let p = root.join("package.json");
+    let text = fs::read_to_string(&p).ok()?;
+    let v = serde_json::from_str::<Value>(&text).ok()?;
+    v.get("entities").and_then(Value::as_array)?;
+    Some(v)
+}
+
+/// Returns the primary launchable windowed entity from a parsed `package.json`:
+/// first `"type": "app"`, otherwise the first `"type": "widget"` with `"standalone": true`.
+pub fn primary_launch_entity(pkg: &Value) -> Option<&Value> {
+    let entities = pkg.get("entities").and_then(Value::as_array)?;
+    entities
+        .iter()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("app"))
+        .or_else(|| {
+            entities.iter().find(|e| {
+                e.get("type").and_then(Value::as_str) == Some("widget")
+                    && e.get("standalone").and_then(Value::as_bool) == Some(true)
+            })
+        })
+}
+
+/// Returns `true` if `path` is an installed NSH shell package (`package.json`
+/// declares a launchable entity with `"role": "shell"`).
 pub fn is_valid_shell_target(path: &str) -> bool {
     let p = Path::new(path);
     if !p.is_dir() {
         return false;
     }
-    if let Some(m) = read_manifest(p) {
-        return m.get("role").and_then(Value::as_str) == Some("shell");
+    if let Some(pkg) = read_package(p)
+        && let Some(ent) = primary_launch_entity(&pkg)
+    {
+        return ent.get("role").and_then(Value::as_str) == Some("shell");
     }
-    path == "/apps/desktop" || path == "/apps/desktop-mobile"
+    false
 }
 
 /// Derives the logical session mode string (`"mobile"` or `"desktop"`) for a
@@ -65,8 +99,9 @@ pub fn shell_mode_for_path(path: &str) -> &'static str {
     if path == "/apps/desktop" {
         return "desktop";
     }
-    if let Some(m) = read_manifest(Path::new(path))
-        && let Some(arr) = m.get("formFactors").and_then(Value::as_array)
+    if let Some(pkg) = read_package(Path::new(path))
+        && let Some(ent) = primary_launch_entity(&pkg)
+        && let Some(arr) = ent.get("formFactors").and_then(Value::as_array)
     {
         let has_mobile = arr.iter().any(|v| v.as_str() == Some("mobile"));
         let has_desktop = arr.iter().any(|v| v.as_str() == Some("desktop"));
@@ -181,8 +216,125 @@ fn discover_icon_file(path: &Path, dir_name: &str) -> Option<String> {
     Some(format!("asset:/__apps__/{dir_name}/res/icon.png"))
 }
 
-/// Scans `/apps/*/nsh.json`, native EwokOS X applications (`/apps/<dir>/<dir>`),
-/// and optional `/etc/desk/apps.json` native apps to produce the App Manifest v1
+/// Scans `/apps/*/package.json` and returns the flat entity registry across all
+/// four EwokOS entity classes (`app`, `widget`, `service`, `skill`).
+pub fn discover_entities_registry(
+    filter_type: Option<&str>,
+    filter_package: Option<&str>,
+) -> Vec<Value> {
+    discover_entities_in_root(Path::new("/apps"), filter_type, filter_package)
+}
+
+/// Scans an explicit `apps_root` for `*/package.json` and emits every declared
+/// `app` / `widget` / `service` / `skill` entity in flat registry order.
+pub fn discover_entities_in_root(
+    apps_root: &Path,
+    filter_type: Option<&str>,
+    filter_package: Option<&str>,
+) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let prefix = apps_root.to_string_lossy();
+    let prefix = prefix.trim_end_matches('/');
+
+    let Ok(rd) = fs::read_dir(apps_root) else {
+        return out;
+    };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+
+    for p in dirs {
+        let dir_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if dir_name.is_empty() || dir_name == "shared" || dir_name.starts_with('.') {
+            continue;
+        }
+        let Some(pkg) = read_package(&p) else {
+            continue;
+        };
+        let pkg_name = pkg
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(dir_name)
+            .to_string();
+        if let Some(want_pkg) = filter_package
+            && pkg_name != want_pkg
+            && dir_name != want_pkg
+        {
+            continue;
+        }
+        let pkg_ver = pkg
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0")
+            .to_string();
+        let pkg_dir = format!("{prefix}/{dir_name}");
+        let Some(entities) = pkg.get("entities").and_then(Value::as_array) else {
+            continue;
+        };
+
+        for ent in entities {
+            let Some(id) = ent.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(kind) = ent.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(want_type) = filter_type
+                && kind != want_type
+            {
+                continue;
+            }
+            let entry_rel = ent.get("entry").and_then(Value::as_str).unwrap_or("");
+            let entry_abs = if entry_rel.is_empty() {
+                pkg_dir.clone()
+            } else {
+                format!("{pkg_dir}/{entry_rel}")
+            };
+            let mut item = json!({
+                "id": id,
+                "type": kind,
+                "package": pkg_name,
+                "version": pkg_ver,
+                "packageDir": pkg_dir,
+                "entry": entry_abs,
+                "name": ent.get("name").and_then(Value::as_str).unwrap_or(id),
+                "description": ent.get("description").and_then(Value::as_str).unwrap_or(""),
+            });
+            if let Some(obj) = item.as_object_mut() {
+                for key in [
+                    "shortId",
+                    "role",
+                    "standalone",
+                    "runtime",
+                    "singleton",
+                    "dependsOn",
+                    "actions",
+                    "queryParams",
+                    "stateParams",
+                    "controlParams",
+                ] {
+                    if let Some(v) = ent.get(key) {
+                        obj.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+            out.push(item);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        let ta = a.get("type").and_then(Value::as_str).unwrap_or("");
+        let tb = b.get("type").and_then(Value::as_str).unwrap_or("");
+        ta.cmp(tb).then_with(|| {
+            let ia = a.get("id").and_then(Value::as_str).unwrap_or("");
+            let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
+            ia.cmp(ib)
+        })
+    });
+    out
+}
+
+/// Scans `/apps/*/package.json`, native EwokOS X applications (`/apps/<dir>/<dir>`),
+/// and optional `/etc/desk/apps.json` native apps to produce the launchable app
 /// registry returned by `ewok.apps.list`.
 pub fn discover_apps_registry(filter_role: Option<&str>, form_factor: Option<&str>) -> Vec<Value> {
     discover_apps_in_root(
@@ -194,7 +346,7 @@ pub fn discover_apps_registry(filter_role: Option<&str>, form_factor: Option<&st
 }
 
 /// Scans an explicit `apps_root` directory (and optional `apps.json` manifest)
-/// for both NSH apps (`nsh.json`) and native EwokOS X apps (`<dir>/<dir>`).
+/// for EwokOS packages (`package.json`) and native EwokOS X apps (`<dir>/<dir>`).
 pub fn discover_apps_in_root(
     apps_root: &Path,
     apps_json_path: Option<&Path>,
@@ -219,7 +371,7 @@ pub fn discover_apps_in_root(
             if dir_name.is_empty() || dir_name == "shared" || dir_name.starts_with('.') {
                 continue;
             }
-            let Some(m) = read_manifest(&p) else {
+            let Some(pkg) = read_package(&p) else {
                 // Native EwokOS X app fallback: `/apps/<dir>/<dir>` executable
                 // with optional native PNG icon `/apps/<dir>/res/icon.png`.
                 let bin_path = p.join(&dir_name);
@@ -260,6 +412,7 @@ pub fn discover_apps_in_root(
                     "shortId": short_id,
                     "name": name,
                     "role": "app",
+                    "entityType": "app",
                     "path": format!("{apps_root_prefix}/{dir_name}/{dir_name}"),
                     "icon": dir_name,
                     "category": category,
@@ -280,6 +433,12 @@ pub fn discover_apps_in_root(
                 entries.push(entry);
                 continue;
             };
+
+            // Pure service/skill/library packages have no launchable window entity.
+            let Some(m) = primary_launch_entity(&pkg) else {
+                continue;
+            };
+            let entity_type = m.get("type").and_then(Value::as_str).unwrap_or("app");
             let id = m
                 .get("id")
                 .and_then(Value::as_str)
@@ -347,12 +506,23 @@ pub fn discover_apps_in_root(
                 .and_then(Value::as_str)
                 .unwrap_or("#3b82f6")
                 .to_string();
+            let pkg_name = pkg
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&dir_name);
+            let pkg_version = pkg
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.0");
             let path = format!("{apps_root_prefix}/{dir_name}");
             entries.push(json!({
                 "id": id,
                 "shortId": short_id,
                 "name": name,
                 "role": role,
+                "entityType": entity_type,
+                "package": pkg_name,
+                "version": pkg_version,
                 "path": path,
                 "icon": icon,
                 "category": category,
@@ -401,8 +571,8 @@ pub fn discover_apps_in_root(
     entries
 }
 
-/// Loads an NSH app from `target` (either a directory like `/apps/desktop` or a
-/// single `.tsx`/`.js`/`.nshc` file).
+/// Loads an NSH package from `target` (either a package directory like `/apps/desktop`
+/// containing `package.json`, or a single `.tsx`/`.js`/`.nshb`/`.nshc` file).
 pub fn load_app(target: &str, app_id_override: Option<&str>) -> Result<LoadedApp, String> {
     let target_path = Path::new(target);
     if !target_path.exists() {
@@ -421,40 +591,51 @@ pub fn load_app(target: &str, app_id_override: Option<&str>) -> Result<LoadedApp
         )
     };
 
-    let manifest = read_manifest(&root_dir);
+    let pkg = read_package(&root_dir);
+    let entity = pkg.as_ref().and_then(primary_launch_entity);
     let dir_name = root_dir
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("app")
         .to_string();
 
+    let manifest_entity_id = entity
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
     let app_id = app_id_override
         .map(ToString::to_string)
-        .or_else(|| {
-            manifest
-                .as_ref()
-                .and_then(|m| m.get("id"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-        })
+        .or_else(|| manifest_entity_id.clone())
         .unwrap_or_else(|| dir_name.clone());
 
-    let short_id = manifest
-        .as_ref()
+    // Preserve canonical dotted entity id (e.g. `os.app.Terminal`) even when Dock
+    // launches with a short `--app-id terminal` override.
+    let entity_id = app_id_override
+        .filter(|s| s.contains('.'))
+        .map(ToString::to_string)
+        .or(manifest_entity_id)
+        .unwrap_or_else(|| app_id.clone());
+
+    let entity_type = entity
+        .and_then(|m| m.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("app")
+        .to_string();
+
+    let short_id = entity
         .and_then(|m| m.get("shortId"))
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .unwrap_or_else(|| dir_name.clone());
 
-    let role = manifest
-        .as_ref()
+    let role = entity
         .and_then(|m| m.get("role"))
         .and_then(Value::as_str)
         .unwrap_or("app")
         .to_string();
 
-    let title = manifest
-        .as_ref()
+    let title = entity
         .and_then(|m| {
             m.get("window")
                 .and_then(|w| w.get("title"))
@@ -464,17 +645,28 @@ pub fn load_app(target: &str, app_id_override: Option<&str>) -> Result<LoadedApp
         .unwrap_or(&dir_name)
         .to_string();
 
-    let hibernatable = manifest
-        .as_ref()
+    let hibernatable = entity
         .and_then(|m| m.get("hibernatable"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    let mut bundle = load_bundle(&root_dir, explicit_file.as_deref())?;
-    apply_manifest(&mut bundle, &app_id, manifest.as_ref())?;
+    let entry_rel = entity
+        .and_then(|m| m.get("entry"))
+        .and_then(Value::as_str);
+
+    let mut bundle = load_bundle(
+        &root_dir,
+        explicit_file.as_deref(),
+        entry_rel,
+        &entity_id,
+        &entity_type,
+    )?;
+    apply_entity_manifest(&mut bundle, &app_id, entity)?;
 
     Ok(LoadedApp {
         app_id,
+        entity_id,
+        entity_type,
         short_id,
         role,
         title,
@@ -484,30 +676,18 @@ pub fn load_app(target: &str, app_id_override: Option<&str>) -> Result<LoadedApp
     })
 }
 
-fn read_manifest(root: &Path) -> Option<Value> {
-    for name in ["nsh.json", "app.json"] {
-        let p = root.join(name);
-        if let Ok(text) = fs::read_to_string(&p)
-            && let Ok(v) = serde_json::from_str::<Value>(&text)
-        {
-            return Some(v);
-        }
-    }
-    None
-}
-
-fn apply_manifest(
+fn apply_entity_manifest(
     bundle: &mut Bundle,
     app_id: &str,
-    manifest: Option<&Value>,
+    entity: Option<&Value>,
 ) -> Result<(), String> {
     bundle.app_id = Some(app_id.to_string());
     let mut policy = Policy::development();
-    // Default-deny: an app without an explicit `"capabilities"` block in
-    // `nsh.json` receives zero host capabilities instead of `Capabilities::all()`.
+    // Default-deny: an entity without an explicit `"capabilities"` block in
+    // `package.json` receives zero host capabilities instead of `Capabilities::all()`.
     policy.declared = Some(Capabilities::default());
 
-    if let Some(m) = manifest {
+    if let Some(m) = entity {
         if let Some(caps) = m.get("capabilities") {
             let (declared, _dropped) = Capabilities::from_json_lenient(caps)?;
             policy.declared = Some(declared);
@@ -529,6 +709,8 @@ fn apply_manifest(
                 "ewok.state.save",
                 "ewok.state.load",
                 "ewok.lifecycle.setKeepAlive",
+                "ewok.entity.publishState",
+                "ewok.entity.controlReply",
             ] {
                 if !caps.host.iter().any(|h| h == builtin) {
                     caps.host.push(builtin.to_string());
@@ -541,15 +723,21 @@ fn apply_manifest(
     Ok(())
 }
 
-fn load_bundle(root: &Path, explicit_file: Option<&Path>) -> Result<Bundle, String> {
+fn load_bundle(
+    root: &Path,
+    explicit_file: Option<&Path>,
+    entry_rel: Option<&str>,
+    root_entity_id: &str,
+    root_entity_type: &str,
+) -> Result<Bundle, String> {
     if let Some(file) = explicit_file {
-        return load_single_entry(root, file);
+        return load_single_entry(root, file, root_entity_id, root_entity_type);
     }
 
     // Prefer precompiled `bundle.nshb` (QuickJS bytecode pack for entry + chunks)
     // when it exists, matches this runtime's QuickJS `BYTECODE_VERSION`, and is
-    // at least as new as the app & shared `.tsx/.ts` source trees.
-    let tsx_entry = find_tsx_entry(root);
+    // at least as new as the package & shared `.tsx/.ts` source trees.
+    let tsx_entry = resolve_entry_file(root, entry_rel);
     let prebuilt_nshb = root.join("bundle.nshb");
     let prebuilt_nshc = root.join("bundle.nshc");
     let prebuilt_js = root.join("bundle.js");
@@ -569,8 +757,6 @@ fn load_bundle(root: &Path, explicit_file: Option<&Path>) -> Result<Bundle, Stri
         }
     }
 
-    // If a single-file prebuilt bundle exists AND is at least as new as the
-    // source tree, use it directly for instant startup.
     if prebuilt_nshc.is_file() && !sources_newer_than(root, &prebuilt_nshc) {
         let bytes = fs::read(&prebuilt_nshc).map_err(|e| format!("read bundle.nshc: {e}"))?;
         return Ok(unsafe { Bundle::bytecode(bytes) });
@@ -581,7 +767,7 @@ fn load_bundle(root: &Path, explicit_file: Option<&Path>) -> Result<Bundle, Stri
     }
 
     if let Some(entry) = tsx_entry {
-        return compile_tsx_project(root, &entry);
+        return compile_tsx_project(root, &entry, root_entity_id, root_entity_type);
     }
 
     if prebuilt_nshb.is_file() {
@@ -597,9 +783,25 @@ fn load_bundle(root: &Path, explicit_file: Option<&Path>) -> Result<Bundle, Stri
     }
 
     Err(format!(
-        "no App.tsx, bundle.nshb, bundle.js, or bundle.nshc found in {}",
+        "no launchable entry, bundle.nshb, bundle.js, or bundle.nshc found in {}",
         root.display()
     ))
+}
+
+fn resolve_entry_file(root: &Path, entry_rel: Option<&str>) -> Option<PathBuf> {
+    if let Some(rel) = entry_rel {
+        let p = root.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for rel in ["app/App.tsx", "App.tsx", "index.tsx"] {
+        let p = root.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn load_nshb(path: &Path) -> Result<Bundle, String> {
@@ -682,7 +884,12 @@ fn shared_sources_newer_than(root: &Path, artifact: &Path) -> bool {
     shared_dir.is_some_and(|dir| sources_newer_than(&dir, artifact))
 }
 
-fn load_single_entry(root: &Path, file: &Path) -> Result<Bundle, String> {
+fn load_single_entry(
+    root: &Path,
+    file: &Path,
+    root_entity_id: &str,
+    root_entity_type: &str,
+) -> Result<Bundle, String> {
     match file.extension().and_then(|e| e.to_str()) {
         Some("nshb") => load_nshb(file),
         Some("nshc") => {
@@ -694,19 +901,11 @@ fn load_single_entry(root: &Path, file: &Path) -> Result<Bundle, String> {
                 fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
             Ok(Bundle::source(code))
         }
-        Some("tsx" | "ts" | "jsx") => compile_tsx_project(root, file),
+        Some("tsx" | "ts" | "jsx") => {
+            compile_tsx_project(root, file, root_entity_id, root_entity_type)
+        }
         _ => Err(format!("unsupported entry file: {}", file.display())),
     }
-}
-
-fn find_tsx_entry(root: &Path) -> Option<PathBuf> {
-    for rel in ["App.tsx", "src/App.tsx", "index.tsx", "src/index.tsx"] {
-        let p = root.join(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
 }
 
 fn file_stamp(path: &Path) -> (u64, u64) {
@@ -745,7 +944,13 @@ fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with('.') || name == "node_modules" || name == "dist" || name == "build" {
+        if name.starts_with('.')
+            || name == "node_modules"
+            || name == "dist"
+            || name == "build"
+            || name == "assets"
+            || name == "skill"
+        {
             continue;
         }
         if path.is_dir() {
@@ -766,34 +971,60 @@ fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)
 }
 
 #[cfg(feature = "tsx")]
-fn compile_tsx_project(root: &Path, entry: &Path) -> Result<Bundle, String> {
+fn compile_tsx_project(
+    root: &Path,
+    entry: &Path,
+    root_entity_id: &str,
+    root_entity_type: &str,
+) -> Result<Bundle, String> {
     let ui_sets: Vec<SetDescription> = vec![crate::base_registry().into()];
-    let module_root = entry.parent().unwrap_or(root);
     let entry_rel = entry
-        .strip_prefix(module_root)
+        .strip_prefix(root)
         .ok()
         .and_then(|p| p.to_str())
         .unwrap_or("App.tsx")
         .replace('\\', "/");
-
-    let entry_code = compile_file_cached(entry, &entry_rel, &ui_sets)?;
+    let entry_in_subdir = entry_rel.contains('/');
+    let entry_stem = strip_script_ext(&entry_rel);
 
     let mut all_files = Vec::new();
-    collect_source_files(module_root, module_root, &mut all_files);
+    collect_source_files(root, root, &mut all_files);
 
     let mut chunks = Vec::new();
-    for (abs, rel) in all_files {
-        if abs == entry {
-            continue;
-        }
-        let code = compile_file_cached(&abs, &rel, &ui_sets)?;
-        let stem = strip_script_ext(&rel);
-        chunks.push(Chunk::source(stem, code));
-    }
+    let meta_src = format!(
+        "globalThis.__EWOK_ROOT_ENTITY = {{ id: {}, type: {} }};\n",
+        serde_json::to_string(root_entity_id).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::to_string(root_entity_type).unwrap_or_else(|_| "\"app\"".to_string()),
+    );
+    chunks.push(Chunk::source("__ewok_root_meta", meta_src));
 
-    // Automatically inject shared CSS-token modules from `/apps/shared/*.{ts,tsx}`
-    // so every app can `import { ... } from "./shared/theme"` cleanly.
-    let shared_dir = module_root
+    let entry_code = if entry_in_subdir {
+        // Compile all package files (including the nested entry) as package-relative
+        // chunks so relative imports (`../service/...`, `../../shared/...`) resolve
+        // identically to the real filesystem under QuickJS `normalize_chunk`.
+        for (abs, rel) in all_files {
+            let code = compile_file_cached(&abs, &rel, &ui_sets)?;
+            let stem = strip_script_ext(&rel);
+            chunks.push(Chunk::source(stem, code));
+        }
+        format!("import \"./__ewok_root_meta\";\nimport \"./{entry_stem}\";\n")
+    } else {
+        let code = compile_file_cached(entry, &entry_rel, &ui_sets)?;
+        for (abs, rel) in all_files {
+            if abs == entry {
+                continue;
+            }
+            let c = compile_file_cached(&abs, &rel, &ui_sets)?;
+            let stem = strip_script_ext(&rel);
+            chunks.push(Chunk::source(stem, c));
+        }
+        format!("import \"./__ewok_root_meta\";\n{code}")
+    };
+
+    // Inject system shared modules from `/apps/shared/*.{ts,tsx}` under canonical
+    // `../shared/<stem>` chunk ids, which match `../shared/*`, `../../shared/*`,
+    // and `../../../shared/*` after QuickJS `normalize_chunk`.
+    let shared_dir = root
         .parent()
         .map(|p| p.join("shared"))
         .filter(|p| p.is_dir())
@@ -805,9 +1036,9 @@ fn compile_tsx_project(root: &Path, entry: &Path) -> Result<Bundle, String> {
         let mut shared_files = Vec::new();
         collect_source_files(&sdir, &sdir, &mut shared_files);
         for (abs, rel) in shared_files {
-            let code = compile_file_cached(&abs, &format!("shared/{rel}"), &ui_sets)?;
+            let code = compile_file_cached(&abs, &format!("../shared/{rel}"), &ui_sets)?;
             let stem = strip_script_ext(&rel);
-            chunks.push(Chunk::source(format!("shared/{stem}"), code));
+            chunks.push(Chunk::source(format!("../shared/{stem}"), code));
         }
     }
 
@@ -819,10 +1050,308 @@ fn compile_tsx_project(root: &Path, entry: &Path) -> Result<Bundle, String> {
 }
 
 #[cfg(not(feature = "tsx"))]
-fn compile_tsx_project(_root: &Path, entry: &Path) -> Result<Bundle, String> {
+fn compile_tsx_project(
+    _root: &Path,
+    entry: &Path,
+    _root_entity_id: &str,
+    _root_entity_type: &str,
+) -> Result<Bundle, String> {
     Err(format!(
         "cannot compile {} (runtime built without `tsx` feature)",
         entry.display()
+    ))
+}
+
+/// Validates the static `package.json` entity dependency graph across `apps_root`:
+/// 1. Every ID in `dependsOn` (required dependency) must exist in an installed `package.json`.
+///    Missing targets are only allowed in `optionalDependsOn`.
+/// 2. A `widget` entity must NEVER depend on an `app` entity (`widget -> app` forbidden across
+///    both `dependsOn` and `optionalDependsOn`).
+/// 3. No cycles (`A -> A` or `A -> B -> ... -> A`) may exist across `dependsOn` + `optionalDependsOn`.
+pub fn validate_entity_graph(apps_root: &Path) -> Result<(), String> {
+    use std::collections::HashMap;
+
+    let mut types: HashMap<String, String> = HashMap::new();
+    let mut required_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all_deps: HashMap<String, Vec<String>> = HashMap::new();
+
+    let Ok(rd) = fs::read_dir(apps_root) else {
+        return Ok(());
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    for dir in dirs {
+        let Some(pkg) = read_package(&dir) else {
+            continue;
+        };
+        let Some(entities) = pkg.get("entities").and_then(Value::as_array) else {
+            continue;
+        };
+        for ent in entities {
+            let Some(id) = ent.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(kind) = ent.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            types.insert(id.to_string(), kind.to_string());
+            let mut req = Vec::new();
+            let mut combined = Vec::new();
+            if let Some(arr) = ent.get("dependsOn").and_then(Value::as_array) {
+                for dep in arr {
+                    if let Some(dep_id) = dep.as_str() {
+                        req.push(dep_id.to_string());
+                        combined.push(dep_id.to_string());
+                    }
+                }
+            }
+            if let Some(arr) = ent.get("optionalDependsOn").and_then(Value::as_array) {
+                for dep in arr {
+                    if let Some(dep_id) = dep.as_str() {
+                        combined.push(dep_id.to_string());
+                    }
+                }
+            }
+            required_deps.insert(id.to_string(), req);
+            all_deps.insert(id.to_string(), combined);
+        }
+    }
+
+    // Rule 1: every required `dependsOn` target must exist.
+    let mut sorted_ids: Vec<String> = required_deps.keys().cloned().collect();
+    sorted_ids.sort();
+    for from_id in &sorted_ids {
+        if let Some(req_list) = required_deps.get(from_id) {
+            for to_id in req_list {
+                if !types.contains_key(to_id) {
+                    return Err(format!(
+                        "missing required dependency: '{from_id}' depends on '{to_id}' which is not installed (move to \"optionalDependsOn\" if optional)"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Rule 2: widget cannot depend on / embed app (both required & optional).
+    for from_id in &sorted_ids {
+        if types.get(from_id).map(String::as_str) == Some("widget")
+            && let Some(dep_list) = all_deps.get(from_id)
+        {
+            for to_id in dep_list {
+                if types.get(to_id).map(String::as_str) == Some("app") {
+                    return Err(format!(
+                        "invalid entity nesting: widget '{from_id}' cannot reference app '{to_id}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Rule 3: 3-color DFS cycle detection (0 = unvisited, 1 = visiting, 2 = done).
+    fn dfs(
+        node: &str,
+        deps: &HashMap<String, Vec<String>>,
+        state: &mut HashMap<String, u8>,
+        path: &mut Vec<String>,
+    ) -> Result<(), String> {
+        state.insert(node.to_string(), 1);
+        path.push(node.to_string());
+        if let Some(neighbors) = deps.get(node) {
+            for next in neighbors {
+                match state.get(next).copied().unwrap_or(0) {
+                    1 => {
+                        let start = path.iter().position(|p| p == next).unwrap_or(0);
+                        let mut cycle: Vec<String> = path[start..].to_vec();
+                        cycle.push(next.clone());
+                        return Err(format!(
+                            "circular entity reference detected: {}",
+                            cycle.join(" -> ")
+                        ));
+                    }
+                    0 => {
+                        if deps.contains_key(next) {
+                            dfs(next, deps, state, path)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        path.pop();
+        state.insert(node.to_string(), 2);
+        Ok(())
+    }
+
+    let mut state: HashMap<String, u8> = HashMap::new();
+    let mut path: Vec<String> = Vec::new();
+    for id in sorted_ids {
+        if state.get(&id).copied().unwrap_or(0) == 0 {
+            dfs(&id, &all_deps, &mut state, &mut path)?;
+        }
+    }
+    Ok(())
+}
+
+/// On-demand chunk loader for:
+/// - UI embedding (`<Widget>` / `<Application>`): `chunk_id = "ext/<entity_id>.js"` (`widget` or `app`)
+/// - Headless service loading (`tryLoadService` / `requireService`): `chunk_id = "ext/svc.<entity_id>.js"` (`service`)
+///
+/// Enforces structured error codes (`[not_found]`, `[policy_denied]`, `[cycle]`, `[type_mismatch]`)
+/// so JS callers can distinguish missing optional dependencies from security/cycle violations.
+#[cfg(feature = "tsx")]
+pub fn load_embedded_entity_chunks(
+    apps_root: &Path,
+    host_id: &str,
+    host_type: &str,
+    chunk_id: &str,
+    reuse_host_shared: bool,
+) -> Result<Vec<Chunk>, String> {
+    let Some(raw_id) = nsh_core::js::extension_of_chunk(chunk_id) else {
+        return Err(format!("[load_error] unsupported dynamic chunk '{chunk_id}'"));
+    };
+    let (service_channel, entity_id) = match raw_id.strip_prefix("svc.") {
+        Some(sid) if !sid.is_empty() => (true, sid),
+        _ => (false, raw_id),
+    };
+    if entity_id == host_id {
+        return Err(format!(
+            "[cycle] circular embed forbidden: '{host_id}' cannot reference itself"
+        ));
+    }
+
+    let rd = fs::read_dir(apps_root)
+        .map_err(|e| format!("[load_error] read apps root {}: {e}", apps_root.display()))?;
+    let mut dirs: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    let mut found: Option<(String, PathBuf, String, String)> = None;
+    for dir in dirs {
+        let Some(pkg_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if pkg_name == "shared" || pkg_name.starts_with('.') {
+            continue;
+        }
+        let Some(pkg) = read_package(&dir) else {
+            continue;
+        };
+        let Some(entities) = pkg.get("entities").and_then(Value::as_array) else {
+            continue;
+        };
+        for ent in entities {
+            if ent.get("id").and_then(Value::as_str) == Some(entity_id) {
+                let target_type = ent
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let entry_rel = ent
+                    .get("entry")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                found = Some((pkg_name.to_string(), dir.clone(), target_type, entry_rel));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+
+    let Some((pkg_name, pkg_dir, target_type, entry_rel)) = found else {
+        return Err(format!(
+            "[not_found] entity '{entity_id}' is not installed"
+        ));
+    };
+
+    if service_channel {
+        if target_type != "service" {
+            return Err(format!(
+                "[type_mismatch] entity '{entity_id}' has type '{target_type}', expected 'service'"
+            ));
+        }
+    } else {
+        if target_type != "widget" && target_type != "app" {
+            return Err(format!(
+                "[type_mismatch] entity '{entity_id}' has type '{target_type}' and cannot be embedded as UI"
+            ));
+        }
+        if host_type == "widget" && target_type == "app" {
+            return Err(format!(
+                "[policy_denied] nesting policy violation: widget '{host_id}' cannot embed app '{entity_id}'"
+            ));
+        }
+    }
+    if entry_rel.is_empty() || !pkg_dir.join(&entry_rel).is_file() {
+        return Err(format!(
+            "[load_error] entity '{entity_id}' entry '{entry_rel}' does not exist in {}",
+            pkg_dir.display()
+        ));
+    }
+
+    let ui_sets: Vec<SetDescription> = vec![crate::base_registry().into()];
+    let mut chunks = Vec::new();
+
+    // Bridge `/apps/shared/*` under `__pkg/shared/<stem>` so `../../shared/*` (from
+    // depth 1) and `../../../shared/*` (from depth 2) inside `__pkg/<pkg>/...` resolve
+    // to the exact same canonical shared modules.
+    let shared_dir = apps_root.join("shared");
+    if shared_dir.is_dir() {
+        let mut shared_files = Vec::new();
+        collect_source_files(&shared_dir, &shared_dir, &mut shared_files);
+        for (abs, rel) in shared_files {
+            let stem = strip_script_ext(&rel);
+            let id = format!("__pkg/shared/{stem}");
+            let code = if reuse_host_shared {
+                format!("export * from \"../../../shared/{stem}\";\n")
+            } else {
+                compile_file_cached(&abs, &format!("../shared/{rel}"), &ui_sets)?
+            };
+            chunks.push(Chunk::source(id, code));
+        }
+    }
+
+    // Compile all source files of the target package under isolated `__pkg/<pkg>/<stem>`.
+    let mut pkg_files = Vec::new();
+    collect_source_files(&pkg_dir, &pkg_dir, &mut pkg_files);
+    for (abs, rel) in pkg_files {
+        let code = compile_file_cached(&abs, &format!("__pkg/{pkg_name}/{rel}"), &ui_sets)?;
+        let stem = strip_script_ext(&rel);
+        chunks.push(Chunk::source(format!("__pkg/{pkg_name}/{stem}"), code));
+    }
+
+    let entry_stem = strip_script_ext(&entry_rel.replace('\\', "/"));
+    let shim = format!(
+        "import * as __mod from \"../__pkg/{pkg_name}/{entry_stem}\";\n\
+         export const __ewokEntity = {{ id: {}, type: {}, pkg: {}, chunkPrefix: {} }};\n\
+         export default __mod;\n",
+        serde_json::to_string(entity_id).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::to_string(&target_type).unwrap_or_else(|_| "\"widget\"".to_string()),
+        serde_json::to_string(&pkg_name).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::to_string(&format!("__pkg/{pkg_name}/")).unwrap_or_else(|_| "\"\"".to_string()),
+    );
+    chunks.push(Chunk::source(chunk_id.to_string(), shim));
+    Ok(chunks)
+}
+
+#[cfg(not(feature = "tsx"))]
+pub fn load_embedded_entity_chunks(
+    _apps_root: &Path,
+    _host_id: &str,
+    _host_type: &str,
+    chunk_id: &str,
+    _reuse_host_shared: bool,
+) -> Result<Vec<Chunk>, String> {
+    Err(format!(
+        "cannot load embedded chunk '{chunk_id}' (runtime built without `tsx` feature)"
     ))
 }
 
@@ -875,13 +1404,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovers_nsh_and_native_x_apps_with_icon_files() {
-        let tmp = std::env::temp_dir().join(format!("nsh_discover_x_{}", std::process::id()));
+    fn discovers_packages_entities_and_native_x_apps() {
+        let tmp = std::env::temp_dir().join(format!("nsh_discover_pkg_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("finder")).unwrap();
+        fs::create_dir_all(tmp.join("finder/app")).unwrap();
         fs::write(
-            tmp.join("finder/nsh.json"),
-            r#"{"id":"org.ewokos.finder","shortId":"finder","name":"Finder","role":"app","dockOrder":10,"pinned":true}"#,
+            tmp.join("finder/package.json"),
+            r#"{
+              "name": "@ewok/finder",
+              "version": "1.0.0",
+              "entities": [
+                {"id":"os.service.Finder","type":"service","name":"Finder Service","entry":"service/finderService.ts"},
+                {"id":"os.widget.FinderBrowser","type":"widget","name":"Finder Browser","entry":"widgets/browser/FinderBrowserWidget.tsx"},
+                {"id":"os.app.Finder","type":"app","shortId":"finder","name":"Finder","role":"app","entry":"app/App.tsx","dockOrder":10,"pinned":true},
+                {"id":"os.skill.Finder","type":"skill","name":"finder","entry":"skill/SKILL.md"}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(tmp.join("weather/widget")).unwrap();
+        fs::write(
+            tmp.join("weather/package.json"),
+            r#"{
+              "name": "@ewok/weather",
+              "version": "1.0.0",
+              "entities": [
+                {"id":"os.widget.Weather","type":"widget","standalone":true,"shortId":"weather","name":"Weather","entry":"widget/WeatherWidget.tsx","dockOrder":70}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        // Pure skill package must appear in entities.list, NOT in apps.list.
+        fs::create_dir_all(tmp.join("ops-skill")).unwrap();
+        fs::write(
+            tmp.join("ops-skill/package.json"),
+            r#"{
+              "name": "@ewok/ops-skill",
+              "version": "1.0.0",
+              "entities": [
+                {"id":"os.skill.Ops","type":"skill","name":"ops","entry":"SKILL.md"}
+              ]
+            }"#,
         )
         .unwrap();
 
@@ -889,32 +1454,199 @@ mod tests {
         fs::write(tmp.join("xterm/xterm"), b"ELF").unwrap();
         fs::write(tmp.join("xterm/res/icon.png"), b"PNG").unwrap();
 
-        fs::create_dir_all(tmp.join("xeyes/res")).unwrap();
-        fs::write(tmp.join("xeyes/xeyes"), b"ELF").unwrap();
-        fs::write(tmp.join("xeyes/res/icon.png"), b"PNG").unwrap();
-
-        // Directory without nsh.json or matching binary should be ignored.
+        // Directory without package.json or matching binary should be ignored.
         fs::create_dir_all(tmp.join("empty_dir")).unwrap();
 
-        let list = discover_apps_in_root(&tmp, None, Some("app"), Some("desktop"));
+        let apps = discover_apps_in_root(&tmp, None, Some("app"), Some("desktop"));
+        let entities = discover_entities_in_root(&tmp, None, None);
 
         let _ = fs::remove_dir_all(&tmp);
 
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0]["shortId"], "finder");
-        assert_eq!(list[0]["native"], false);
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0]["id"], "os.app.Finder");
+        assert_eq!(apps[0]["shortId"], "finder");
+        assert_eq!(apps[0]["native"], false);
 
-        assert_eq!(list[1]["shortId"], "xterm");
-        assert_eq!(list[1]["name"], "XTerm");
-        assert_eq!(list[1]["native"], true);
-        assert_eq!(list[1]["xapp"], true);
-        assert!(list[1]["path"].as_str().unwrap().ends_with("/xterm/xterm"));
-        assert_eq!(
-            list[1]["iconFile"].as_str().unwrap(),
-            "asset:/__apps__/xterm/res/icon.png"
-        );
+        assert_eq!(apps[1]["id"], "os.widget.Weather");
+        assert_eq!(apps[1]["entityType"], "widget");
 
-        assert_eq!(list[2]["shortId"], "xeyes");
-        assert_eq!(list[2]["name"], "XEyes");
+        assert_eq!(apps[2]["shortId"], "xterm");
+        assert_eq!(apps[2]["native"], true);
+        assert_eq!(apps[2]["xapp"], true);
+
+        // 4 from finder + 1 from weather + 1 from ops-skill = 6 total entities
+        assert_eq!(entities.len(), 6);
+        assert!(entities.iter().any(|e| e["id"] == "os.service.Finder" && e["type"] == "service"));
+        assert!(entities.iter().any(|e| e["id"] == "os.skill.Ops" && e["type"] == "skill"));
+    }
+
+    #[test]
+    fn entity_graph_rejects_widget_to_app_and_cycles() {
+        let tmp = std::env::temp_dir().join(format!("nsh_entity_graph_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("a")).unwrap();
+        fs::create_dir_all(tmp.join("b")).unwrap();
+
+        // Valid: app -> widget, widget -> widget
+        fs::write(
+            tmp.join("a/package.json"),
+            r#"{"name":"@ewok/a","version":"0.1.0","entities":[
+                {"id":"os.app.A","type":"app","entry":"App.tsx","dependsOn":["os.widget.A"]},
+                {"id":"os.widget.A","type":"widget","entry":"W.tsx","dependsOn":["os.widget.B"]}
+            ]}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("b/package.json"),
+            r#"{"name":"@ewok/b","version":"0.1.0","entities":[
+                {"id":"os.widget.B","type":"widget","entry":"W.tsx"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(validate_entity_graph(&tmp).is_ok());
+
+        // Forbidden: widget -> app
+        fs::write(
+            tmp.join("b/package.json"),
+            r#"{"name":"@ewok/b","version":"0.1.0","entities":[
+                {"id":"os.widget.B","type":"widget","entry":"W.tsx","dependsOn":["os.app.A"]}
+            ]}"#,
+        )
+        .unwrap();
+        let err = validate_entity_graph(&tmp).unwrap_err();
+        assert!(err.contains("cannot reference app"), "unexpected err: {err}");
+
+        // Forbidden: cycle widget.A -> widget.B -> widget.A
+        fs::write(
+            tmp.join("b/package.json"),
+            r#"{"name":"@ewok/b","version":"0.1.0","entities":[
+                {"id":"os.widget.B","type":"widget","entry":"W.tsx","dependsOn":["os.widget.A"]}
+            ]}"#,
+        )
+        .unwrap();
+        let err = validate_entity_graph(&tmp).unwrap_err();
+        assert!(err.contains("circular entity reference"), "unexpected err: {err}");
+
+        // Forbidden: missing required dependency
+        fs::write(
+            tmp.join("b/package.json"),
+            r#"{"name":"@ewok/b","version":"0.1.0","entities":[
+                {"id":"os.widget.B","type":"widget","entry":"W.tsx","dependsOn":["os.service.NonExistent"]}
+            ]}"#,
+        )
+        .unwrap();
+        let err = validate_entity_graph(&tmp).unwrap_err();
+        assert!(err.contains("missing required dependency"), "unexpected err: {err}");
+
+        // Allowed: missing optional dependency
+        fs::write(
+            tmp.join("b/package.json"),
+            r#"{"name":"@ewok/b","version":"0.1.0","entities":[
+                {"id":"os.widget.B","type":"widget","entry":"W.tsx","optionalDependsOn":["os.service.NonExistent"]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(validate_entity_graph(&tmp).is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "tsx")]
+    #[test]
+    fn embedded_entity_loader_enforces_nesting_and_self_cycle() {
+        let apps_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps");
+        assert!(validate_entity_graph(&apps_root).is_ok());
+
+        // Allowed: app embeds widget
+        let chunks = load_embedded_entity_chunks(
+            &apps_root,
+            "os.app.Hello",
+            "app",
+            "ext/os.widget.Weather.js",
+            true,
+        )
+        .expect("app embedding widget must succeed");
+        assert_eq!(chunks.last().unwrap().id, "ext/os.widget.Weather.js");
+        assert!(chunks.iter().any(|c| c.id == "__pkg/weather/widget/WeatherWidget"));
+        assert!(chunks.iter().any(|c| c.id == "__pkg/weather/service/weatherService"));
+
+        // Allowed: widget embeds widget (same-level)
+        assert!(load_embedded_entity_chunks(
+            &apps_root,
+            "os.widget.Other",
+            "widget",
+            "ext/os.widget.Weather.js",
+            true,
+        )
+        .is_ok());
+
+        // Allowed: app embeds app (same-level)
+        assert!(load_embedded_entity_chunks(
+            &apps_root,
+            "os.app.Settings",
+            "app",
+            "ext/os.app.Hello.js",
+            true,
+        )
+        .is_ok());
+
+        // Allowed: cross-package headless service via `ext/svc.<id>.js`
+        let svc_chunks = load_embedded_entity_chunks(
+            &apps_root,
+            "os.app.Hello",
+            "app",
+            "ext/svc.os.service.Weather.js",
+            true,
+        )
+        .expect("service channel must load service entity");
+        assert_eq!(svc_chunks.last().unwrap().id, "ext/svc.os.service.Weather.js");
+
+        // Missing entity returns structured [not_found]
+        let err = load_embedded_entity_chunks(
+            &apps_root,
+            "os.app.Hello",
+            "app",
+            "ext/os.widget.DoesNotExist.js",
+            true,
+        )
+        .err()
+        .expect("missing entity must return [not_found]");
+        assert!(err.starts_with("[not_found]"), "unexpected err: {err}");
+
+        // Forbidden: widget embeds app
+        let err = load_embedded_entity_chunks(
+            &apps_root,
+            "os.widget.Weather",
+            "widget",
+            "ext/os.app.Hello.js",
+            true,
+        )
+        .err()
+        .expect("widget embedding app must be rejected");
+        assert!(err.starts_with("[policy_denied]"), "unexpected err: {err}");
+
+        // Forbidden: self-cycle
+        let err = load_embedded_entity_chunks(
+            &apps_root,
+            "os.widget.Weather",
+            "widget",
+            "ext/os.widget.Weather.js",
+            true,
+        )
+        .err()
+        .expect("self-embed must be rejected");
+        assert!(err.starts_with("[cycle]"), "unexpected err: {err}");
+
+        // Forbidden: non-UI service entity on UI channel
+        let err = load_embedded_entity_chunks(
+            &apps_root,
+            "os.app.Hello",
+            "app",
+            "ext/os.service.Weather.js",
+            true,
+        )
+        .err()
+        .expect("service cannot be embedded as UI");
+        assert!(err.starts_with("[type_mismatch]"), "unexpected err: {err}");
     }
 }

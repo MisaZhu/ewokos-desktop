@@ -1002,6 +1002,7 @@ pub struct TreeSink {
     tree: Arc<Mutex<ViewTree>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     on_error: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    on_load_chunk: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 impl TreeSink {
@@ -1011,12 +1012,23 @@ impl TreeSink {
             tree,
             wake,
             on_error: None,
+            on_load_chunk: None,
         }
     }
 
     /// Attaches an error callback invoked by [`MountSink::report_error`].
     pub fn with_error_reporter(mut self, on_error: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         self.on_error = Some(on_error);
+        self
+    }
+
+    /// Attaches an on-demand chunk loader invoked by [`MountSink::load_chunk`]
+    /// (used for `<Widget>` and `<Application>` dynamic entity embedding).
+    pub fn with_chunk_loader(
+        mut self,
+        on_load_chunk: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) -> Self {
+        self.on_load_chunk = Some(on_load_chunk);
         self
     }
 }
@@ -1041,6 +1053,14 @@ impl MountSink for TreeSink {
             cb(message);
         } else {
             eprintln!("nsh-platform-ewokos [app error]: {message}");
+        }
+    }
+
+    fn load_chunk(&self, id: &str) -> bool {
+        if let Some(cb) = &self.on_load_chunk {
+            cb(id)
+        } else {
+            false
         }
     }
 }

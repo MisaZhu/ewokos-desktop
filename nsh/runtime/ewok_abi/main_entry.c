@@ -21,7 +21,7 @@
  *     is `/bin/nsh --zygote` and its `(pid, uuid)` never matches
  *     `/tmp/nsh.shell.pid`, `deskd` denies all SHELL/CAPTURE/INPUT_INJECT
  *     flags. The one exception is CAPTURE alone, for a system app under
- *     `/apps/` whose `nsh.json` declares `ewok.window.setCapturePreview`:
+ *     `/apps/` whose `package.json` declares `ewok.window.setCapturePreview`:
  *     Zygote registers its `(pid, uuid)` in `/tmp/nsh.capture.d/<pid>` with
  *     the same pipe handshake.
  *   - Concurrent launch requests arrive as individual atomic files inside
@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -42,7 +43,74 @@
 #include <ewoksys/proc.h>
 
 extern void ewok_tls_init_current_thread(void);
+extern void ewok_set_main_stack_bounds(void* base, size_t size);
 extern int32_t nsh_ewokos_main(int32_t argc, const char* const* argv);
+
+/* On 4 KB-page EwokOS boards (raspix / Pi Zero 2 W), the kernel allocates only
+ * STACK_PAGES * 4 KB = 128 KB for the main thread with worker thread 0's stack
+ * mapped immediately below it (no guard page). Running `nsh_ewokos_main()` on
+ * a dedicated 1 MiB stack with a PROT_NONE guard page prevents deep Rust/QuickJS
+ * frames from overflowing into worker thread 0's live stack frame. */
+#define NSH_MAIN_STACK_BYTES (1024u * 1024u)
+
+#if defined(__aarch64__)
+extern int32_t ewok_nsh_call_on_stack(int32_t argc, const char* const* argv,
+                                      uintptr_t new_sp,
+                                      int32_t (*fn)(int32_t, const char* const*));
+__asm__(
+    ".text\n"
+    ".align 2\n"
+    ".global ewok_nsh_call_on_stack\n"
+    ".type ewok_nsh_call_on_stack, %function\n"
+    "ewok_nsh_call_on_stack:\n"
+    "    stp x29, x30, [sp, #-32]!\n"
+    "    str x19, [sp, #16]\n"
+    "    mov x29, sp\n"
+    "    mov x19, sp\n"
+    "    mov sp, x2\n"
+    "    blr x3\n"
+    "    mov sp, x19\n"
+    "    ldr x19, [sp, #16]\n"
+    "    ldp x29, x30, [sp], #32\n"
+    "    ret\n"
+    ".size ewok_nsh_call_on_stack, .-ewok_nsh_call_on_stack\n"
+);
+
+static int32_t nsh_run_on_large_stack(int32_t argc, const char* const* argv) {
+    int pg = getpagesize();
+    size_t guard = (pg > 0) ? (size_t)pg : 4096u;
+    size_t map_len = guard + NSH_MAIN_STACK_BYTES;
+    void* mapped = mmap(NULL, map_len, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped != MAP_FAILED && mapped != NULL) {
+        (void)mprotect(mapped, guard, PROT_NONE);
+        uintptr_t usable_base = (uintptr_t)mapped + guard;
+        uintptr_t top = (usable_base + NSH_MAIN_STACK_BYTES) & ~(uintptr_t)15u;
+        ewok_set_main_stack_bounds((void*)usable_base, NSH_MAIN_STACK_BYTES);
+        int32_t rc = ewok_nsh_call_on_stack(argc, argv, top, nsh_ewokos_main);
+        ewok_set_main_stack_bounds(NULL, 0);
+        (void)munmap(mapped, map_len);
+        return rc;
+    }
+
+    void* heap_stk = malloc(NSH_MAIN_STACK_BYTES);
+    if (heap_stk != NULL) {
+        uintptr_t usable_base = (uintptr_t)heap_stk;
+        uintptr_t top = (usable_base + NSH_MAIN_STACK_BYTES) & ~(uintptr_t)15u;
+        ewok_set_main_stack_bounds((void*)usable_base, NSH_MAIN_STACK_BYTES);
+        int32_t rc = ewok_nsh_call_on_stack(argc, argv, top, nsh_ewokos_main);
+        ewok_set_main_stack_bounds(NULL, 0);
+        free(heap_stk);
+        return rc;
+    }
+
+    return nsh_ewokos_main(argc, argv);
+}
+#else
+static int32_t nsh_run_on_large_stack(int32_t argc, const char* const* argv) {
+    return nsh_ewokos_main(argc, argv);
+}
+#endif
 
 #define ZYGOTE_PID_PATH    "/tmp/nsh.zygote.pid"
 #define ZYGOTE_SHELL_PATH  "/tmp/nsh.shell.pid"
@@ -110,7 +178,7 @@ static bool zygote_spawn_service(zygote_svc_t* svc, uint64_t now_ms) {
         }
         const char* child_argv[3] = { "/bin/nsh", svc->role_arg, NULL };
         ewok_tls_init_current_thread();
-        int rc = (int)nsh_ewokos_main(2, child_argv);
+        int rc = (int)nsh_run_on_large_stack(2, child_argv);
         _exit(rc);
     }
 
@@ -164,13 +232,13 @@ static bool app_may_capture(const char* target) {
         return false;
     size_t name_len = strcspn(target + 6, "/");
     char path[160];
-    int n = snprintf(path, sizeof(path), "/apps/%.*s/nsh.json", (int)name_len, target + 6);
+    int n = snprintf(path, sizeof(path), "/apps/%.*s/package.json", (int)name_len, target + 6);
     if (name_len == 0 || n <= 0 || (size_t)n >= sizeof(path))
         return false;
     int fd = open(path, O_RDONLY);
     if (fd < 0)
         return false;
-    static char json[8192];
+    static char json[32768];
     size_t len = 0;
     ssize_t got;
     while (len < sizeof(json) - 1 && (got = read(fd, json + len, sizeof(json) - 1 - len)) > 0)
@@ -236,7 +304,7 @@ static void zygote_spawn_queued_line(char* line) {
             close(sync_fds[0]);
         }
         ewok_tls_init_current_thread();
-        int rc = (int)nsh_ewokos_main((int32_t)argc_buf, argv_buf);
+        int rc = (int)nsh_run_on_large_stack((int32_t)argc_buf, argv_buf);
         _exit(rc);
     }
     if (capture) {
@@ -269,6 +337,14 @@ static void zygote_poll_queue_dir(void) {
         if (pn <= 0 || (size_t)pn >= sizeof(full_path))
             continue;
 
+        /* Writers create queue files with mode 0600, finish write+close so
+         * vfsd node->refs == 0, and ONLY THEN chmod(0644). Never open or
+         * unlink a file before the 0044 ready bits are set: EwokOS ramfsd
+         * frees ramfs_file_t before vfs_del_node rejects refs > 0. */
+        struct stat st;
+        if (stat(full_path, &st) != 0 || (st.st_mode & 0044) != 0044)
+            continue;
+
         int fd = open(full_path, O_RDONLY);
         if (fd < 0)
             continue;
@@ -285,8 +361,10 @@ static void zygote_poll_queue_dir(void) {
             continue;
         *nl = '\0';
 
-        /* Unlink BEFORE fork so children never see or re-consume the request. */
-        (void)unlink(full_path);
+        /* Unlink BEFORE fork so children never see or re-consume the request.
+         * Abort this entry if unlink fails so we never double-spawn. */
+        if (unlink(full_path) != 0)
+            continue;
         if (buf[0] != '\0')
             zygote_spawn_queued_line(buf);
     }
@@ -306,6 +384,7 @@ static int run_zygote(void) {
     (void)mkdir(NSH_PROCS_DIR, 0777);
     (void)mkdir(ZYGOTE_CAPTURE_DIR, 0755);
     (void)mkdir("/tmp/nsh-hibernate", 0777);
+    (void)mkdir("/tmp/nsh-ctrl", 0777);
     klog("nsh-zygote: ready pid=%d (proc_wakeup_by event-driven)\n", (int)getpid());
 
     zygote_svc_t shell_svc = {
@@ -356,5 +435,5 @@ int main(int argc, char** argv) {
         return run_zygote();
     }
     ewok_tls_init_current_thread();
-    return (int)nsh_ewokos_main((int32_t)argc, (const char* const*)argv);
+    return (int)nsh_run_on_large_stack((int32_t)argc, (const char* const*)argv);
 }

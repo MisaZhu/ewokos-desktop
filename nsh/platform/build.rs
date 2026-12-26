@@ -1,5 +1,5 @@
 //! Build-time pre-generation of `FontMetrics` for the bundled EwokOS UI font
-//! (`deploy/assets/fonts/SarasaMonoSC-Regular.ttf`).
+//! (`usr/system/fonts/SarasaMonoSC-Regular.ttf`).
 //!
 //! Generating the run-length-encoded advance table into `.rodata` eliminates
 //! ~45 ms of per-process SFNT table reads and `skrifa` cmap iteration at app
@@ -98,7 +98,7 @@ fn main() {
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR");
     let out_path = Path::new(&out_dir).join("builtin_font_metrics.rs");
 
-    let font_path = Path::new(&manifest_dir).join("../../deploy/assets/fonts/SarasaMonoSC-Regular.ttf");
+    let font_path = Path::new(&manifest_dir).join("../../usr/system/fonts/SarasaMonoSC-Regular.ttf");
     println!("cargo:rerun-if-changed={}", font_path.display());
 
     let generated = generate_metrics(&font_path);

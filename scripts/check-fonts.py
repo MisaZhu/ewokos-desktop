@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Validate the desk font manifest (deploy/fonts.json).
+"""Validate the desk font manifest (etc/desk/fonts.json).
 
 Checks:
   1. JSON parses; roles reference declared families; the default role resolves.
   2. Every enabled role points to a declared family.
-  3. Every family file exists either in the deploy overlay source (assets/ or
-     deploy/) or inside the base EwokOS rootfs image (HOST_RF_IMG).
+  3. Every family file exists either in the local usr/ tree or inside the base
+     EwokOS rootfs image (HOST_RF_IMG).
 Exit code 0 on success, 1 on the first batch of failures.
 """
 import json
@@ -14,8 +14,13 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EWOKOS_DIR = os.environ.get("EWOKOS_DIR", os.path.abspath(os.path.join(ROOT, "..", "ewokos")))
-MANIFEST = os.path.join(ROOT, "deploy", "fonts.json")
+_DEFAULT_EWOKOS = (
+    os.path.abspath(os.path.join(ROOT, "..", ".."))
+    if os.path.isdir(os.path.join(ROOT, "..", "..", "system", "basic"))
+    else os.path.abspath(os.path.join(ROOT, "..", "ewokos"))
+)
+EWOKOS_DIR = os.environ.get("EWOKOS_DIR", _DEFAULT_EWOKOS)
+MANIFEST = os.path.join(ROOT, "etc", "desk", "fonts.json")
 OVERLAY = os.path.join(ROOT, "build", "deploy", "rootfs_overlay")
 RF_IMG = os.environ.get(
     "HOST_RF_IMG",
@@ -31,10 +36,10 @@ _DEBUGFS_CANDIDATES = [
 DEBUGFS = next((p for p in _DEBUGFS_CANDIDATES if p and os.path.exists(p)), "")
 ROLES = ["default", "ui", "mono", "title"]
 
-# Overlay files are copied from local assets by the Makefile.
+# Overlay files are copied from local usr/ by the Makefile.
 OVERLAY_SOURCES = {
     "/usr/system/fonts/SarasaMonoSC-Regular.ttf":
-        os.path.join(ROOT, "deploy", "assets", "fonts", "SarasaMonoSC-Regular.ttf"),
+        os.path.join(ROOT, "usr", "system", "fonts", "SarasaMonoSC-Regular.ttf"),
 }
 
 

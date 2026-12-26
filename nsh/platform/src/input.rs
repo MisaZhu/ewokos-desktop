@@ -164,10 +164,14 @@ pub struct InputController {
     /// drag slop, double-click distance, wheel easing, and fling velocity
     /// identical in logical points across all screen resolutions.
     ui_scale: f32,
-    /// Enables 60 Hz smooth wheel easing and drag/touch inertial momentum.
+    /// Enables smooth wheel easing and drag/touch inertial momentum.
     /// Defaults to `false` so headless unit tests remain immediate/deterministic;
     /// enabled by the live `/bin/nsh` runtime.
     smooth_scroll: bool,
+    /// Target frame interval for smooth wheel easing and drag inertia
+    /// (defaults to 60 Hz = 16 ms for tests; tracks `display.refresh_hz`, e.g.
+    /// 8333 us at 120 Hz in live runtime).
+    scroll_frame_interval: Duration,
     /// Active smooth-wheel or inertial-momentum scroll animation (if any).
     scroll_anim: Option<ScrollAnim>,
     /// Recent wheel tick timestamp, direction sign, and node for gentle
@@ -200,6 +204,7 @@ impl InputController {
             held_key: None,
             ui_scale: 1.0,
             smooth_scroll: false,
+            scroll_frame_interval: SCROLL_ANIM_FRAME,
             scroll_anim: None,
             last_wheel: None,
         }
@@ -223,12 +228,24 @@ impl InputController {
         self.ui_scale
     }
 
-    /// Enables or disables 60 Hz smooth wheel interpolation and drag momentum.
+    /// Enables or disables smooth wheel interpolation and drag momentum.
     pub fn set_smooth_scroll(&mut self, enabled: bool) {
         self.smooth_scroll = enabled;
         if !enabled {
             self.scroll_anim = None;
         }
+    }
+
+    /// Configures smooth scroll / momentum tick cadence to match the compositor
+    /// refresh rate (e.g. `120` Hz -> `8333 us` frame interval).
+    pub fn set_refresh_hz(&mut self, hz: u32) {
+        let clamped = hz.clamp(30, 240);
+        self.scroll_frame_interval = Duration::from_micros(1_000_000u64 / clamped as u64);
+    }
+
+    /// Returns the active scroll animation frame interval.
+    pub fn scroll_frame_interval(&self) -> Duration {
+        self.scroll_frame_interval
     }
 
     /// Stops any in-flight smooth wheel or inertial momentum animation.
@@ -255,7 +272,8 @@ impl InputController {
                 target,
                 last_tick,
             } => {
-                let next_due = last_tick + SCROLL_ANIM_FRAME;
+                let frame = self.scroll_frame_interval;
+                let next_due = last_tick + frame;
                 if now < next_due {
                     return Some(next_due);
                 }
@@ -312,7 +330,7 @@ impl InputController {
                         target: clamped_target,
                         last_tick: now,
                     });
-                    Some(now + SCROLL_ANIM_FRAME)
+                    Some(now + frame)
                 }
             }
             ScrollAnim::Momentum {
@@ -322,7 +340,8 @@ impl InputController {
                 vel_pt_s,
                 last_tick,
             } => {
-                let next_due = last_tick + SCROLL_ANIM_FRAME;
+                let frame = self.scroll_frame_interval;
+                let next_due = last_tick + frame;
                 if now < next_due {
                     return Some(next_due);
                 }
@@ -372,7 +391,7 @@ impl InputController {
                         vel_pt_s: next_vel,
                         last_tick: now,
                     });
-                    Some(now + SCROLL_ANIM_FRAME)
+                    Some(now + frame)
                 }
             }
         }
@@ -2477,5 +2496,32 @@ mod tests {
                 "scale={scale}: PointerDown must stop momentum"
             );
         }
+    }
+
+    #[test]
+    fn smooth_scroll_tracks_120hz_refresh_cadence() {
+        let (mut tree, sid, control, _engine) = make_scroll_tree(1.0);
+        let mut input = InputController::new();
+        input.set_ui_scale(1.0);
+        input.set_refresh_hz(120);
+        input.set_smooth_scroll(true);
+        assert_eq!(input.scroll_frame_interval(), Duration::from_micros(8333));
+
+        let dy = wheel_axis_to_px(DESK_AXIS_UNIT as i32, 1.0);
+        input.handle_wheel(&mut tree, &control, 100, 100, 0, dy, WireModifiers::default());
+
+        let t0 = Instant::now();
+        let dl1 = input.tick_scroll(&mut tree, &control, t0 + Duration::from_millis(9));
+        assert!(dl1.is_some());
+        let mut now = dl1.unwrap();
+        let mut frames = 1;
+        while let Some(next_dl) = input.tick_scroll(&mut tree, &control, now) {
+            assert_eq!(next_dl.saturating_duration_since(now), Duration::from_micros(8333));
+            now = next_dl;
+            frames += 1;
+            assert!(frames < 120, "120 Hz wheel anim failed to converge");
+        }
+        let final_pt = tree.nodes[&sid].scroll.offset.y.0;
+        assert!((final_pt - WHEEL_STEP_LOGICAL_PT).abs() <= 0.6);
     }
 }

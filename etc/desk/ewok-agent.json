@@ -1,0 +1,13 @@
+{
+  "name": "EwokAgent",
+  "provider": "deepseek",
+  "apiBase": "https://api.deepseek.com/v1",
+  "apiKey": "",
+  "model": "deepseek-chat",
+  "proxy": "",
+  "stream": true,
+  "maxTokens": 4096,
+  "temperature": 0.7,
+  "maxIterations": 120,
+  "contextWindowTokens": 64000
+}

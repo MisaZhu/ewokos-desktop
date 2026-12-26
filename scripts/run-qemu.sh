@@ -1,9 +1,9 @@
 #!/bin/bash
-# Boot the EwokOS Desk Protocol desktop in QEMU (aarch64, HVF on macOS).
-# Uses only ewokos-desktop artefacts: build/deploy/root_aarch64-desk.img =
+# Boot the EwokOS `desktop` (ewokos/projects/desktop) stack in QEMU (aarch64, HVF on macOS).
+# Uses only desktop artefacts: build/deploy/root_aarch64-desk.img =
 # original EwokOS rootfs + our overlay (/etc/init0.rd, /etc/display.json,
-# /etc/desk.json, /drivers/deskd, /drivers/xdeskd, /bin/nsh, /bin/taskmgr,
-# /bin/deskhold, /apps/*). No EwokOS source is changed.
+# /etc/desk.json, /drivers/deskd, /drivers/xdeskd, /sbin/deskhold,
+# /bin/nsh, /bin/taskmgr, /apps/*). No EwokOS source is changed.
 #
 #   ./scripts/run-qemu.sh              # resizable Cocoa window + LAN port forwards (2222->22, 8080->8080)
 #   sudo ./scripts/run-qemu.sh --lan-bridge  # true independent LAN IP via macOS vmnet-bridged (en0)
@@ -17,7 +17,15 @@
 # fresh QEMU process (-snapshot again), at most MAX_ATTEMPTS (3) times.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-EWOKOS_DIR="${EWOKOS_DIR:-${EWOKOS:-$ROOT/../ewokos}}"
+if [ -n "${EWOKOS_DIR:-}" ]; then
+  EWOKOS_DIR="$EWOKOS_DIR"
+elif [ -n "${EWOKOS:-}" ]; then
+  EWOKOS_DIR="$EWOKOS"
+elif [ -d "$ROOT/../../system/basic" ] || [ -d "$ROOT/../../kernel" ]; then
+  EWOKOS_DIR="$(cd "$ROOT/../.." && pwd)"
+else
+  EWOKOS_DIR="$ROOT/../ewokos"
+fi
 IMG="${IMG:-$ROOT/build/deploy/root_aarch64-desk.img}"
 KERNEL="${KERNEL:-$EWOKOS_DIR/porting.qemu/kernel/kernel8.img}"
 
@@ -133,11 +141,34 @@ RUN_DIR="${DESK_RUN_DIR:-/tmp}"
 SER="$RUN_DIR/desk_ser.sock"; MON="$RUN_DIR/desk_mon.sock"; QMP="$RUN_DIR/desk_qmp.sock"
 SERIAL_LOG="$RUN_DIR/desk_serial.log"
 QEMU_PID=""
+REGISTRY_PID=""
+EWOK_REPO_DIR="${EWOK_REPO_DIR:-$HOME/Documents/ewokos-apps}"
+EWOK_REGISTRY_PORT="${EWOK_REGISTRY_PORT:-4873}"
+
+ensure_registry() {
+  if [ ! -d "$EWOK_REPO_DIR" ] || [ ! -f "$ROOT/scripts/ewok-registry.py" ]; then
+    return
+  fi
+  if ! lsof -nP -iTCP:"$EWOK_REGISTRY_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    python3 "$ROOT/scripts/ewok-registry.py" --dir "$EWOK_REPO_DIR" --port "$EWOK_REGISTRY_PORT" \
+      >"$RUN_DIR/ewok_registry.log" 2>&1 &
+    REGISTRY_PID=$!
+    echo "run-qemu: started local npm registry for $EWOK_REPO_DIR on :$EWOK_REGISTRY_PORT (guest: http://10.0.2.2:$EWOK_REGISTRY_PORT)"
+  fi
+}
+
+ensure_registry
 
 cleanup() {
   if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
     kill "$QEMU_PID" 2>/dev/null
     wait "$QEMU_PID" 2>/dev/null
+  fi
+  if [ -n "$REGISTRY_PID" ] && kill -0 "$REGISTRY_PID" 2>/dev/null; then
+    if ! pgrep -f "qemu-system-aarch64.*root_aarch64-desk.img" >/dev/null 2>&1; then
+      kill "$REGISTRY_PID" 2>/dev/null
+      wait "$REGISTRY_PID" 2>/dev/null
+    fi
   fi
   rm -f "$SER" "$MON" "$QMP"
 }
@@ -200,6 +231,7 @@ while :; do
   echo "run-qemu: boot attempt $attempt/$MAX_ATTEMPTS (timeout ${BOOT_TIMEOUT}s)"
   spawn_qemu
   if wait_boot_healthy "$QEMU_PID"; then
+    ensure_registry
     echo "run-qemu: healthy — deskd mounted /dev/desk, no startx/failure markers"
     break
   fi

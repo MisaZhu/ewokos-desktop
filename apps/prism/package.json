@@ -1,0 +1,138 @@
+{
+  "name": "@ewok/prism",
+  "version": "1.0.0",
+  "description": "Desk Protocol v1.2 Spatial Compositor Studio for EwokOS",
+  "files": [
+    "app/",
+    "service/",
+    "widgets/",
+    "skill/",
+    "bundle.nshb"
+  ],
+  "entities": [
+    {
+      "id": "os.service.Prism",
+      "type": "service",
+      "name": "Prism Compositor Lab Service",
+      "entry": "service/prismService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless Desk Protocol v1.2 backdrop, transform, region, capture-preview, and 3D subsurface RPC controller",
+      "capabilities": {
+        "host": [
+          "ewok.gpu.info",
+          "ewok.wm.list",
+          "ewok.wm.activate",
+          "ewok.wm.minimize",
+          "ewok.wm.close",
+          "ewok.window.selfId",
+          "ewok.window.setBackdrop",
+          "ewok.window.setTransform",
+          "ewok.window.setRegions",
+          "ewok.window.setSizeHints",
+          "ewok.window.setCursor",
+          "ewok.window.startMove",
+          "ewok.window.startResize",
+          "ewok.window.setCapturePreview",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      },
+      "actions": [
+        {
+          "key": "queryGpuCaps",
+          "description": "Query Desk compositor & G2D hardware capabilities"
+        },
+        {
+          "key": "listWindows",
+          "description": "List open desktop windows"
+        },
+        {
+          "key": "setBackdrop",
+          "description": "Configure frosted glass / blur backdrop on window"
+        },
+        {
+          "key": "setTransform",
+          "description": "Apply spring/cubic compositor transform"
+        },
+        {
+          "key": "setCapturePreview",
+          "description": "Bind live zero-copy window/desktop capture mirror"
+        }
+      ]
+    },
+    {
+      "id": "os.widget.PrismStudio",
+      "type": "widget",
+      "name": "Prism Spatial Studio Widget",
+      "entry": "widgets/studio/PrismStudioWidget.tsx",
+      "dependsOn": [
+        "os.service.Prism"
+      ]
+    },
+    {
+      "id": "os.app.Prism",
+      "type": "app",
+      "shortId": "prism",
+      "name": "Prism",
+      "role": "app",
+      "entry": "app/App.tsx",
+      "icon": "prism",
+      "category": "graphics",
+      "formFactors": [
+        "desktop",
+        "tablet",
+        "mobile"
+      ],
+      "orientation": "any",
+      "launchMode": "singleInstance",
+      "dockOrder": 60,
+      "pinned": false,
+      "accent": "#a855f7",
+      "dependsOn": [
+        "os.service.Prism",
+        "os.widget.PrismStudio"
+      ],
+      "window": {
+        "title": "Prism — Desk v1.2 Spatial Studio",
+        "width": 1220,
+        "height": 840,
+        "minWidth": 360,
+        "minHeight": 260
+      },
+      "capabilities": {
+        "windows": true,
+        "host": [
+          "ewok.fs.read",
+          "ewok.gpu.info",
+          "ewok.wm.list",
+          "ewok.wm.activate",
+          "ewok.wm.minimize",
+          "ewok.wm.close",
+          "ewok.window.selfId",
+          "ewok.window.setBackdrop",
+          "ewok.window.setTransform",
+          "ewok.window.setRegions",
+          "ewok.window.setSizeHints",
+          "ewok.window.setCursor",
+          "ewok.window.startMove",
+          "ewok.window.startResize",
+          "ewok.window.setCapturePreview",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      }
+    },
+    {
+      "id": "os.skill.Prism",
+      "type": "skill",
+      "name": "prism",
+      "entry": "skill/SKILL.md",
+      "description": "Test Desk Protocol v1.2 backdrop blur, window transforms, Expose, live capture mirroring, click-through portals, and 3D subsurfaces."
+    }
+  ]
+}

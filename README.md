@@ -1,10 +1,10 @@
-# ewokos-desktop
+# desktop (`ewokos/projects/desktop`)
 
-A native desktop environment for **[EwokOS](https://github.com/MisaZhu/ewokos)** (AArch64), built around **Desk Protocol v1.0**.
+A native desktop environment subproject for **[EwokOS](https://github.com/MisaZhu/ewokos)** (AArch64), built around **Desk Protocol v1.0**.
 
-It combines a damage-tracked C compositor (**`deskd`**), a CoreAudio-style multi-stream audio mixer (**`audiod`**), a zero-copy X compatibility bridge (**`xdeskd`**), native Subsurface media & 3D engines, a unified resident multi-app [Native Shell (NSH)](https://nsh.dev/) runtime (**`/bin/nsh`**), and seven pure-TSX desktop applications — including the desktop shell, Finder, Music, Video, Studio 3D, and System Settings with live system-wide theme hot-reload.
+It combines a damage-tracked C compositor (**`deskd`**), a CoreAudio-style multi-stream audio mixer (**`audiod`**), a zero-copy X compatibility bridge (**`xdeskd`**), native Subsurface media & 3D engines, a unified resident multi-app [Native Shell (NSH)](https://nsh.dev/) runtime (**`/bin/nsh`**), and pure-TSX desktop applications — including the desktop shell, Finder, Music, Video, Studio 3D, and System Settings with live system-wide theme hot-reload.
 
-No EwokOS kernel or upstream SDK source changes are required: `ewokos-desktop` builds cleanly against an existing EwokOS installation as a read-only SDK and overlays onto its rootfs image.
+No EwokOS kernel or upstream SDK source changes are required: `desktop` integrates directly into **`ewokos/projects/desktop`** (`make projs desktop`) via `projects/make.inc`, and also supports standalone image builds & QEMU development against a read-only EwokOS checkout.
 
 ---
 
@@ -41,23 +41,31 @@ See [`docs/architecture.md`](docs/architecture.md) for full details on boot flow
 ## Repository Structure
 
 ```text
-ewokos-desktop/
-├── apps/            Pure-NSH TSX applications (desktop, finder, music, video, studio3d, settings, hello)
-├── nsh/             Rust NSH workspace
-│   ├── platform/    nsh-platform-ewokos (shared pixel GUI engine + host GUI pipeline tests)
-│   └── runtime/     nsh-ewokos-runtime (on-device /bin/nsh ELF + musl-to-EwokOS ewok_abi/)
-├── native/          Native C drivers & system binaries
+desktop/             # EwokOS subproject (ewokos/projects/desktop) — also works standalone
+├── drivers/         IPC device drivers (/drivers/* -> /dev/*)
 │   ├── deskd/       Compositor & minimal window manager (/drivers/deskd -> /dev/desk)
-│   ├── audiod/      Multi-stream audio mixer driver (/drivers/audiod -> /dev/audio)
 │   ├── xdeskd/      Zero-copy /dev/x -> /dev/desk compatibility bridge (/drivers/xdeskd)
+│   ├── audiod/      Multi-stream audio mixer driver (/drivers/audiod -> /dev/audio)
+│   └── fbdisplayd/  QEMU virt framebuffer display driver (/drivers/virt/fbdisplayd)
+├── sbin/            System daemons & boot supervisors (/sbin/*)
+│   ├── deskhold/    Boot hold & nsh-zygote supervisor (/sbin/deskhold)
+│   ├── deskvncd/    Native RFB/VNC server (/sbin/deskvncd)
+│   └── cpuboost/    Board CPU frequency boost helper (/sbin/cpuboost)
+├── bin/             User CLI tools, media engines & compiler (/bin/*)
+│   ├── ewok/        System control CLI (/bin/ewok)
 │   ├── media/       Native Subsurface engines (/bin/desk-audio, desk-video, desk-3d)
 │   ├── taskmgr/     Native Task Manager (/bin/taskmgr)
-│   └── deskhold/    Boot hold helper (/bin/deskhold)
-├── libs/            Shared C libraries: protocol/ (Desk Protocol v1.0 headers), libdesk/, libdui/
-├── deploy/          Rootfs manifests (init0.rd, *.json), themes/, and static assets/ (font, wallpaper)
-├── scripts/         Cross-compilation, QEMU launcher, media staging, fast image sync, font validation
-├── tests/           Host C unit tests (geometry, protocol, SDF drawing, theme tokens)
-└── docs/            Architecture guide & diagram, Desk Protocol spec, theme tokens, and screenshots/
+│   └── tcc/         Tiny C Compiler (/bin/tcc + /bin/cc)
+├── libs/            Shared C libraries: protocol/, libdesk/, libdui/
+├── nsh/             Rust NSH workspace (platform/, runtime/ -> /bin/nsh, precompile/)
+├── apps/            Pure-NSH TSX app packages (/apps/*)
+├── etc/             Rootfs /etc/* config (init0.rd, desk.json, display.json, desk/*, desk/themes/)
+├── usr/             Rootfs /usr/* static assets (system/{fonts,wallpapers,logo*.png}, media/*)
+├── boards/          Pluggable board descriptors, firmware & overlays (virt, raspi-zero2w, ...)
+├── patches/         Version-controlled upstream patch stack (patches/nsh/*.patch)
+├── scripts/         Cross-compilation, QEMU launcher, media staging, image sync & checks
+├── tests/           Host C unit tests (geometry, protocol, SDF drawing, theme tokens, CLI)
+└── docs/            Architecture guide, Desk Protocol spec, CLI & app specs, theme tokens
 ```
 
 All build outputs, caches, and disk images are written to `build/` and `target/` (both git-ignored).
@@ -124,23 +132,51 @@ rustup target add aarch64-unknown-linux-musl
 # then add its bin/ directory to PATH or export EWOK_TC=/path/to/arm-gnu-toolchain/bin.
 ```
 
-### 4. External Repositories (Read-Only Dependencies)
+### 4. Integration Layout (EwokOS `projects/desktop` vs. Standalone)
 
-`ewokos-desktop` depends on two companion checkouts. Recommended sibling layout:
+#### Mode A — Native EwokOS Subproject (`ewokos/projects/desktop`, recommended for `make projs`)
+
+```text
+ewokos/
+├── kernel/
+├── system/
+└── projects/
+    ├── Makefile      # Add `desktop` to DIRS
+    ├── make.inc      # Auto-detected & included by desktop/Makefile
+    ├── nsh/          # Upstream NSH core crates (../nsh)
+    └── desktop/      # This repository (git submodule or checkout)
+```
+
+From any EwokOS machine directory (e.g. `porting.qemu/system` or `hardwares/raspix/system`):
+
+```sh
+# Build & stage SDK libs (libdesk.a, libdui.a) + rootfs overlay without replacing /etc/init.rd
+make projs desktop
+
+# Or make Desktop the default boot session (/etc/init0.rd + /etc/display.json)
+make projs desktop DESK_TAKEOVER_INIT=1
+
+# Clean only desktop's objects, staged SDK libs, and staged rootfs entries
+make clean projs desktop
+```
+
+When `../make.inc` is present, `desktop/Makefile` automatically switches to `PROJS_MODE=1`, inherits `ARCH`, `HW`, `SDK_DIR`, `BSP_LFLAGS`, and the cross toolchain, stages `libdesk.a`/`libdui.a` + headers into `$(SDK_DIR)/{lib,include}`, installs the overlay into `$(SDK_DIR)/rootfs`, and skips gracefully on non-`aarch64` architectures so multi-arch `make projs` builds stay green.
+
+#### Mode B — Standalone Sibling Checkout
 
 ```text
 workspace/
-├── ewokos/           # Pre-built EwokOS AArch64 virt checkout (https://github.com/MisaZhu/ewokos)
-├── ewokos-nsh/       # NSH core Rust workspace (https://nsh.dev/, crates/nsh-{core,base,engine,bundler})
-└── ewokos-desktop/   # This repository
+├── ewokos/           # Pre-built EwokOS AArch64 checkout (https://github.com/MisaZhu/ewokos)
+├── nsh/              # Upstream NSH core Rust workspace (https://nsh.dev/, crates/nsh-{core,base,engine,js,bundler})
+└── desktop/          # This repository (or ewokos-desktop/)
 ```
 
 You can place `ewokos` anywhere on your machine — just point `EWOKOS_DIR` to it:
 
 | Dependency | Default Location | How to Override |
 |---|---|---|
-| **[EwokOS](https://github.com/MisaZhu/ewokos)** (pre-built AArch64 `virt` SDK + QEMU kernel & base rootfs) | `../ewokos` | `export EWOKOS_DIR=/path/to/your/ewokos` (relative or absolute) |
-| **ewokos-nsh** ([NSH](https://nsh.dev/) core Rust crates) | `../ewokos-nsh` | Update `[workspace.dependencies]` and `[patch.crates-io]` paths in `Cargo.toml` |
+| **[EwokOS](https://github.com/MisaZhu/ewokos)** (pre-built AArch64 `virt` SDK + QEMU kernel & base rootfs) | Auto-detected (`../..` under `ewokos/projects/desktop`, else `../ewokos`) | `export EWOKOS_DIR=/path/to/your/ewokos` (relative or absolute) |
+| **nsh** ([NSH](https://nsh.dev/) core Rust crates) | Auto-detected (`third_party/nsh`, `../nsh`, or `../../../nsh`) | Drop in the new upstream NSH release, run `make nsh-patches` (`patches/nsh/*.patch`), then `make platform-test && make nsh-native` |
 
 Your EwokOS checkout (`$EWOKOS_DIR`) must already be built for **`aarch64/virt`** so these three read-only artifacts exist:
 
@@ -169,21 +205,24 @@ All path variables accept either relative or absolute paths (`Makefile` and `scr
 | `FORCE_NSH` | `0` | Set `FORCE_NSH=1` to force re-running `objcopy` and re-linking `/bin/nsh` |
 | `BOOT_TIMEOUT` | `45` | QEMU boot health watchdog timeout in seconds (`scripts/run-qemu.sh`) |
 | `MAX_ATTEMPTS` | `3` | Maximum automatic QEMU retry attempts on unhealthy boot |
-| `EWOKOS_FONT` | `deploy/assets/fonts/SarasaMonoSC-Regular.ttf` | Optional font override for host `nsh-platform-ewokos` tests |
+| `PROJS_MODE` | Auto (`1` if `../make.inc` exists, else `0`) | Enable EwokOS `projects/desktop` subproject mode (`include ../make.inc`) |
+| `DESK_TAKEOVER_INIT` | `0` in `PROJS_MODE=1`, `1` standalone | When `1`, writes `/etc/init0.rd` & `/etc/display.json` to boot directly into Desktop (templates are always staged at `/etc/desk/{init0.rd,display.json}`) |
+| `DESK_INSTALL_BOARD_DRIVERS` | `0` in `PROJS_MODE=1`, `1` standalone | When `1`, also installs board-specific drivers under `/drivers/$(HW)/` |
+| `EWOKOS_FONT` | `usr/system/fonts/SarasaMonoSC-Regular.ttf` | Optional font override for host `nsh-platform-ewokos` tests |
 
-### Desktop Configuration Files (`deploy/`)
+### Desktop Configuration Files (`etc/` & `usr/`)
 
-All runtime configuration lives under `deploy/` and is overlaid onto the rootfs image during `make deploy-image` or `make deploy-apps`:
+All runtime configuration lives under `etc/` (with static fonts, logos, wallpapers, and media under `usr/`) and is overlaid onto the rootfs during `make projs desktop`, `make deploy-image`, or `make deploy-apps`:
 
 | File | Target Path in Image | Purpose |
 |---|---|---|
-| `deploy/init0.rd` | `/etc/init0.rd` | EwokOS boot sequence (`audiod`, `deskd`, `xdeskd`, `/bin/nsh --daemon`, `deskhold`) |
-| `deploy/display.json` | `/etc/display.json` | Display resolution (`2752×2064` iPad Pro 13" landscape) and display shape (`RECT` / `ROUND` / `ROUNDED_RECT`) |
-| `deploy/desk.json` | `/etc/desk.json` | Compositor (`deskd`) configuration |
-| `deploy/theme.json` | `/etc/desk/theme.json` | Active system theme selector (e.g. `macos-dark`, persisted across boots) |
-| `deploy/themes/*.json` | `/etc/desk/themes/*.json` | Theme token definitions (`macos-dark`, `macos-light`, `apple-light`, `midnight-ocean`, `emerald-noir`) |
-| `deploy/shell.json` | `/etc/desk/shell.json` | Pinned Dock apps, MenuBar preferences, and wallpaper selection |
-| `deploy/fonts.json` | `/etc/desk/fonts.json` | System TrueType font families and role bindings |
+| `etc/init0.rd` | `/etc/desk/init0.rd` (and `/etc/init0.rd` when `DESK_TAKEOVER_INIT=1`) | EwokOS boot sequence (`audiod`, `deskd`, `xdeskd`, `/sbin/deskvncd`, `/sbin/deskhold`) |
+| `etc/display.json` | `/etc/desk/display.json` (and `/etc/display.json` when `DESK_TAKEOVER_INIT=1`) | Display resolution (`2752×2064` iPad Pro 13" landscape) and display shape (`RECT` / `ROUND` / `ROUNDED_RECT`) |
+| `etc/desk.json` | `/etc/desk.json` | Compositor (`deskd`) configuration |
+| `etc/desk/theme.json` | `/etc/desk/theme.json` | Active system theme selector (e.g. `macos-dark`, persisted across boots) |
+| `etc/desk/themes/*.json` | `/etc/desk/themes/*.json` | Theme token definitions (`macos-dark`, `macos-light`, `apple-light`, `midnight-ocean`, `emerald-noir`, `pixel-retro`) |
+| `etc/desk/shell.json` | `/etc/desk/shell.json` | Pinned Dock apps, MenuBar preferences, and wallpaper selection |
+| `etc/desk/fonts.json` | `/etc/desk/fonts.json` | System TrueType font families and role bindings |
 
 ---
 
@@ -214,7 +253,7 @@ ls "$EWOKOS_DIR/system/build_aarch64/virt/include" \
 ### Step 2 — Run All Tests & Cross-Compile Native Binaries
 
 ```sh
-cd ewokos-desktop
+cd desktop
 make verify
 ```
 
@@ -255,7 +294,7 @@ When using RemoteDesk on iOS, enable **工具 → 沉浸模式** in the sidebar 
 
 ### Fast Iteration While Developing Apps or Themes
 
-Whenever you edit TSX code under `apps/` or configuration/themes under `deploy/` without changing C/Rust binaries:
+Whenever you edit TSX code under `apps/` or configuration/themes under `etc/` without changing C/Rust binaries:
 
 ```sh
 make deploy-apps   # In-place ext3 hot-sync in < 0.2s (no full image rebuild)
@@ -268,14 +307,17 @@ make run
 
 | Command | Description |
 |---|---|
-| `make verify` | Run C unit tests + font validation + Rust GUI pipeline tests + AArch64 cross-build |
+| `make` *(in `ewokos/projects/desktop`)* | Build & stage SDK (`libdesk.a`, `libdui.a`, headers) + rootfs overlay (`PROJS_MODE=1`) |
+| `make install-sdk` | Stage `libdesk.a`, `libdui.a`, and `<desk/*.h>` / `<dui/*.h>` into `$(EWOKOS_SDK)` |
+| `make install-rootfs TARGET_DIR=...` | Install desktop overlay into any EwokOS rootfs directory |
+| `make verify` | Run C unit tests + font/QEMU/collision checks + Rust GUI tests + AArch64 cross-build |
 | `make deploy-image` | Build `build/deploy/root_aarch64-desk.img` (auto-uses fast in-place sync if binaries are unchanged) |
-| `make deploy-apps` | Hot-sync only `apps/` and `deploy/` configs into an existing disk image (`< 0.2s`) |
+| `make deploy-apps` | Hot-sync only `apps/` and `etc/` configs into an existing disk image (`< 0.2s`) |
 | `make run` | Boot the desktop in QEMU (`scripts/run-qemu.sh`) |
 | `make test` | Run host C unit tests with `-Werror` |
 | `make platform-test` | Run `cargo test -p nsh-platform-ewokos` |
 | `make ewokos` | Cross-compile all AArch64 binaries into `build/ewokos/aarch64/` |
-| `make clean` | Remove `build/` |
+| `make clean` | Remove `build/` (and staged SDK/rootfs entries when `PROJS_MODE=1`) |
 | `make distclean` | Remove both `build/` and Rust `target/` |
 
 ---

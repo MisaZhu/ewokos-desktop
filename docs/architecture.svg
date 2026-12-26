@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 856" width="1280" height="856" role="img" aria-labelledby="title desc">
   <title id="title">EwokOS Desktop System Architecture</title>
-  <desc id="desc">Layered architecture diagram of ewokos-desktop showing Legacy X apps, Native C clients, Pure-NSH TSX apps, xdeskd bridge, zygote-forked per-app /bin/nsh runtime, native Subsurface engines, Desk Protocol v1.3, deskd compositor, audiod mixer, and EwokOS microkernel drivers.</desc>
+  <desc id="desc">Layered architecture diagram of EwokOS desktop (ewokos/projects/desktop) showing Legacy X apps, Native C clients, Pure-NSH TSX apps, xdeskd bridge, zygote-forked per-app /bin/nsh runtime, native Subsurface engines, Desk Protocol v1.3, deskd compositor, audiod mixer, and EwokOS microkernel drivers.</desc>
   <defs>
     <style>
       .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }

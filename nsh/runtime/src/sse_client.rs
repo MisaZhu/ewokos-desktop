@@ -1,15 +1,15 @@
-//! Non-blocking HTTP/1.1 Server-Sent Events (`text/event-stream`) client over
-//! EwokOS `libsocket` (`/dev/net0`), exposed as `ewok.sse.{open,poll,close}`.
+//! Non-blocking HTTP/1.1 & HTTPS Server-Sent Events (`text/event-stream`) client
+//! over EwokOS `libsocket` + `wolfSSL`, exposed as `ewok.sse.{open,poll,close}`.
 //!
-//! Handles both `Transfer-Encoding: chunked` and unchunked streams cleanly across
-//! arbitrary TCP segment boundaries without ever stalling the NSH event loop.
+//! Supports both `GET` event streams and `POST` streaming APIs (e.g. OpenAI-
+//! compatible `/chat/completions` with custom `Authorization` headers, JSON body,
+//! optional HTTP proxy CONNECT tunnel, and `Transfer-Encoding: chunked`).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use crate::desk_ffi::{
-    TcpRecv, tcp_close, tcp_connect, tcp_recv, tcp_send, tcp_set_nonblock,
-};
+use crate::desk_ffi::TcpRecv;
+use crate::http_transport::{ChunkedDecoder, ParsedUrl, StreamConn, build_request_head};
 
 const MAX_STREAMS: usize = 8;
 const MAX_RAW_BUFFER: usize = 512 * 1024;
@@ -25,94 +25,23 @@ pub struct SseEvent {
     pub data: String,
 }
 
-#[derive(Debug, Default)]
-struct ChunkedDecoder {
-    pending: Vec<u8>,
-    state: ChunkState,
-    eof: bool,
-}
-
-#[derive(Debug, Default)]
-enum ChunkState {
-    #[default]
-    ReadingSize,
-    ReadingData { remaining: usize },
-    ReadingDataCrlf,
-    ReadingTrailers,
-    Done,
-}
-
-impl ChunkedDecoder {
-    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
-        self.pending.extend_from_slice(input);
-        loop {
-            match self.state {
-                ChunkState::ReadingSize => {
-                    let Some(pos) = find_crlf(&self.pending) else {
-                        break;
-                    };
-                    let line = String::from_utf8_lossy(&self.pending[..pos]).into_owned();
-                    self.pending.drain(..pos + 2);
-                    let size_hex = line.split(';').next().unwrap_or("").trim();
-                    let size = usize::from_str_radix(size_hex, 16)
-                        .map_err(|_| format!("invalid chunk size: {size_hex}"))?;
-                    if size == 0 {
-                        self.state = ChunkState::ReadingTrailers;
-                    } else {
-                        self.state = ChunkState::ReadingData { remaining: size };
-                    }
-                }
-                ChunkState::ReadingData { remaining } => {
-                    if self.pending.is_empty() {
-                        break;
-                    }
-                    let take = remaining.min(self.pending.len());
-                    out.extend_from_slice(&self.pending[..take]);
-                    self.pending.drain(..take);
-                    let left = remaining - take;
-                    if left == 0 {
-                        self.state = ChunkState::ReadingDataCrlf;
-                    } else {
-                        self.state = ChunkState::ReadingData { remaining: left };
-                    }
-                }
-                ChunkState::ReadingDataCrlf => {
-                    if self.pending.len() < 2 {
-                        break;
-                    }
-                    if &self.pending[..2] == b"\r\n" {
-                        self.pending.drain(..2);
-                    } else if self.pending[0] == b'\n' {
-                        self.pending.drain(..1);
-                    }
-                    self.state = ChunkState::ReadingSize;
-                }
-                ChunkState::ReadingTrailers => {
-                    if self.pending.starts_with(b"\r\n") {
-                        self.pending.drain(..2);
-                        self.state = ChunkState::Done;
-                        self.eof = true;
-                        break;
-                    }
-                    if self.pending.starts_with(b"\n") {
-                        self.pending.drain(..1);
-                        self.state = ChunkState::Done;
-                        self.eof = true;
-                        break;
-                    }
-                    let Some(pos) = find_crlf(&self.pending) else {
-                        break;
-                    };
-                    self.pending.drain(..pos + 2);
-                }
-                ChunkState::Done => {
-                    self.eof = true;
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
+/// Options for opening an SSE stream (`GET` or `POST`, HTTP or HTTPS).
+#[derive(Debug, Clone)]
+pub struct SseOpenOptions {
+    /// Target `http://` or `https://` URL.
+    pub url: String,
+    /// HTTP method (`"GET"` or `"POST"`).
+    pub method: String,
+    /// Extra HTTP request headers.
+    pub headers: Vec<(String, String)>,
+    /// Optional request payload (for `POST` streaming APIs).
+    pub body: Option<Vec<u8>>,
+    /// Optional `Last-Event-ID` resume header.
+    pub last_event_id: Option<String>,
+    /// Optional `http://host:port` proxy URL.
+    pub proxy: Option<String>,
+    /// Connect and header-read timeout in milliseconds.
+    pub timeout_ms: i32,
 }
 
 #[derive(Debug, Default)]
@@ -203,7 +132,7 @@ impl SseParser {
 }
 
 struct SseStream {
-    fd: i32,
+    conn: StreamConn,
     closed: bool,
     chunked: Option<ChunkedDecoder>,
     parser: SseParser,
@@ -216,9 +145,7 @@ impl SseStream {
             return;
         }
         if let Some(dec) = self.chunked.as_mut() {
-            if dec.feed(raw, &mut self.decoded_buf).is_err() {
-                self.closed = true;
-            } else if dec.eof {
+            if dec.feed(raw, &mut self.decoded_buf).is_err() || dec.eof {
                 self.closed = true;
             }
         } else {
@@ -227,13 +154,13 @@ impl SseStream {
     }
 
     fn poll(&mut self) -> Vec<SseEvent> {
-        if !self.closed && self.fd >= 0 {
+        if !self.closed {
             let mut chunk = [0u8; 8192];
             for _ in 0..32 {
                 if self.decoded_buf.len() >= MAX_RAW_BUFFER {
                     break;
                 }
-                match tcp_recv(self.fd, &mut chunk) {
+                match self.conn.recv(&mut chunk) {
                     TcpRecv::Data(n) => {
                         self.ingest_raw(&chunk[..n]);
                         if self.closed {
@@ -257,29 +184,14 @@ impl SseStream {
         };
         if self.closed {
             events.extend(self.parser.flush());
-            if self.fd >= 0 {
-                tcp_close(self.fd);
-                self.fd = -1;
-            }
+            self.conn.close();
         }
         events
     }
 
     fn close_now(&mut self) {
         self.closed = true;
-        if self.fd >= 0 {
-            tcp_close(self.fd);
-            self.fd = -1;
-        }
-    }
-}
-
-impl Drop for SseStream {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            tcp_close(self.fd);
-            self.fd = -1;
-        }
+        self.conn.close();
     }
 }
 
@@ -298,93 +210,71 @@ fn registry() -> &'static Mutex<SseRegistry> {
     })
 }
 
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
-}
-
-fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+/// Opens a new non-blocking SSE stream (`GET` or `POST`, `http://` or `https://`).
+pub fn sse_open_with_options(opts: SseOpenOptions) -> Result<u32, String> {
+    let url = ParsedUrl::parse(&opts.url)
+        .ok_or_else(|| "invalid sse url (expected http:// or https://)".to_string())?;
+    let method = opts.method.trim().to_ascii_uppercase();
+    let method = match method.as_str() {
+        "" => "GET",
+        "GET" | "POST" => method.as_str(),
+        _ => return Err("unsupported sse HTTP method (expected GET or POST)".to_string()),
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()?),
-        None => (host_port, 80u16),
-    };
-    if host.is_empty() || port == 0 {
-        return None;
+
+    let (mut conn, use_abs_proxy) =
+        StreamConn::connect(&url, opts.proxy.as_deref(), opts.timeout_ms)?;
+
+    let mut headers = opts.headers;
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+    {
+        headers.push(("Cache-Control".to_string(), "no-cache".to_string()));
     }
-    Some((host.to_string(), port, path.to_string()))
-}
-
-/// Opens a new non-blocking SSE stream to `http://host[:port][/path]`.
-pub fn sse_open(url: &str, last_event_id: Option<&str>, timeout_ms: i32) -> Result<u32, String> {
-    let (host, port, path) = parse_http_url(url)
-        .ok_or_else(|| "invalid sse url (only http://host[:port][/path] supported)".to_string())?;
-    let fd = tcp_connect(&host, port, timeout_ms)
-        .map_err(|rc| format!("sse tcp connect failed (rc={rc})"))?;
-
-    let mut req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: {host}:{port}\r\n\
-         Accept: text/event-stream\r\n\
-         Cache-Control: no-cache\r\n\
-         Connection: keep-alive\r\n\
-         User-Agent: EwokOS-NSH/1.3\r\n"
-    );
-    if let Some(id) = last_event_id.map(str::trim).filter(|s| !s.is_empty()) {
-        req.push_str(&format!("Last-Event-ID: {id}\r\n"));
+    if let Some(id) = opts
+        .last_event_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        headers.push(("Last-Event-ID".to_string(), id.to_string()));
     }
-    req.push_str("\r\n");
 
-    if let Err(rc) = tcp_send(fd, req.as_bytes()) {
-        tcp_close(fd);
+    let body_bytes = opts.body.as_deref().unwrap_or(&[]);
+    let mut wire = build_request_head(
+        &url,
+        use_abs_proxy,
+        method,
+        &headers,
+        body_bytes.len(),
+        Some("text/event-stream"),
+        "keep-alive",
+    )?;
+    if !body_bytes.is_empty() {
+        wire.extend_from_slice(body_bytes);
+    }
+
+    if let Err(rc) = conn.send_all(&wire) {
+        conn.close();
         return Err(format!("sse request send failed (rc={rc})"));
     }
 
-    let mut resp = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 2048];
-    let header_end = loop {
-        match tcp_recv(fd, &mut tmp) {
-            TcpRecv::Data(n) => {
-                resp.extend_from_slice(&tmp[..n]);
-                if let Some(end) = find_header_end(&resp) {
-                    break end;
-                }
-                if resp.len() > 16_384 {
-                    tcp_close(fd);
-                    return Err("sse response header too large".to_string());
-                }
-            }
-            TcpRecv::WouldBlock => {
-                crate::desk_ffi::sleep_ms(5);
-            }
-            TcpRecv::Eof | TcpRecv::Err(_) => {
-                tcp_close(fd);
-                return Err("sse stream closed before headers".to_string());
-            }
+    let (resp, header_end) = match conn.read_response_headers(opts.timeout_ms) {
+        Ok(v) => v,
+        Err(e) => {
+            conn.close();
+            return Err(format!("sse {e}"));
         }
     };
 
-    let head = String::from_utf8_lossy(&resp[..header_end]);
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
+    let head_str = String::from_utf8_lossy(&resp[..header_end]);
+    let mut lines = head_str.lines();
+    let status_line = lines.next().unwrap_or("").trim().to_string();
     let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    if !(200..300).contains(&status) {
-        tcp_close(fd);
-        return Err(format!("sse rejected: {status_line}"));
-    }
 
     let mut is_chunked = false;
     for line in lines {
@@ -396,11 +286,52 @@ pub fn sse_open(url: &str, last_event_id: Option<&str>, timeout_ms: i32) -> Resu
         }
     }
 
-    let _ = tcp_set_nonblock(fd, true);
+    if !(200..300).contains(&status) {
+        // Drain a short snippet of the error body so API auth/model errors are clear.
+        let mut err_raw = resp[header_end..].to_vec();
+        let _ = conn.set_nonblock(true);
+        let mut tmp = [0u8; 2048];
+        for _ in 0..8 {
+            if err_raw.len() >= 4096 {
+                break;
+            }
+            match conn.recv(&mut tmp) {
+                TcpRecv::Data(n) => err_raw.extend_from_slice(&tmp[..n]),
+                TcpRecv::WouldBlock => {
+                    crate::desk_ffi::sleep_ms(10);
+                }
+                TcpRecv::Eof | TcpRecv::Err(_) => break,
+            }
+        }
+        conn.close();
+        let decoded = if is_chunked {
+            let mut dec = ChunkedDecoder::default();
+            let mut out = Vec::new();
+            if dec.feed(&err_raw, &mut out).is_ok() && !out.is_empty() {
+                out
+            } else {
+                err_raw
+            }
+        } else {
+            err_raw
+        };
+        let snippet = String::from_utf8_lossy(&decoded).trim().to_string();
+        if snippet.is_empty() {
+            return Err(format!("sse rejected ({status}): {status_line}"));
+        }
+        let short = if snippet.len() > 400 {
+            format!("{}...", &snippet[..400])
+        } else {
+            snippet
+        };
+        return Err(format!("sse rejected ({status}): {short}"));
+    }
+
+    let _ = conn.set_nonblock(true);
     let leftover = &resp[header_end..];
 
     let mut stream = SseStream {
-        fd,
+        conn,
         closed: false,
         chunked: is_chunked.then(ChunkedDecoder::default),
         parser: SseParser::default(),
@@ -432,6 +363,19 @@ pub fn sse_open(url: &str, last_event_id: Option<&str>, timeout_ms: i32) -> Resu
     Ok(id)
 }
 
+/// Backward-compatible helper for simple `GET` SSE streams.
+pub fn sse_open(url: &str, last_event_id: Option<&str>, timeout_ms: i32) -> Result<u32, String> {
+    sse_open_with_options(SseOpenOptions {
+        url: url.to_string(),
+        method: "GET".to_string(),
+        headers: Vec::new(),
+        body: None,
+        last_event_id: last_event_id.map(str::to_string),
+        proxy: None,
+        timeout_ms,
+    })
+}
+
 /// Drains non-blocking incoming SSE events from stream `id`.
 pub fn sse_poll(id: u32) -> Result<(Vec<SseEvent>, bool), String> {
     let mut reg = registry()
@@ -457,6 +401,8 @@ pub fn sse_close(id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn decodes_chunked_sse_deltas_and_done_across_splits() {
@@ -480,7 +426,6 @@ mod tests {
         let mut parser = SseParser::default();
         let mut out = Vec::new();
         let mut events = Vec::new();
-        // Feed 7 bytes at a time to stress chunked & line boundary splitting.
         for slice in wire.as_bytes().chunks(7) {
             dec.feed(slice, &mut out).expect("chunk decode");
             if !out.is_empty() {
@@ -498,5 +443,65 @@ mod tests {
         assert!(events[1].data.contains("，世界"));
         assert_eq!(events[2].event, "done");
         assert!(events[2].data.contains("\"finished\""));
+    }
+
+    #[test]
+    fn post_sse_with_auth_header_and_json_body_streams_openai_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut req = vec![0u8; 4096];
+            let n = sock.read(&mut req).expect("read");
+            let req_text = String::from_utf8_lossy(&req[..n]).into_owned();
+            assert!(req_text.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+            assert!(req_text.contains("Authorization: Bearer sk-local-test\r\n"));
+            assert!(req_text.contains("\"stream\":true"));
+
+            let sse_body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"EwokOS\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 {:x}\r\n{}\r\n0\r\n\r\n",
+                sse_body.len(),
+                sse_body
+            );
+            sock.write_all(resp.as_bytes()).expect("write");
+        });
+
+        let id = sse_open_with_options(SseOpenOptions {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            method: "POST".to_string(),
+            headers: vec![
+                ("Authorization".to_string(), "Bearer sk-local-test".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(b"{\"model\":\"demo\",\"stream\":true}".to_vec()),
+            last_event_id: None,
+            proxy: None,
+            timeout_ms: 5000,
+        })
+        .expect("sse_open_with_options");
+
+        let mut all = Vec::new();
+        for _ in 0..40 {
+            let (evs, closed) = sse_poll(id).expect("poll");
+            all.extend(evs);
+            if closed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        sse_close(id);
+        srv.join().expect("server thread");
+
+        assert_eq!(all.len(), 3);
+        assert!(all[0].data.contains("Hello "));
+        assert!(all[1].data.contains("EwokOS"));
+        assert_eq!(all[2].data, "[DONE]");
     }
 }
