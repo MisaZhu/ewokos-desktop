@@ -1124,8 +1124,20 @@ static int desk_mounted(vdevice_t* dev, ewokos_addr_t node, void* p) {
         pthread_detach(t);
     if (pthread_create(&t, NULL, kbd_thread, NULL) == 0)
         pthread_detach(t);
-    if (pthread_create(&t, NULL, touch_thread, NULL) == 0)
-        pthread_detach(t);
+    /* Boards whose touch panel speaks a legacy record protocol (e.g. 8gen3
+     * goodixd emits 6-byte touch_record_t, not 66-byte touch_mt_evt_t) route
+     * touch through xtouch -> xdeskd injection instead. The native reader
+     * would consume and discard those records, starving the bridge, so skip
+     * it when the board opts in. Touch still arrives via DESK_INJECT_TOUCH. */
+    const char* no_native_touch = getenv("DESK_NO_NATIVE_TOUCH");
+    if (no_native_touch != NULL && no_native_touch[0] != '\0' &&
+            strcmp(no_native_touch, "0") != 0) {
+        g_has_touch = true; /* touch is provided by the X bridge */
+        klog("deskd: native touch reader disabled (DESK_NO_NATIVE_TOUCH)\n");
+    } else {
+        if (pthread_create(&t, NULL, touch_thread, NULL) == 0)
+            pthread_detach(t);
+    }
     klog("deskd: mounted %s\n", DESK_DEV_PATH);
     return 0;
 }
