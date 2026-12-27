@@ -788,6 +788,20 @@ static int xdeskd_dev_cntl(vdevice_t* dev, int from_pid, int cmd,
                     mx = b->ptr_x + xev.value.mouse.rx;
                     my = b->ptr_y + xev.value.mouse.ry;
                 }
+                /* deskd treats the injected position as ABSOLUTE, so the bridge
+                 * must track the pointer itself: without this, every relative
+                 * (touchpad) report recomputes from a stale (0,0) and the cursor
+                 * stays pinned to the top-left corner. Clamp to the display the
+                 * same way deskd does so b->ptr_x/y mirrors the real cursor and
+                 * X_DCNTL_GET_POINTER stays truthful. */
+                if (mx < 0) mx = 0;
+                if (my < 0) my = 0;
+                if (b->disp.width > 0 && mx > (int32_t)b->disp.width - 1)
+                    mx = (int32_t)b->disp.width - 1;
+                if (b->disp.height > 0 && my > (int32_t)b->disp.height - 1)
+                    my = (int32_t)b->disp.height - 1;
+                b->ptr_x = mx;
+                b->ptr_y = my;
                 if (xev.state == MOUSE_STATE_DOWN || xev.state == MOUSE_STATE_UP) {
                     uint32_t dbtn = DESK_BTN_LEFT;
                     if (xev.value.mouse.button == MOUSE_BUTTON_RIGHT) dbtn = DESK_BTN_RIGHT;
@@ -815,6 +829,21 @@ static int xdeskd_dev_cntl(vdevice_t* dev, int from_pid, int cmd,
                                : (t->state == TOUCH_STATE_MOVE)  ? 2 : 0;
                     desk_inject_input(b->conn, DESK_INJECT_TOUCH, 0,
                             (int32_t)(t->id % DESK_TOUCH_MAX), st, t->x, t->y);
+                    /* deskd moves its cursor to the primary touch point even for
+                     * touch-native windows; mirror that here so a later touchpad
+                     * relative motion resumes from the touch point instead of
+                     * jumping back to the stale pre-touch bridge position. */
+                    if (i == 0 && st != 0) {
+                        int32_t tx = t->x, ty = t->y;
+                        if (tx < 0) tx = 0;
+                        if (ty < 0) ty = 0;
+                        if (b->disp.width > 0 && tx > (int32_t)b->disp.width - 1)
+                            tx = (int32_t)b->disp.width - 1;
+                        if (b->disp.height > 0 && ty > (int32_t)b->disp.height - 1)
+                            ty = (int32_t)b->disp.height - 1;
+                        b->ptr_x = tx;
+                        b->ptr_y = ty;
+                    }
                 }
             }
         }
