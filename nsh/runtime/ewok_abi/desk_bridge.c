@@ -122,7 +122,7 @@ void* ewok_desk_connect_ex(const char* dev_path, uint32_t flags) {
 void* ewok_desk_connect(const char* dev_path) {
     uint32_t flags = DESK_CONN_FLAG_SHELL | DESK_CONN_FLAG_IME |
                      DESK_CONN_FLAG_CAPTURE | DESK_CONN_FLAG_INPUT_INJECT |
-                     DESK_CONN_FLAG_WANT_TOUCH;
+                     DESK_CONN_FLAG_WANT_TOUCH | DESK_CONN_FLAG_GESTURE_HANDOFF;
     return ewok_desk_connect_ex(dev_path, flags);
 }
 
@@ -242,6 +242,12 @@ int32_t ewok_desk_gesture_grab(void* conn, uint32_t kind, uint32_t fingers, uint
 int32_t ewok_desk_gesture_ungrab(void* conn, uint32_t grab_id) {
     if (conn == NULL) return -1;
     return desk_gesture_grab((desk_conn_t*)conn, 0u, 0u, false, grab_id);
+}
+
+int32_t ewok_desk_gesture_handoff(void* conn, int32_t win_id, uint32_t kind,
+                                  int32_t start_x, int32_t start_y) {
+    if (conn == NULL) return -1;
+    return desk_gesture_handoff((desk_conn_t*)conn, win_id, kind, start_x, start_y);
 }
 
 int32_t ewok_desk_inject_key(void* conn, uint32_t keycode, uint32_t pressed,

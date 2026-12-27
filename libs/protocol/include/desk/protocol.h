@@ -64,7 +64,8 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_CONN_FLAG_SHELL        (1u << 1) /* v1.0: request privileged Shell/WM role */
 #define DESK_CONN_FLAG_IME          (1u << 2) /* v1.0: request IME / virtual keyboard role */
 #define DESK_CONN_FLAG_CAPTURE      (1u << 3) /* v1.2: request privileged screen/window capture role */
-#define DESK_CONN_FLAG_INPUT_INJECT (1u << 4) /* v1.2: request privileged virtual input injection role */
+#define DESK_CONN_FLAG_INPUT_INJECT    (1u << 4) /* v1.2: request privileged virtual input injection role */
+#define DESK_CONN_FLAG_GESTURE_HANDOFF (1u << 5) /* v1.3: client handles nested-scroll arbitration and sends DESK_REQ_GESTURE_HANDOFF */
 
 /* ---- request types (0x0001..0x7FFF) --------------------------------------- */
 
@@ -132,6 +133,7 @@ DESK_STATIC_ASSERT(sizeof(desk_msg_hdr_t) == DESK_MSG_HEADER_SIZE, desk_msg_hdr_
 #define DESK_REQ_KEY_GRAB           0x0303 /* v1.0 (Shell): global hotkey grab */
 #define DESK_REQ_GESTURE_GRAB       0x0304 /* v1.0 (Shell): global gesture grab */
 #define DESK_REQ_INJECT_INPUT       0x0305 /* v1.2 (INPUT_INJECT/Shell): synthetic input */
+#define DESK_REQ_GESTURE_HANDOFF    0x0306 /* v1.3 (App): hand off unconsumed drag to Shell */
 
 /* clipboard / drag-and-drop (0x04xx) */
 #define DESK_REQ_CLIPBOARD_SET      0x0400
@@ -819,6 +821,18 @@ typedef struct {
     int32_t  d;
 } desk_req_inject_input_t;
 DESK_STATIC_ASSERT(sizeof(desk_req_inject_input_t) == 24, desk_req_inject_input_size);
+
+/* 0x0306 GESTURE_HANDOFF (v1.3, App -> deskd -> Shell): relinquish an active
+ * unconsumed pointer/touch drag (e.g. nested-scroll boundary overscroll) to
+ * the shell holding a DESK_REQ_GESTURE_GRAB for `kind`. Returns DESK_OK when
+ * the compositor takes ownership, or DESK_ERR_NOSUCH when no shell grabbed `kind`. */
+typedef struct {
+    int32_t  win_id;      /* app window relinquishing the active drag */
+    uint32_t kind;        /* DESK_GESTURE_* (e.g. DESK_GESTURE_APP_FEED) */
+    int32_t  start_x;     /* surface-local x (px) where the drag began */
+    int32_t  start_y;     /* surface-local y (px) where the drag began */
+} desk_req_gesture_handoff_t;
+DESK_STATIC_ASSERT(sizeof(desk_req_gesture_handoff_t) == 16, desk_req_gesture_handoff_size);
 
 /* 0x0400 CLIPBOARD_SET: variable-length message (DESK_MSG_FLAG_VARIABLE).
  * Payload: desk_req_clipboard_set_t followed by mime bytes (mime_len, no NUL)

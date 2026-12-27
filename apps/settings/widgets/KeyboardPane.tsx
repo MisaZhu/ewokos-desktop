@@ -14,9 +14,10 @@ import { DEFAULT_IME_STATE, type ImeState, type InputSourceInfo } from "../../sh
 export function KeyboardPane(props: {
   ui: Palette;
   hardware?: HardwareInfo;
+  compact?: boolean;
   onStatus: (msg: string) => void;
 }) {
-  const { ui, hardware: hw } = props;
+  const { ui, hardware: hw, compact = false } = props;
   const catalog = signal<InputSourceInfo[]>([]);
   const state = signal<ImeState>(DEFAULT_IME_STATE);
   const testText = signal<string>("");
@@ -126,9 +127,12 @@ export function KeyboardPane(props: {
         <View
           style={{
             flexDirection: "row",
+            flexWrap: "wrap",
             alignItems: "center",
             justifyContent: "space-between",
             paddingHorizontal: 4,
+            rowGap: 3,
+            columnGap: 12,
           }}
         >
           <Text style={{ fontSize: 13, fontWeight: "600", color: ui.secondary }}>
@@ -158,12 +162,12 @@ export function KeyboardPane(props: {
                   key={src.id}
                   style={{
                     minHeight: 50,
-                    paddingHorizontal: 14,
-                    paddingVertical: 8,
+                    paddingHorizontal: compact ? 16 : 20,
+                    paddingVertical: 9,
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    gap: 10,
+                    gap: 14,
                     backgroundColor: active ? ui.rowHover : "transparent",
                     borderBottomWidth: idx < st.sources.length - 1 ? 1 : 0,
                     borderColor: ui.hairline,
@@ -175,6 +179,7 @@ export function KeyboardPane(props: {
                     onPress={() => selectSource(src)}
                     style={{
                       flex: 1,
+                      minWidth: 0,
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 11,
@@ -183,6 +188,7 @@ export function KeyboardPane(props: {
                   >
                     <View
                       style={{
+                        flexShrink: 0,
                         width: 32,
                         height: 24,
                         borderRadius: 6,
@@ -201,8 +207,8 @@ export function KeyboardPane(props: {
                         {src.shortLabel}
                       </Text>
                     </View>
-                    <View style={{ flex: 1, flexDirection: "column", gap: 1 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                    <View style={{ flex: 1, minWidth: 0, flexDirection: "column", gap: 1 }}>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 7 }}>
                         <Text style={{ fontSize: 13, fontWeight: "600", color: ui.text }}>
                           {src.name}
                         </Text>
@@ -223,7 +229,7 @@ export function KeyboardPane(props: {
                     </View>
                   </Button>
 
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
                     {active ? (
                       <Text style={{ fontSize: 11, fontWeight: "600", color: ui.accent }}>
                         Active
@@ -295,19 +301,20 @@ export function KeyboardPane(props: {
                 key={src.id}
                 style={{
                   minHeight: 48,
-                  paddingHorizontal: 14,
-                  paddingVertical: 7,
+                  paddingHorizontal: compact ? 16 : 20,
+                  paddingVertical: 9,
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  gap: 10,
+                  gap: 14,
                   borderBottomWidth: idx < avail.length - 1 ? 1 : 0,
                   borderColor: ui.hairline,
                 }}
               >
-                <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 11 }}>
+                <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 11 }}>
                   <View
                     style={{
+                      flexShrink: 0,
                       width: 32,
                       height: 24,
                       borderRadius: 6,
@@ -320,7 +327,7 @@ export function KeyboardPane(props: {
                       {src.shortLabel}
                     </Text>
                   </View>
-                  <View style={{ flex: 1, flexDirection: "column", gap: 1 }}>
+                  <View style={{ flex: 1, minWidth: 0, flexDirection: "column", gap: 1 }}>
                     <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>
                       {`${src.name}  ·  ${src.englishName}`}
                     </Text>
@@ -333,6 +340,7 @@ export function KeyboardPane(props: {
                   onPress={() => addSource(src)}
                   hoverStyle={{ backgroundColor: ui.controlHover }}
                   style={{
+                    flexShrink: 0,
                     height: 27,
                     paddingHorizontal: 11,
                     borderRadius: 7,
@@ -365,16 +373,18 @@ export function KeyboardPane(props: {
         >
           <View
             style={{
-              minHeight: 44,
-              paddingHorizontal: 14,
+              minHeight: 46,
+              paddingHorizontal: compact ? 16 : 20,
+              paddingVertical: 10,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
+              gap: 16,
               borderBottomWidth: 1,
               borderColor: ui.hairline,
             }}
           >
-            <View style={{ flexDirection: "column", gap: 1 }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "column", gap: 2 }}>
               <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>
                 Switch Input Source Shortcut
               </Text>
@@ -384,6 +394,7 @@ export function KeyboardPane(props: {
             </View>
             <View
               style={{
+                flexShrink: 0,
                 paddingHorizontal: 9,
                 paddingVertical: 4,
                 borderRadius: 6,
@@ -396,14 +407,16 @@ export function KeyboardPane(props: {
 
           <View
             style={{
-              minHeight: 46,
-              paddingHorizontal: 14,
+              minHeight: 48,
+              paddingHorizontal: compact ? 16 : 20,
+              paddingVertical: 10,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
+              gap: 16,
             }}
           >
-            <View style={{ flexDirection: "column", gap: 1 }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "column", gap: 2 }}>
               <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>
                 Chinese Full-Width Punctuation
               </Text>
@@ -416,6 +429,7 @@ export function KeyboardPane(props: {
               accessibilityLabel="Toggle Chinese Punctuation"
               onPress={toggleFullWidthPunct}
               style={{
+                flexShrink: 0,
                 width: 44,
                 height: 24,
                 borderRadius: 12,
@@ -440,17 +454,17 @@ export function KeyboardPane(props: {
           <View
             style={{
               minHeight: 54,
-              paddingHorizontal: 14,
-              paddingVertical: 8,
+              paddingHorizontal: compact ? 16 : 20,
+              paddingVertical: 10,
               borderTopWidth: 1,
               borderTopColor: ui.hairline,
-              flexDirection: "row",
-              alignItems: "center",
+              flexDirection: compact ? "column" : "row",
+              alignItems: compact ? "flex-start" : "center",
               justifyContent: "space-between",
-              gap: 12,
+              gap: compact ? 8 : 16,
             }}
           >
-            <View style={{ flex: 1, flexDirection: "column", gap: 1 }}>
+            <View style={{ flex: compact ? undefined : 1, minWidth: 0, flexDirection: "column", gap: 2 }}>
               <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>
                 On-Screen Soft Keyboard
               </Text>
@@ -567,38 +581,59 @@ export function KeyboardPane(props: {
               { label: "Virtual Keyboard", node: hw.devices.vkeyb, fallbackPath: "/dev/vkeyb" },
             ].map((item, idx, arr) => {
               const present = Boolean(item.node?.present);
+              const valText = present ? friendlyDriverName(item.node?.driver, "Active") : "Not Mounted";
+              const stack = compact && valText.length > 16;
               return (
                 <View
                   key={item.label}
                   style={{
-                    minHeight: 44,
-                    paddingHorizontal: 14,
-                    paddingVertical: 8,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
+                    minHeight: stack ? 56 : 48,
+                    paddingHorizontal: compact ? 16 : 20,
+                    paddingVertical: 10,
+                    flexDirection: stack ? "column" : "row",
+                    alignItems: stack ? "flex-start" : "center",
+                    justifyContent: stack ? "center" : "space-between",
                     borderBottomWidth: idx < arr.length - 1 ? 1 : 0,
                     borderColor: ui.hairline,
-                    gap: 10,
+                    gap: stack ? 4 : compact ? 14 : 20,
                   }}
                 >
-                  <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                    <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>
+                  <View style={{ flex: stack ? undefined : 1, minWidth: 0, gap: 2 }}>
+                    <Text
+                      style={{
+                        fontSize: 13,
+                        fontWeight: "500",
+                        color: ui.text,
+                        numberOfLines: 1,
+                        textOverflow: "ellipsis",
+                      }}
+                    >
                       {item.label}
                     </Text>
-                    <Text numberOfLines={1} style={{ fontSize: 11, color: ui.muted }}>
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        color: ui.muted,
+                        numberOfLines: 1,
+                        textOverflow: "ellipsis",
+                      }}
+                    >
                       {item.node?.driver ? `${item.node.path} · ${item.node.driver}` : item.fallbackPath}
                     </Text>
                   </View>
                   <Text
-                    numberOfLines={1}
                     style={{
                       fontSize: 12,
+                      lineHeight: 17,
                       fontWeight: "600",
                       color: present ? "#30d158" : ui.muted,
+                      textAlign: stack ? "left" : "right",
+                      flexShrink: 1,
+                      minWidth: 0,
+                      maxWidth: stack ? "100%" : "52%",
                     }}
                   >
-                    {present ? friendlyDriverName(item.node?.driver, "Active") : "Not Mounted"}
+                    {valText}
                   </Text>
                 </View>
               );

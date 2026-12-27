@@ -20,40 +20,64 @@ function InfoRow(props: {
   subtitle?: string;
   value: string;
   valueColor?: string;
+  compact?: boolean;
   last?: boolean;
 }) {
-  const { ui, label, subtitle, value, valueColor, last = false } = props;
+  const { ui, label, subtitle, value, valueColor, compact = false, last = false } = props;
+  // On compact screens, stack long values neatly under the label/subtitle so the
+  // left label is never crushed into narrow vertical columns and the right value
+  // never clips past the card border.
+  const stack = compact && value.length > 16;
   return (
     <View
       style={{
-        minHeight: subtitle ? 50 : 44,
-        paddingHorizontal: 16,
-        paddingVertical: 9,
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
+        minHeight: stack ? 58 : subtitle ? 54 : 46,
+        paddingHorizontal: compact ? 16 : 20,
+        paddingVertical: 11,
+        flexDirection: stack ? "column" : "row",
+        alignItems: stack ? "flex-start" : "center",
+        justifyContent: stack ? "center" : "space-between",
         borderBottomWidth: last ? 0 : 1,
         borderColor: ui.hairline,
-        gap: 12,
+        gap: stack ? 5 : compact ? 16 : 24,
       }}
     >
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: "500", color: ui.text }}>
+      <View style={{ flex: stack ? undefined : 1, minWidth: 0, gap: 2 }}>
+        <Text
+          style={{
+            fontSize: 14,
+            fontWeight: "500",
+            color: ui.text,
+            numberOfLines: 1,
+            textOverflow: "ellipsis",
+          }}
+        >
           {label}
         </Text>
         {subtitle ? (
-          <Text numberOfLines={1} style={{ fontSize: 12, color: ui.secondary }}>
+          <Text
+            style={{
+              fontSize: 12,
+              lineHeight: 16,
+              color: ui.secondary,
+              numberOfLines: stack ? 2 : 1,
+              textOverflow: "ellipsis",
+            }}
+          >
             {subtitle}
           </Text>
         ) : null}
       </View>
       <Text
-        numberOfLines={1}
         style={{
           fontSize: 13,
+          lineHeight: 18,
           fontWeight: valueColor ? "600" : "500",
           color: valueColor ?? ui.secondary,
-          textAlign: "right",
+          textAlign: stack ? "left" : "right",
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: stack ? "100%" : "56%",
         }}
       >
         {value}
@@ -69,10 +93,11 @@ export function DisplayPane(props: {
   hardware?: HardwareInfo;
   fonts: FontsConfig;
   switchingRes: string | null;
+  compact?: boolean;
   onSelectResolution: (width: number, height: number) => void;
   onSelectFont: (name: string) => void;
 }) {
-  const { ui, display: d, gpu: g, hardware: hw, fonts: fc } = props;
+  const { ui, display: d, gpu: g, hardware: hw, fonts: fc, compact = false } = props;
   const curW = d.physicalWidth ?? d.width ?? 2752;
   const curH = d.physicalHeight ?? d.height ?? 2064;
   const logicalW = d.width ?? curW;
@@ -126,9 +151,12 @@ export function DisplayPane(props: {
         <View
           style={{
             flexDirection: "row",
+            flexWrap: "wrap",
             alignItems: "center",
             justifyContent: "space-between",
             paddingHorizontal: 4,
+            rowGap: 3,
+            columnGap: 12,
           }}
         >
           <Text style={{ fontSize: 13, fontWeight: "600", color: ui.secondary }}>
@@ -158,19 +186,20 @@ export function DisplayPane(props: {
                 onPress={() => props.onSelectResolution(preset.width, preset.height)}
                 hoverStyle={{ backgroundColor: ui.rowHover }}
                 style={{
-                  minHeight: 40,
-                  paddingHorizontal: 14,
-                  paddingVertical: 6,
+                  minHeight: 42,
+                  paddingHorizontal: compact ? 16 : 20,
+                  paddingVertical: 8,
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "space-between",
+                  gap: 14,
                   backgroundColor: active ? ui.rowHover : "transparent",
                   borderBottomWidth: idx < visiblePresets.length - 1 ? 1 : 0,
                   borderColor: ui.hairline,
                 }}
               >
-                <View style={{ flexDirection: "column", gap: 1 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                <View style={{ flex: 1, minWidth: 0, flexDirection: "column", gap: 2 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 7 }}>
                     <Text style={{ fontSize: 13, fontWeight: "600", color: ui.text }}>
                       {`${preset.width} × ${preset.height}`}
                     </Text>
@@ -193,7 +222,7 @@ export function DisplayPane(props: {
                   <Text style={{ fontSize: 11, color: ui.muted }}>{preset.detail}</Text>
                 </View>
 
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
                   {busy ? (
                     <Text style={{ fontSize: 11, fontWeight: "600", color: ui.secondary }}>
                       Switching…
@@ -257,6 +286,7 @@ export function DisplayPane(props: {
             subtitle={curScale !== 1 ? `Logical ${logicalW} × ${logicalH} pt · Scale @${curScale}x` : "1:1 native pixel scale"}
             value={`${curW} × ${curH}`}
             valueColor={ui.text}
+            compact={compact}
           />
           <InfoRow
             ui={ui}
@@ -264,6 +294,7 @@ export function DisplayPane(props: {
             subtitle={dispDev?.present ? dispDev.path : "/dev/disp0"}
             value={dispDev?.present ? friendlyDriverName(dispDev.driver, "Active") : "Unavailable"}
             valueColor={dispDev?.present ? "#30d158" : ui.muted}
+            compact={compact}
           />
           <InfoRow
             ui={ui}
@@ -271,6 +302,7 @@ export function DisplayPane(props: {
             subtitle={h264MHz > 0 ? `H.264 Codec Clock ${h264MHz} MHz · Safe Area ${d.shape ?? "rect"}` : `Safe Area: ${d.safe ? `${d.safe.width}×${d.safe.height}` : "Full Panel"}`}
             value={gpuEngineLabel}
             valueColor={v3dMHz > 0 || g2dActive ? ui.text : ui.secondary}
+            compact={compact}
           />
           <InfoRow
             ui={ui}
@@ -278,12 +310,14 @@ export function DisplayPane(props: {
             subtitle={g2dDev?.present ? g2dDev.driver : "G2D Blitter & PGL 3D Pipeline"}
             value={`G2D ${g2dActive ? "Active" : "SW"} · PGL3D ${g.pgl3dAvailable ? "HW" : "SW"}`}
             valueColor={g2dActive || g.pgl3dAvailable ? "#30d158" : ui.secondary}
+            compact={compact}
           />
           <InfoRow
             ui={ui}
             label="Compositor Pipeline"
             subtitle={gpuCapsList.length > 0 ? gpuCapsList.join(" · ") : "Desk Protocol Compositor"}
             value={`Desk v${g.deskVersion ?? "1.3"}${g.fps ? ` · ${g.fps} fps` : ""}`}
+            compact={compact}
             last
           />
         </View>
@@ -310,25 +344,36 @@ export function DisplayPane(props: {
                 onPress={() => props.onSelectFont(fam.name)}
                 hoverStyle={{ backgroundColor: ui.rowHover }}
                 style={{
-                  minHeight: 46,
-                  paddingHorizontal: 16,
-                  paddingVertical: 8,
+                  minHeight: 48,
+                  paddingHorizontal: compact ? 16 : 20,
+                  paddingVertical: 9,
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "space-between",
+                  gap: 14,
                   borderBottomWidth: idx < families.length - 1 ? 1 : 0,
                   borderColor: ui.hairline,
                   backgroundColor: "transparent",
                 }}
               >
-                <View style={{ flexDirection: "column", gap: 2 }}>
+                <View style={{ flex: 1, minWidth: 0, flexDirection: "column", gap: 2 }}>
                   <Text style={{ fontSize: 14, fontWeight: sel ? "600" : "400", color: ui.text }}>
                     {fam.label ?? fam.name}
                   </Text>
-                  <Text style={{ fontSize: 12, color: ui.muted }}>{fam.file}</Text>
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: ui.muted,
+                      numberOfLines: 1,
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    {fam.file}
+                  </Text>
                 </View>
                 <View
                   style={{
+                    flexShrink: 0,
                     width: 18,
                     height: 18,
                     borderRadius: 9,
@@ -354,10 +399,11 @@ export function SoundPane(props: {
   ui: Palette;
   audio: AudioInfo;
   hardware?: HardwareInfo;
+  compact?: boolean;
   onSetVolume: (vol: number) => void;
   onRefresh: () => void;
 }) {
-  const { ui, audio, hardware: hw, onSetVolume, onRefresh } = props;
+  const { ui, audio, hardware: hw, compact = false, onSetVolume, onRefresh } = props;
   const vol = Math.max(0, Math.min(100, Math.round(audio.volume ?? 100)));
   const soundDev = hw?.devices?.sound0;
   const mixerDev = hw?.devices?.audio;
@@ -401,12 +447,13 @@ export function SoundPane(props: {
             borderRadius: ui.isFluent ? ui.cardRadius : 11,
             borderWidth: 1,
             borderColor: ui.hairline,
-            padding: 16,
+            paddingHorizontal: compact ? 16 : 20,
+            paddingVertical: 16,
             gap: 12,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <View style={{ gap: 2 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 14 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text style={{ fontSize: 15, fontWeight: "600", color: ui.text }}>
                 Master Output Volume
               </Text>
@@ -416,7 +463,7 @@ export function SoundPane(props: {
                   : "Audio mixer (/dev/audio) not mounted"}
               </Text>
             </View>
-            <Text style={{ fontSize: 17, fontWeight: "700", color: vol === 0 ? ui.muted : ui.accent }}>
+            <Text style={{ flexShrink: 0, fontSize: 17, fontWeight: "700", color: vol === 0 ? ui.muted : ui.accent }}>
               {vol === 0 ? "Muted" : `${vol}%`}
             </Text>
           </View>
@@ -527,6 +574,7 @@ export function SoundPane(props: {
             subtitle={hwDriver || "/dev/sound0"}
             value={hwPresent ? friendlyDriverName(hwDriver, "Active") : "Not Mounted"}
             valueColor={hwPresent ? "#30d158" : ui.muted}
+            compact={compact}
           />
           <InfoRow
             ui={ui}
@@ -534,24 +582,28 @@ export function SoundPane(props: {
             subtitle={mixerDriver || "/drivers/audiod · /dev/audio"}
             value={mixerPresent ? "Active (Multi-Stream)" : "Offline"}
             valueColor={mixerPresent ? "#30d158" : ui.muted}
+            compact={compact}
           />
           <InfoRow
             ui={ui}
             label="Hardware PCM Format"
             subtitle="Resampled linear-interpolation output bus"
             value={audio.format ?? "48 kHz · 16-bit S16LE · Stereo"}
+            compact={compact}
           />
           <InfoRow
             ui={ui}
             label="Active Audio Streams"
             subtitle="Concurrent client apps connected to /dev/audio"
             value={`${audio.activeStreams ?? 0} / ${audio.maxStreams ?? 16}`}
+            compact={compact}
           />
           <InfoRow
             ui={ui}
             label="Device Nodes"
             subtitle="Hardware backend & userspace mixer"
             value={`${audio.hwDev ?? "/dev/sound0"} ← ${audio.mixerDev ?? "/dev/audio"}`}
+            compact={compact}
             last
           />
         </View>
@@ -564,10 +616,11 @@ export function GeneralPane(props: {
   ui: Palette;
   hardware?: HardwareInfo;
   gpu?: GpuInfo;
+  compact?: boolean;
   onRefreshHardware?: () => void;
   onLaunch: (path: string, args: string[]) => void;
 }) {
-  const { ui, hardware: hw, gpu, onRefreshHardware, onLaunch } = props;
+  const { ui, hardware: hw, gpu, compact = false, onRefreshHardware, onLaunch } = props;
   const quickApps = [
     { label: "Finder", path: "/bin/nsh", args: ["--app-id", "finder", "/apps/finder"] },
     { label: "Music", path: "/bin/nsh", args: ["--app-id", "music", "/apps/music"] },
@@ -647,7 +700,8 @@ export function GeneralPane(props: {
           borderRadius: 11,
           borderWidth: 1,
           borderColor: ui.hairline,
-          padding: 16,
+          paddingHorizontal: compact ? 16 : 20,
+          paddingVertical: compact ? 14 : 18,
           flexDirection: "row",
           alignItems: "center",
           gap: 14,
@@ -661,15 +715,32 @@ export function GeneralPane(props: {
             backgroundColor: ui.accent,
             alignItems: "center",
             justifyContent: "center",
+            flexShrink: 0,
           }}
         >
           <Image src={EWOK_LOGO} style={{ width: 32, height: 32, tintColor: ui.onAccent }} />
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text numberOfLines={1} style={{ fontSize: 17, fontWeight: "700", color: ui.text }}>
+          <Text
+            style={{
+              fontSize: 17,
+              fontWeight: "700",
+              color: ui.text,
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+            }}
+          >
             {boardModel}
           </Text>
-          <Text numberOfLines={2} style={{ fontSize: 12, lineHeight: 17, color: ui.secondary }}>
+          <Text
+            style={{
+              fontSize: 12,
+              lineHeight: 17,
+              color: ui.secondary,
+              numberOfLines: 2,
+              textOverflow: "ellipsis",
+            }}
+          >
             {heroSubParts.join(" · ")}
           </Text>
         </View>
@@ -677,7 +748,8 @@ export function GeneralPane(props: {
           <Button
             onPress={onRefreshHardware}
             style={{
-              paddingHorizontal: 10,
+              flexShrink: 0,
+              paddingHorizontal: 12,
               paddingVertical: 6,
               borderRadius: 8,
               backgroundColor: ui.control,
@@ -700,17 +772,18 @@ export function GeneralPane(props: {
               borderRadius: ui.isFluent ? ui.cardRadius : 11,
               borderWidth: 1,
               borderColor: ui.hairline,
-              padding: 15,
+              paddingHorizontal: compact ? 16 : 20,
+              paddingVertical: 16,
               gap: 14,
             }}
           >
             {/* CPU Row */}
             <View style={{ gap: 8 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text style={{ fontSize: 14, fontWeight: "600", color: ui.text }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                <Text style={{ fontSize: 14, fontWeight: "600", color: ui.text, flex: 1, minWidth: 0 }}>
                   {`CPU · ${cores}× ${(hw.arch ?? "aarch64").toUpperCase()}${armMHz > 0 ? ` @ ${armMHz} MHz` : ""}`}
                 </Text>
-                <Text style={{ fontSize: 13, fontWeight: "600", color: ui.accent }}>
+                <Text style={{ fontSize: 13, fontWeight: "600", color: ui.accent, flexShrink: 0 }}>
                   {`${avgCpu}%${typeof tempC === "number" ? ` · ${tempC.toFixed(1)} °C` : ""}`}
                 </Text>
               </View>
@@ -798,6 +871,7 @@ export function GeneralPane(props: {
               subtitle={svc.sub}
               value={svc.val}
               valueColor={svc.active ? "#30d158" : ui.muted}
+              compact={compact}
               last={idx === services.length - 1}
             />
           ))}

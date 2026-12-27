@@ -79,6 +79,8 @@ pub mod conn_flag {
     pub const CAPTURE: u32 = 1 << 3;
     /// Privileged input injection role (`DESK_CONN_FLAG_INPUT_INJECT`).
     pub const INPUT_INJECT: u32 = 1 << 4;
+    /// Client handles nested-scroll arbitration and sends `DESK_REQ_GESTURE_HANDOFF`.
+    pub const GESTURE_HANDOFF: u32 = 1 << 5;
 }
 
 /// Desk Protocol v1.3 lifecycle states (`libs/protocol/include/desk/window.h`).
@@ -120,20 +122,24 @@ pub mod gesture {
     pub const DOUBLE_TAP: u32 = 2;
     /// Press-and-hold long press.
     pub const LONG_PRESS: u32 = 3;
-    /// Free swipe.
-    pub const SWIPE: u32 = 4;
-    /// Two-finger pinch zoom.
-    pub const PINCH: u32 = 5;
-    /// Two-finger rotation.
-    pub const ROTATE: u32 = 6;
-    /// Swipe from left display edge.
-    pub const EDGE_SWIPE_LEFT: u32 = 7;
-    /// Swipe from right display edge.
-    pub const EDGE_SWIPE_RIGHT: u32 = 8;
-    /// Swipe from top display edge.
-    pub const EDGE_SWIPE_TOP: u32 = 9;
-    /// Swipe from bottom display edge.
-    pub const EDGE_SWIPE_BOTTOM: u32 = 10;
+    /// Continuous single-finger drag (`DESK_GESTURE_DRAG`).
+    pub const DRAG: u32 = 4;
+    /// Free swipe (`DESK_GESTURE_SWIPE`).
+    pub const SWIPE: u32 = 5;
+    /// Two-finger pinch zoom (`DESK_GESTURE_PINCH`).
+    pub const PINCH: u32 = 6;
+    /// Two-finger rotation (`DESK_GESTURE_ROTATE`).
+    pub const ROTATE: u32 = 7;
+    /// Swipe from left display edge (`DESK_GESTURE_EDGE_SWIPE_LEFT`).
+    pub const EDGE_SWIPE_LEFT: u32 = 8;
+    /// Swipe from right display edge (`DESK_GESTURE_EDGE_SWIPE_RIGHT`).
+    pub const EDGE_SWIPE_RIGHT: u32 = 9;
+    /// Swipe from top display edge (`DESK_GESTURE_EDGE_SWIPE_TOP`).
+    pub const EDGE_SWIPE_TOP: u32 = 10;
+    /// Swipe from bottom display edge (`DESK_GESTURE_EDGE_SWIPE_BOTTOM`).
+    pub const EDGE_SWIPE_BOTTOM: u32 = 11;
+    /// Vertical app-switch handoff / system feed drag (`DESK_GESTURE_APP_FEED`).
+    pub const APP_FEED: u32 = 12;
 
     /// One-shot discrete gesture (tap, double-tap, long-press).
     pub const PHASE_DISCRETE: u32 = 0;
@@ -544,6 +550,13 @@ unsafe extern "C" {
         out_grab_id: *mut u32,
     ) -> i32;
     fn ewok_desk_gesture_ungrab(conn: *mut c_void, grab_id: u32) -> i32;
+    fn ewok_desk_gesture_handoff(
+        conn: *mut c_void,
+        win_id: i32,
+        kind: u32,
+        start_x: i32,
+        start_y: i32,
+    ) -> i32;
     fn ewok_desk_inject_key(
         conn: *mut c_void,
         keycode: u32,
@@ -1250,6 +1263,12 @@ impl DeskConn {
     /// Releases a previously grabbed gesture id.
     pub fn gesture_ungrab(&self, grab_id: u32) -> i32 {
         unsafe { ewok_desk_gesture_ungrab(self.raw, grab_id) }
+    }
+
+    /// Relinquishes an active unconsumed pointer/touch drag to the shell holding
+    /// a gesture grab for `kind`. Returns `true` when the compositor accepted handoff.
+    pub fn gesture_handoff(&self, win_id: i32, kind: u32, start_x: i32, start_y: i32) -> bool {
+        unsafe { ewok_desk_gesture_handoff(self.raw, win_id, kind, start_x, start_y) == 0 }
     }
 
     /// Injects a synthetic HID key press/release (plus optional ASCII text) into the focused window.

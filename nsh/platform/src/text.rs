@@ -366,7 +366,16 @@ impl FontMetrics {
             self.lookup_non_ascii(cp)
         };
         if adv_units > 0 {
-            f32::from(adv_units) * (key_px / self.units_per_em)
+            // EwokOS starts `fontd -l -h` (FreeType light autohint), where
+            // `ft_glyphslot_grid_fit_metrics` rounds `metrics->horiAdvance` to
+            // integer pixels via `FT_PIX_ROUND_LONG(adv_64)` = `(adv_64 + 32) & ~63`.
+            // Matching that exact grid-fit here keeps Taffy layout and
+            // right-aligned text 1:1 with `libdui` at every odd/even `@1x` size
+            // (e.g. 13px Sarasa Mono: 6.5px unhinted -> 7.0px grid-fitted).
+            let adv_64 =
+                ((f64::from(adv_units) * f64::from(key_px) / f64::from(self.units_per_em)) * 64.0)
+                    .round() as i64;
+            ((adv_64 + 32) >> 6) as f32
         } else {
             fallback_char_width(ch, key_px)
         }
@@ -665,6 +674,35 @@ impl EwokTextEngine {
             return;
         };
 
+        // Single-line ellipsis mode: fill as many characters as fit in `max_w`
+        // rather than breaking early at an earlier word boundary, matching
+        // macOS/Windows/CSS single-line `text-overflow: ellipsis`.
+        if prepared.max_lines == 1
+            && prepared.ellipsize != EllipsizeMode::Clip
+            && out.is_empty()
+        {
+            let avail = (max_w - prepared.indent).max(0.0);
+            let mut width = 0.0f32;
+            let mut idx = para_start;
+            while idx < para_end {
+                let sc = &prepared.chars[idx];
+                if width + sc.width > avail + 0.01 {
+                    break;
+                }
+                width += sc.width;
+                idx += 1;
+            }
+            if idx == para_end {
+                out.push((para_start, para_end, true));
+            } else {
+                let cut = idx.max(para_start + 1);
+                out.push((para_start, cut, true));
+                // Sentinel second line signals truncation to `layout_lines`.
+                out.push((cut, para_end, false));
+            }
+            return;
+        }
+
         let mut line_start = para_start;
         let mut is_first = true;
         while line_start < para_end {
@@ -736,6 +774,12 @@ impl EwokTextEngine {
                 let mut total: f32 = indent + chars_slice.iter().map(|c| c.width).sum::<f32>();
                 while !chars_slice.is_empty() && total + ell_w > max_w {
                     total -= chars_slice.pop().unwrap().width;
+                }
+                // Trim trailing whitespace before the ellipsis so `"Foo …"` becomes `"Foo…"`.
+                while chars_slice.len() > 1
+                    && chars_slice.last().is_some_and(|c| c.ch.is_whitespace())
+                {
+                    chars_slice.pop();
                 }
             }
             let end_u16 = chars_slice.last().map_or(0, |c| c.utf16_end);
@@ -1037,5 +1081,58 @@ mod tests {
         for ch in ['A', ' ', '0', '中', '文', '—', '★'] {
             assert_eq!(builtin.advance(ch, 16.0), dynamic.advance(ch, 16.0));
         }
+        // Verify FreeType `FT_PIX_ROUND_LONG` grid-fit at odd 1x pixel sizes
+        // (Sarasa Mono 0.5em ASCII at 13px -> 6.5px unhinted -> 7.0px hinted).
+        assert_eq!(builtin.advance('A', 13.0), 7.0);
+        assert_eq!(builtin.advance('A', 14.0), 7.0);
+        assert_eq!(builtin.advance('A', 15.0), 8.0);
+        assert_eq!(builtin.advance('A', 26.0), 13.0);
+        assert_eq!(builtin.advance('中', 13.0), 13.0);
+    }
+
+    #[test]
+    fn single_line_ellipsis_fills_available_width_and_stays_in_bounds() {
+        let engine = EwokTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(13.0),
+            ..ResolvedTextStyle::default()
+        };
+        let raw = "ARM 1000 MHz · Core 250 MHz · SDRAM 400 MHz · eMMC 200 MHz";
+        let text = AttributedText {
+            text: raw.into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: raw.encode_utf16().count() as u32,
+                style,
+            }],
+            paragraph_strut: Some(style),
+            align: TextAlign::Right,
+            max_lines: 1,
+            ellipsize: EllipsizeMode::Tail,
+            ..AttributedText::default()
+        };
+        let prep = engine.prepare(&text);
+        let box_w = 180.0_f32;
+        let laid = engine.layout(&prep, Size::new(Points(box_w), Points(24.0)));
+        let inner = laid.downcast::<EwokTextLayout>().unwrap();
+        assert_eq!(inner.lines.len(), 1);
+        let line = &inner.lines[0];
+        let rendered: String = line.runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(rendered.ends_with('…'), "expected tail ellipsis, got {rendered:?}");
+        assert!(
+            !rendered.ends_with(" …"),
+            "trailing whitespace before ellipsis should be trimmed: {rendered:?}"
+        );
+        assert!(
+            line.x >= -0.01 && line.x + line.width <= box_w + 0.05,
+            "right-aligned ellipsized line must stay strictly inside box_w={box_w}: x={}, w={}",
+            line.x,
+            line.width
+        );
+        assert!(
+            line.width >= box_w * 0.80,
+            "single-line ellipsis should fill available width instead of breaking early: w={}/{box_w}, text={rendered:?}",
+            line.width
+        );
     }
 }

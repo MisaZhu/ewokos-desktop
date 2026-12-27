@@ -674,6 +674,17 @@ int32_t desk_gesture_grab(desk_conn_t* c, uint32_t kind, uint32_t fingers,
     return desk_call(c, DESK_REQ_GESTURE_GRAB, &req, sizeof(req), NULL, 0, NULL);
 }
 
+int32_t desk_gesture_handoff(desk_conn_t* c, int32_t win_id, uint32_t kind,
+        int32_t start_x, int32_t start_y) {
+    desk_req_gesture_handoff_t req;
+    memset(&req, 0, sizeof(req));
+    req.win_id = win_id;
+    req.kind = kind;
+    req.start_x = start_x;
+    req.start_y = start_y;
+    return desk_call(c, DESK_REQ_GESTURE_HANDOFF, &req, sizeof(req), NULL, 0, NULL);
+}
+
 int32_t desk_clipboard_set(desk_conn_t* c, const char* mime,
         const void* data, uint32_t data_len) {
     if (mime == NULL)

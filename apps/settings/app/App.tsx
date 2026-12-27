@@ -732,6 +732,7 @@ function App() {
             hardware={hw}
             fonts={fontsCfg()}
             switchingRes={switchingRes()}
+            compact={compact}
             onSelectResolution={(w, h) => void selectResolution(w, h)}
             onSelectFont={(name) => void selectFont(name)}
           />
@@ -743,13 +744,14 @@ function App() {
             ui={curUi}
             audio={audioInfo()}
             hardware={hw}
+            compact={compact}
             onSetVolume={(v) => void setMasterVolume(v)}
             onRefresh={() => void refreshHardware(true)}
           />
         );
       }
       if (curSection === "keyboard") {
-        return <KeyboardPane ui={curUi} hardware={hw} onStatus={flashStatus} />;
+        return <KeyboardPane ui={curUi} hardware={hw} compact={compact} onStatus={flashStatus} />;
       }
       if (curSection === "about") {
         return (
@@ -769,6 +771,7 @@ function App() {
           ui={curUi}
           hardware={hw}
           gpu={gpuInfo()}
+          compact={compact}
           onRefreshHardware={() => void refreshHardware(true)}
           onLaunch={(path, args) => void launchApp(path, args)}
         />
@@ -800,8 +803,6 @@ function App() {
               position: "relative",
               overflow: "hidden",
             }}
-            onMouseMove={(ev?: SwipeBackEvent) => onDetailPointerMove(ev)}
-            onMouseUp={() => onDetailPointerUp()}
           >
             {/* Layer 1: Root iOS Settings Grouped List */}
             <View
@@ -842,7 +843,7 @@ function App() {
                         hoverStyle={{ backgroundColor: ui().rowHover }}
                         style={{
                           minHeight: 50,
-                          paddingHorizontal: 14,
+                          paddingHorizontal: 16,
                           paddingVertical: 10,
                           flexDirection: "row",
                           alignItems: "center",
@@ -850,7 +851,7 @@ function App() {
                           borderBottomWidth: idx < group.items.length - 1 ? 1 : 0,
                           borderColor: ui().hairline,
                           backgroundColor: "transparent",
-                          gap: 12,
+                          gap: 14,
                         }}
                       >
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
@@ -865,25 +866,39 @@ function App() {
                             style={{ width: ui().isFluent ? 22 : 28, height: ui().isFluent ? 22 : 28, flexShrink: 0 }}
                           />
                           <Text
-                            numberOfLines={1}
-                            style={{ fontSize: 16, fontWeight: "400", color: ui().text }}
+                            style={{
+                              fontSize: 16,
+                              fontWeight: "400",
+                              color: ui().text,
+                              flex: 1,
+                              minWidth: 0,
+                              numberOfLines: 1,
+                              textOverflow: "ellipsis",
+                            }}
                           >
                             {ui().isFluent ? FLUENT_SECTION_TITLES[item.id] : item.label}
                           </Text>
                         </View>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, maxWidth: "46%", minWidth: 0 }}>
                           {() => {
                             const val = summaryFor(item.id);
                             return val ? (
                               <Text
-                                numberOfLines={1}
-                                style={{ fontSize: 14, color: ui().secondary }}
+                                style={{
+                                  fontSize: 14,
+                                  color: ui().secondary,
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                  textAlign: "right",
+                                  numberOfLines: 1,
+                                  textOverflow: "ellipsis",
+                                }}
                               >
                                 {val}
                               </Text>
                             ) : null;
                           }}
-                          <Text style={{ fontSize: 18, fontWeight: "500", color: ui().muted }}>
+                          <Text style={{ fontSize: 18, fontWeight: "500", color: ui().muted, flexShrink: 0 }}>
                             ›
                           </Text>
                         </View>
@@ -920,6 +935,8 @@ function App() {
                   transform: [{ translateX: Math.round((1 - slideProgress()) * vp.width()) }],
                 }}
                 onPressDown={(ev?: SwipeBackEvent) => onDetailPointerDown(ev)}
+                onMouseMove={(ev?: SwipeBackEvent) => onDetailPointerMove(ev)}
+                onMouseUp={() => onDetailPointerUp()}
                 onPressUp={() => onDetailPointerUp()}
               >
                 {/* iOS Navigation Bar with ‹ Settings back button */}
@@ -954,7 +971,6 @@ function App() {
                     </Text>
                   </Button>
                   <Text
-                    numberOfLines={1}
                     style={{
                       flex: 1,
                       minWidth: 0,
@@ -962,6 +978,8 @@ function App() {
                       fontSize: 16,
                       fontWeight: "600",
                       color: ui().text,
+                      numberOfLines: 1,
+                      textOverflow: "ellipsis",
                     }}
                   >
                     {() => {
@@ -974,7 +992,11 @@ function App() {
                   <View style={{ width: 82 }} />
                 </View>
 
-                <Scroll scrollbar={false} style={{ flex: 1 }} contentStyle={{ padding: 14 }}>
+                <Scroll
+                  scrollbar={false}
+                  style={{ flex: 1 }}
+                  contentStyle={{ paddingHorizontal: 16, paddingVertical: 16 }}
+                >
                   {() => renderDetailContent(compactDetail() ?? section())}
                 </Scroll>
               </View>
@@ -1025,10 +1047,25 @@ function App() {
                         </Text>
                       </View>
                       <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "600", color: ui().text }}>
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            fontWeight: "600",
+                            color: ui().text,
+                            numberOfLines: 1,
+                            textOverflow: "ellipsis",
+                          }}
+                        >
                           EwokOS User
                         </Text>
-                        <Text numberOfLines={1} style={{ fontSize: 11, color: ui().muted }}>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: ui().muted,
+                            numberOfLines: 1,
+                            textOverflow: "ellipsis",
+                          }}
+                        >
                           Local Account
                         </Text>
                       </View>
@@ -1101,11 +1138,14 @@ function App() {
                             style={{ width: fl ? 19 : 22, height: fl ? 19 : 22 }}
                           />
                           <Text
-                            numberOfLines={1}
                             style={{
                               fontSize: 14,
                               fontWeight: active ? "600" : "400",
                               color: active && !fl ? ui().onAccent : ui().text,
+                              flex: 1,
+                              minWidth: 0,
+                              numberOfLines: 1,
+                              textOverflow: "ellipsis",
                             }}
                           >
                             {fl ? FLUENT_SECTION_TITLES[s.id] : s.label}
@@ -1124,7 +1164,11 @@ function App() {
 
             {/* Right Responsive Detail Pane */}
             <View style={{ flex: 1, minWidth: 0, height: "100%", flexDirection: "column" }}>
-              <Scroll scrollbar={false} style={{ flex: 1 }} contentStyle={{ padding: 20 }}>
+              <Scroll
+                scrollbar={false}
+                style={{ flex: 1 }}
+                contentStyle={{ paddingHorizontal: 24, paddingVertical: 20 }}
+              >
                 <If when={ui().isFluent}>
                   <Text
                     style={{

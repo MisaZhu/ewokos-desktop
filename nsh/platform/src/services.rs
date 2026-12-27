@@ -36,6 +36,7 @@ pub const SERVICES: &[&str] = &[
     "wm.subscribe",
     "wm.list",
     "wm.activate",
+    "wm.raise",
     "wm.minimize",
     "wm.maximize",
     "wm.restore",

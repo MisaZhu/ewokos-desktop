@@ -184,6 +184,7 @@ extern "C" {
 #define DESK_GESTURE_EDGE_SWIPE_RIGHT  9u
 #define DESK_GESTURE_EDGE_SWIPE_TOP    10u
 #define DESK_GESTURE_EDGE_SWIPE_BOTTOM 11u
+#define DESK_GESTURE_APP_FEED          12u /* vertical app-switch handoff / system feed drag */
 
 /* v1.3 gesture lifecycle phases (packed into desk_evt_gesture_t.reserved bits 16..19;
  * bits 0..15 carry grab_id so phase==DISCRETE is wire-identical to v1.0). */

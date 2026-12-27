@@ -555,12 +555,24 @@ export function AppearancePane({
                       </View>
                       <View style={{ alignItems: "center", gap: 1 }}>
                         <Text
-                          numberOfLines={1}
-                          style={{ fontSize: 14, fontWeight: active ? "600" : "500", color: ui.text }}
+                          style={{
+                            fontSize: 14,
+                            fontWeight: active ? "600" : "500",
+                            color: ui.text,
+                            numberOfLines: 1,
+                            textOverflow: "ellipsis",
+                          }}
                         >
                           {t.label}
                         </Text>
-                        <Text numberOfLines={1} style={{ fontSize: 12, color: ui.muted }}>
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            color: ui.muted,
+                            numberOfLines: 1,
+                            textOverflow: "ellipsis",
+                          }}
+                        >
                           {t.sub}
                         </Text>
                       </View>
@@ -820,11 +832,12 @@ export function AppearancePane({
                           }}
                         >
                           <Text
-                            numberOfLines={1}
                             style={{
                               fontSize: 13,
                               fontWeight: sel ? "700" : "500",
                               color: sel ? ui.onAccent : ui.text,
+                              numberOfLines: 1,
+                              textOverflow: "ellipsis",
                             }}
                           >
                             {tint.label}
@@ -1923,8 +1936,12 @@ export function DockPane({
                 <View style={{ alignItems: "center", gap: 2 }}>
                   <Text style={{ fontSize: 14, fontWeight: "600", color: ui.text }}>{m.label}</Text>
                   <Text
-                    numberOfLines={1}
-                    style={{ fontSize: compact ? 11 : 12, color: ui.secondary }}
+                    style={{
+                      fontSize: compact ? 11 : 12,
+                      color: ui.secondary,
+                      numberOfLines: 1,
+                      textOverflow: "ellipsis",
+                    }}
                   >
                     {m.sub}
                   </Text>
@@ -1998,15 +2015,15 @@ export function DockPane({
           <View
             style={{
               minHeight: 52,
-              paddingHorizontal: compact ? 14 : 16,
-              paddingVertical: 10,
+              paddingHorizontal: compact ? 16 : 20,
+              paddingVertical: 11,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 12,
+              gap: 16,
             }}
           >
-            <View style={{ flex: 1, gap: 2 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>
                 {fl ? "Automatically hide the taskbar" : "Automatically Hide and Show the Dock"}
               </Text>
@@ -2121,14 +2138,15 @@ export function DockPane({
             borderWidth: 1,
             borderColor: ui.hairline,
             minHeight: 54,
-            paddingHorizontal: 16,
-            paddingVertical: 10,
+            paddingHorizontal: compact ? 16 : 20,
+            paddingVertical: 11,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
+            gap: 16,
           }}
         >
-          <View style={{ flex: 1, gap: 2 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>Reset Desktop Appearance</Text>
             <Text style={{ fontSize: 13, color: ui.secondary }}>
               Restore Dark theme, Tatooine Sunset wallpaper, and Auto glass bars
@@ -2138,6 +2156,7 @@ export function DockPane({
             onPress={onReset}
             hoverStyle={{ backgroundColor: ui.controlHover }}
             style={{
+              flexShrink: 0,
               height: 38,
               paddingHorizontal: 14,
               borderRadius: 7,

@@ -23,12 +23,12 @@ static int g_fail = 0;
 } while (0)
 
 static void test_permissions(void) {
-    /* Unprivileged connections only get WANT_TOUCH, never SHELL/CAPTURE/INJECT/IME */
-    uint32_t req = DESK_CONN_FLAG_WANT_TOUCH | DESK_CONN_FLAG_SHELL |
-                   DESK_CONN_FLAG_CAPTURE | DESK_CONN_FLAG_INPUT_INJECT |
-                   DESK_CONN_FLAG_IME;
+    /* Unprivileged connections only get WANT_TOUCH & GESTURE_HANDOFF, never SHELL/CAPTURE/INJECT/IME */
+    uint32_t req = DESK_CONN_FLAG_WANT_TOUCH | DESK_CONN_FLAG_GESTURE_HANDOFF |
+                   DESK_CONN_FLAG_SHELL | DESK_CONN_FLAG_CAPTURE |
+                   DESK_CONN_FLAG_INPUT_INJECT | DESK_CONN_FLAG_IME;
     uint32_t unpriv = desk_perm_grant_hello_flags(false, req);
-    CHECK(unpriv == DESK_CONN_FLAG_WANT_TOUCH);
+    CHECK(unpriv == (DESK_CONN_FLAG_WANT_TOUCH | DESK_CONN_FLAG_GESTURE_HANDOFF));
     CHECK(!desk_perm_is_shell(true, unpriv));
     CHECK(!desk_perm_can_capture(true, unpriv));
     CHECK(!desk_perm_can_inject(true, unpriv));
@@ -405,6 +405,17 @@ static void test_phased_gestures(void) {
     n = desk_gesture_rec_feed(&rec, 1, 6, 0, 700, 500, 3060, 1260, 2736, 3000, out, 4);
     CHECK(n == 1u && out[0].kind == DESK_GESTURE_PINCH && out[0].phase == DESK_GESTURE_PHASE_END);
     desk_gesture_rec_feed(&rec, 0, 5, 0, 300, 500, 3080, 1260, 2736, 3000, out, 4);
+
+    /* 5. Compositor auto-feed fallback for native C & X apps (16pt vert / 12pt horiz @ 3.0x) */
+    CHECK(desk_auto_feed_eval(0, 20, 3000) == DESK_AUTO_FEED_PENDING);     /* < 48px (16pt) */
+    CHECK(desk_auto_feed_eval(0, -48, 3000) == DESK_AUTO_FEED_TRIGGER);    /* exact 16pt up */
+    CHECK(desk_auto_feed_eval(10, 60, 3000) == DESK_AUTO_FEED_TRIGGER);    /* clear vertical down */
+    CHECK(desk_auto_feed_eval(40, 10, 3000) == DESK_AUTO_FEED_DISARM);     /* horizontal drag -> app */
+    CHECK(desk_auto_feed_eval(-40, 40, 3000) == DESK_AUTO_FEED_DISARM);    /* 45-deg diagonal -> app */
+    CHECK(desk_auto_feed_eval(30, 50, 3000) == DESK_AUTO_FEED_TRIGGER);    /* 50 >= 48 && 500 >= 420 */
+    CHECK(desk_auto_feed_in_edge_zone(30, 2736, 3000));                    /* top 20pt edge */
+    CHECK(desk_auto_feed_in_edge_zone(2700, 2736, 3000));                  /* bottom 20pt edge */
+    CHECK(!desk_auto_feed_in_edge_zone(500, 2736, 3000));                  /* middle content */
 }
 
 int main(void) {

@@ -150,6 +150,22 @@ uint32_t desk_gesture_rec_tick(desk_gesture_rec_t* r,
         uint64_t now_ms, uint32_t scale_milli,
         desk_gesture_out_t* out, uint32_t out_cap);
 
+/* ---- Compositor fallback vertical app-feed recognizer ---------------------
+ * Used automatically for normal windows whose clients did NOT opt into
+ * DESK_CONN_FLAG_GESTURE_HANDOFF (e.g. native C libdesk apps and X apps via
+ * xdeskd), so every app participates in Douyin-style vertical feed switching. */
+typedef enum {
+    DESK_AUTO_FEED_PENDING = 0,
+    DESK_AUTO_FEED_TRIGGER = 1,
+    DESK_AUTO_FEED_DISARM  = 2
+} desk_auto_feed_decision_t;
+
+desk_auto_feed_decision_t desk_auto_feed_eval(
+        int32_t dx, int32_t dy, uint32_t scale_milli);
+
+bool desk_auto_feed_in_edge_zone(
+        int32_t y, int32_t disp_h, uint32_t scale_milli);
+
 #ifdef __cplusplus
 }
 #endif

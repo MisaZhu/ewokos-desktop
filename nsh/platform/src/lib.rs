@@ -23,7 +23,8 @@ pub use crate::{
         ewokos_environment_with_scale, ewokos_environment_with_ui_scale, infer_idiom,
     },
     input::{
-        DESK_AXIS_UNIT, InputController, TouchAction, WHEEL_STEP_LOGICAL_PT, wheel_axis_to_px,
+        DESK_AXIS_UNIT, GestureHandoffRequest, InputController, TouchAction, WHEEL_STEP_LOGICAL_PT,
+        wheel_axis_to_px,
     },
     nsp::{DisplayInfo, KeyAction, PointerAction, WireModifiers},
     paint::{

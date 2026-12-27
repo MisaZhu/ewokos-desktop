@@ -102,6 +102,28 @@ pub enum TouchAction {
     Cancel,
 }
 
+/// Pending request to relinquish an active unconsumed vertical drag (e.g.
+/// nested-scroll boundary overscroll or non-scrollable area swipe) to the
+/// compositor shell's vertical app switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GestureHandoffRequest {
+    /// Root node of the surface relinquishing the drag.
+    pub root: NodeId,
+    /// Surface-local X coordinate (px) where the drag began.
+    pub start_x: i32,
+    /// Surface-local Y coordinate (px) where the drag began.
+    pub start_y: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VerticalHandoffCandidate {
+    root: NodeId,
+    start: Point<Points>,
+    allow_down: bool,
+    allow_up: bool,
+    slop_px: f32,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveTouch {
     id: u32,
@@ -111,21 +133,30 @@ struct ActiveTouch {
     pos: Point<Points>,
     pressure: f32,
     scroll_node: Option<NodeId>,
+    fallback_vscroll: Option<NodeId>,
     scrolling: bool,
     vel_pt_s: (f32, f32),
     last_move_at: Instant,
+    handoff: Option<VerticalHandoffCandidate>,
+    can_handoff: bool,
+    overscroll_px: f32,
+    overscroll_start: Point<Points>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PointerScrollDrag {
     root: NodeId,
     scroll_node: NodeId,
+    fallback_vscroll: Option<NodeId>,
     horizontal: bool,
     start: Point<Points>,
     last: Point<Points>,
     active: bool,
     vel_pt_s: (f32, f32),
     last_move_at: Instant,
+    can_handoff: bool,
+    overscroll_px: f32,
+    overscroll_start: Point<Points>,
 }
 
 /// Interaction controller that translates raw NSP pointer/wheel/key/touch messages
@@ -137,6 +168,10 @@ pub struct InputController {
     pressed: Option<(NodeId, Point<Points>)>,
     /// Active pointer drag-to-scroll tracking for `<Scroll>` containers.
     pointer_scroll: Option<PointerScrollDrag>,
+    /// Boundary-overscroll / non-scroll vertical handoff candidate for the active left-button drag.
+    pointer_handoff: Option<VerticalHandoffCandidate>,
+    /// Pending compositor gesture handoff request emitted when a vertical drag crosses threshold.
+    pending_gesture_handoff: Option<GestureHandoffRequest>,
     /// Last pointer position in surface pixels.
     last_pos: Point<Points>,
     /// Last click timestamp + position + click count (for double-click detection).
@@ -192,6 +227,8 @@ impl InputController {
             hovered: Vec::new(),
             pressed: None,
             pointer_scroll: None,
+            pointer_handoff: None,
+            pending_gesture_handoff: None,
             last_pos: Point::default(),
             last_click: None,
             last_input_click: None,
@@ -421,10 +458,185 @@ impl InputController {
     /// takes over an interactive window move/resize and consumes the mouse-up).
     pub fn cancel_press(&mut self, tree: &mut ViewTree, control: &EngineControl) {
         self.pointer_scroll = None;
+        self.pointer_handoff = None;
         self.scroll_anim = None;
         if let Some((pressed_id, _)) = self.pressed.take() {
             set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
         }
+    }
+
+    /// Cancels active pointer and touch state after the compositor accepts a
+    /// `DESK_REQ_GESTURE_HANDOFF`, preventing any stray tap/click on release.
+    pub fn cancel_for_handoff(&mut self, tree: &mut ViewTree, control: &EngineControl) {
+        self.cancel_press(tree, control);
+        self.pending_gesture_handoff = None;
+        self.touches.clear();
+    }
+
+    /// Takes the pending vertical gesture handoff request, if an unconsumed
+    /// vertical drag crossed the nested-scroll boundary threshold.
+    pub fn take_gesture_handoff(&mut self) -> Option<GestureHandoffRequest> {
+        self.pending_gesture_handoff.take()
+    }
+
+    fn handoff_blocked_at(&self, tree: &ViewTree, hit: Option<NodeId>) -> bool {
+        let Some(target) = hit else {
+            return false;
+        };
+        let mut seen_vscroll = false;
+        for nid in tree.ancestors(target) {
+            let Some(node) = tree.nodes.get(&nid) else {
+                continue;
+            };
+            // Always protect text inputs and explicit raw-touch surfaces.
+            if node.kind == ViewKind::Input || node.events.contains(EventKind::Touch) {
+                return true;
+            }
+            // Protect inner drag widgets (sliders, knobs, canvases) inside or without a `<Scroll>`,
+            // while allowing outer full-screen wrappers (e.g. swipe-back containers wrapping a `<Scroll>`)
+            // to participate in vertical nested-scroll handoff.
+            if !seen_vscroll && node.events.contains(EventKind::MouseMove) {
+                return true;
+            }
+            if node.kind == ViewKind::Scroll && !node.scroll.horizontal {
+                seen_vscroll = true;
+            }
+        }
+        false
+    }
+
+    fn build_handoff_candidate(
+        &self,
+        tree: &ViewTree,
+        hit: Option<NodeId>,
+        start: Point<Points>,
+    ) -> Option<VerticalHandoffCandidate> {
+        if self.handoff_blocked_at(tree, hit) {
+            return None;
+        }
+        let mut allow_down = true;
+        let mut allow_up = true;
+        let mut found_vscroll = false;
+
+        if let Some(target) = hit {
+            for nid in tree.ancestors(target) {
+                let Some(node) = tree.nodes.get(&nid) else {
+                    continue;
+                };
+                if node.kind == ViewKind::Scroll && !node.scroll.horizontal {
+                    let max_y =
+                        (node.scroll.content_size.height.0 - node.frame.size.height.0).max(0.0);
+                    if max_y > 0.5 {
+                        found_vscroll = true;
+                        let oy = node.scroll.offset.y.0;
+                        // Immediate boundary handoff when already at top/bottom on Down;
+                        // mid-list drags scroll first and relay seamlessly once overscrolling past boundary.
+                        if oy > 1.5 {
+                            allow_down = false;
+                        }
+                        if oy < max_y - 1.5 {
+                            allow_up = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !allow_down && !allow_up {
+            return None;
+        }
+        let slop_px = if found_vscroll {
+            14.0 * self.ui_scale
+        } else {
+            10.0 * self.ui_scale
+        };
+        Some(VerticalHandoffCandidate {
+            root: self.root,
+            start,
+            allow_down,
+            allow_up,
+            slop_px,
+        })
+    }
+
+    /// Accumulates unconsumed vertical overscroll past a `<Scroll>` top/bottom boundary
+    /// during a continuous drag and emits a `GestureHandoffRequest` once the user pushes
+    /// deliberately past the boundary (`>= 28 pt`), anchored at the exact boundary-crossing point.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_overscroll_relay(
+        root: NodeId,
+        overscroll_px: &mut f32,
+        overscroll_start: &mut Point<Points>,
+        prev_page: Point<Points>,
+        page: Point<Points>,
+        sdy: f32,
+        consumed_dy: f32,
+        unconsumed_dy: f32,
+        ui_scale: f32,
+    ) -> Option<GestureHandoffRequest> {
+        if unconsumed_dy.abs() <= 0.01 {
+            *overscroll_px = 0.0;
+            return None;
+        }
+        // Scroll delta `sdy = -finger_dy`, so finger travel past the boundary is `-unconsumed_dy`.
+        let finger_over = -unconsumed_dy;
+        if *overscroll_px == 0.0 || overscroll_px.signum() != finger_over.signum() {
+            let frac = if sdy.abs() > 0.01 {
+                (consumed_dy / sdy).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            *overscroll_start = Point {
+                x: Points(prev_page.x.0 + (page.x.0 - prev_page.x.0) * frac),
+                y: Points(prev_page.y.0 + (page.y.0 - prev_page.y.0) * frac),
+            };
+            *overscroll_px = finger_over;
+        } else {
+            *overscroll_px += finger_over;
+        }
+        let relay_slop = 18.0 * ui_scale;
+        if overscroll_px.abs() >= relay_slop {
+            let start = *overscroll_start;
+            *overscroll_px = 0.0;
+            return Some(GestureHandoffRequest {
+                root,
+                start_x: start.x.0.round() as i32,
+                start_y: start.y.0.round() as i32,
+            });
+        }
+        None
+    }
+
+    fn eval_handoff_move(
+        cand: &mut Option<VerticalHandoffCandidate>,
+        root: NodeId,
+        page: Point<Points>,
+        ui_scale: f32,
+    ) -> Option<GestureHandoffRequest> {
+        let c = (*cand)?;
+        if c.root != root {
+            *cand = None;
+            return None;
+        }
+        let total_dx = page.x.0 - c.start.x.0;
+        let total_dy = page.y.0 - c.start.y.0;
+        let horiz_cancel = 12.0 * ui_scale;
+        if total_dx.abs() >= horiz_cancel && total_dx.abs() > total_dy.abs() * 1.2 {
+            *cand = None;
+            return None;
+        }
+        if total_dy.abs() >= c.slop_px && total_dy.abs() >= total_dx.abs() * 1.1 {
+            let eligible = (total_dy > 0.0 && c.allow_down) || (total_dy < 0.0 && c.allow_up);
+            *cand = None;
+            if eligible {
+                return Some(GestureHandoffRequest {
+                    root,
+                    start_x: c.start.x.0.round() as i32,
+                    start_y: c.start.y.0.round() as i32,
+                });
+            }
+        }
+        None
     }
 
     /// Handles a pointer event (`down`, `up`, `move`) in content pixels.
@@ -463,6 +675,9 @@ impl InputController {
                     let cross_slop = 10.0 * self.ui_scale;
                     let mut delta_to_apply: Option<(f32, f32)> = None;
 
+                    let prev_page = ps.last;
+                    let mut relay_req: Option<GestureHandoffRequest> = None;
+
                     if !ps.active {
                         let crossed = if ps.horizontal {
                             total_dx.abs() >= slop && total_dx.abs() >= total_dy.abs() * 0.75
@@ -475,20 +690,116 @@ impl InputController {
                             total_dx.abs() >= cross_slop && total_dx.abs() > total_dy.abs() * 1.15
                         };
                         if crossed {
-                            ps.active = true;
-                            self.scroll_anim = None;
-                            if let Some((pid, _)) = self.pressed.take() {
-                                set_node_state_bit(tree, control, pid, tw_state::PRESSED, false);
+                            let can_scroll_dir = if ps.horizontal {
+                                true
+                            } else if let Some(snode) = tree.nodes.get(&ps.scroll_node) {
+                                let max_y = (snode.scroll.content_size.height.0
+                                    - snode.frame.size.height.0)
+                                    .max(0.0);
+                                let oy = snode.scroll.offset.y.0;
+                                // Dragging finger DOWN (`total_dy > 0`) scrolls toward 0;
+                                // dragging finger UP (`total_dy < 0`) scrolls toward `max_y`.
+                                if total_dy > 0.0 {
+                                    oy > 0.5
+                                } else {
+                                    oy < max_y - 0.5
+                                }
+                            } else {
+                                false
+                            };
+                            if can_scroll_dir {
+                                ps.active = true;
+                                self.pointer_handoff = None;
+                                self.scroll_anim = None;
+                                if let Some((pid, _)) = self.pressed.take() {
+                                    set_node_state_bit(tree, control, pid, tw_state::PRESSED, false);
+                                }
+                                delta_to_apply = Some((-total_dx, -total_dy));
                             }
-                            delta_to_apply = Some((-total_dx, -total_dy));
                         } else if cross_axis {
-                            // Cross-axis gesture committed (e.g. vertical swipe-up inside a
-                            // horizontal card deck): relinquish scroll tracking so diagonal
-                            // motion cannot hijack mid-gesture.
-                            self.pointer_scroll = None;
+                            // If a horizontal `<Scroll>` is nested inside a vertical `<Scroll>`
+                            // and the user drags vertically, transfer ownership to the outer
+                            // vertical `<Scroll>` instead of dropping scroll & relay tracking.
+                            if ps.horizontal
+                                && let Some(vsid) = ps.fallback_vscroll.take()
+                            {
+                                ps.scroll_node = vsid;
+                                ps.horizontal = false;
+                                let can_v = tree.nodes.get(&vsid).is_some_and(|snode| {
+                                    let max_y = (snode.scroll.content_size.height.0
+                                        - snode.frame.size.height.0)
+                                        .max(0.0);
+                                    let oy = snode.scroll.offset.y.0;
+                                    if total_dy > 0.0 { oy > 0.5 } else { oy < max_y - 0.5 }
+                                });
+                                if can_v {
+                                    ps.active = true;
+                                    self.pointer_handoff = None;
+                                    self.scroll_anim = None;
+                                    if let Some((pid, _)) = self.pressed.take() {
+                                        set_node_state_bit(
+                                            tree,
+                                            control,
+                                            pid,
+                                            tw_state::PRESSED,
+                                            false,
+                                        );
+                                    }
+                                    delta_to_apply = Some((0.0, -total_dy));
+                                }
+                            } else {
+                                // Cross-axis gesture committed: relinquish scroll tracking so
+                                // diagonal motion cannot hijack mid-gesture.
+                                self.pointer_scroll = None;
+                            }
                         }
                     } else {
                         delta_to_apply = Some((-dx, -dy));
+                    }
+
+                    if let Some((sdx, sdy)) = delta_to_apply {
+                        if let Some(snode) = tree.nodes.get_mut(&ps.scroll_node) {
+                            let max_x = (snode.scroll.content_size.width.0
+                                - snode.frame.size.width.0)
+                                .max(0.0);
+                            let max_y = (snode.scroll.content_size.height.0
+                                - snode.frame.size.height.0)
+                                .max(0.0);
+                            if ps.horizontal {
+                                snode.scroll.offset.x =
+                                    Points((snode.scroll.offset.x.0 + sdx).clamp(0.0, max_x));
+                            } else {
+                                let prev_oy = snode.scroll.offset.y.0;
+                                let next_oy = (prev_oy + sdy).clamp(0.0, max_y);
+                                let consumed_dy = next_oy - prev_oy;
+                                let unconsumed_dy = sdy - consumed_dy;
+                                snode.scroll.offset.y = Points(next_oy);
+                                if ps.can_handoff {
+                                    relay_req = Self::accumulate_overscroll_relay(
+                                        self.root,
+                                        &mut ps.overscroll_px,
+                                        &mut ps.overscroll_start,
+                                        prev_page,
+                                        page,
+                                        sdy,
+                                        consumed_dy,
+                                        unconsumed_dy,
+                                        self.ui_scale,
+                                    );
+                                }
+                            }
+                            snode.scroll.note_user_scroll();
+                            let offset = snode.scroll.offset;
+                            let applied = snode.scroll.applied;
+                            tree.mark_root_dirty(self.root);
+                            control.scroll(ps.scroll_node, offset, applied);
+                        }
+                        if let Some(req) = relay_req {
+                            self.pointer_scroll = None;
+                            self.pointer_handoff = None;
+                            self.pending_gesture_handoff = Some(req);
+                            return;
+                        }
                     }
 
                     if self.pointer_scroll.is_some() {
@@ -507,34 +818,28 @@ impl InputController {
                         self.pointer_scroll = Some(ps);
                     }
 
-                    if let Some((sdx, sdy)) = delta_to_apply {
-                        if let Some(snode) = tree.nodes.get_mut(&ps.scroll_node) {
-                            let max_x = (snode.scroll.content_size.width.0
-                                - snode.frame.size.width.0)
-                                .max(0.0);
-                            let max_y = (snode.scroll.content_size.height.0
-                                - snode.frame.size.height.0)
-                                .max(0.0);
-                            if ps.horizontal {
-                                snode.scroll.offset.x =
-                                    Points((snode.scroll.offset.x.0 + sdx).clamp(0.0, max_x));
-                            } else {
-                                snode.scroll.offset.y =
-                                    Points((snode.scroll.offset.y.0 + sdy).clamp(0.0, max_y));
-                            }
-                            snode.scroll.note_user_scroll();
-                            let offset = snode.scroll.offset;
-                            let applied = snode.scroll.applied;
-                            tree.mark_root_dirty(self.root);
-                            control.scroll(ps.scroll_node, offset, applied);
-                        }
+                    if delta_to_apply.is_some() {
                         return;
                     }
                 }
 
+                if let Some(req) = Self::eval_handoff_move(
+                    &mut self.pointer_handoff,
+                    self.root,
+                    page,
+                    self.ui_scale,
+                ) {
+                    self.pending_gesture_handoff = Some(req);
+                }
+
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 self.update_hover(tree, control, hit, page, nsh_mods);
-                if let Some(target) = hit {
+                // Pointer capture while primary button is held: if the pointer drags
+                // outside a narrow window (e.g. pulling down from the 34pt mobile StatusBar),
+                // keep delivering `MouseMove` to the pressed node's ancestor chain so the
+                // drag never stalls at the window edge.
+                let move_target = hit.or_else(|| self.pressed.map(|(pid, _)| pid));
+                if let Some(target) = move_target {
                     for nid in tree.ancestors(target) {
                         if let Some(node) = tree.nodes.get(&nid)
                             && node.events.contains(EventKind::MouseMove)
@@ -558,10 +863,15 @@ impl InputController {
             PointerAction::Down => {
                 self.last_down_interactive = false;
                 self.pointer_scroll = None;
+                self.pointer_handoff = None;
+                self.pending_gesture_handoff = None;
                 self.scroll_anim = None;
                 control.set_input_modality(InputModality::Pointer);
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 self.update_hover(tree, control, hit, page, nsh_mods);
+                if mb == MouseButton::Left {
+                    self.pointer_handoff = self.build_handoff_candidate(tree, hit, page);
+                }
 
                 // Secondary click -> ContextMenu.
                 if mb == MouseButton::Right {
@@ -624,13 +934,18 @@ impl InputController {
 
                 // Track nearest scrollable `<Scroll>` ancestor for pointer drag-to-scroll
                 // unless an inner `<Input>` or explicit `MouseMove` handler owns dragging.
+                // If the nearest scrollable is horizontal, also remember an outer vertical
+                // `<Scroll>` so vertical drags seamlessly fall back to vertical scroll & relay.
                 if let Some(target) = hit {
+                    let mut primary: Option<(NodeId, bool)> = None;
+                    let mut fallback_vscroll: Option<NodeId> = None;
                     for nid in tree.ancestors(target) {
                         let Some(node) = tree.nodes.get(&nid) else {
                             continue;
                         };
-                        if node.kind == ViewKind::Input
-                            || node.events.contains(EventKind::MouseMove)
+                        if primary.is_none()
+                            && (node.kind == ViewKind::Input
+                                || node.events.contains(EventKind::MouseMove))
                         {
                             break;
                         }
@@ -641,23 +956,39 @@ impl InputController {
                             let max_y = (node.scroll.content_size.height.0
                                 - node.frame.size.height.0)
                                 .max(0.0);
-                            if (node.scroll.horizontal && max_x > 0.5)
-                                || (!node.scroll.horizontal && max_y > 0.5)
-                            {
-                                self.last_down_interactive = true;
-                                self.pointer_scroll = Some(PointerScrollDrag {
-                                    root: self.root,
-                                    scroll_node: nid,
-                                    horizontal: node.scroll.horizontal,
-                                    start: page,
-                                    last: page,
-                                    active: false,
-                                    vel_pt_s: (0.0, 0.0),
-                                    last_move_at: Instant::now(),
-                                });
+                            if primary.is_none() {
+                                if (node.scroll.horizontal && max_x > 0.5)
+                                    || (!node.scroll.horizontal && max_y > 0.5)
+                                {
+                                    primary = Some((nid, node.scroll.horizontal));
+                                    if !node.scroll.horizontal {
+                                        break;
+                                    }
+                                }
+                            } else if !node.scroll.horizontal && max_y > 0.5 {
+                                fallback_vscroll = Some(nid);
                                 break;
                             }
                         }
+                    }
+                    if let Some((nid, horizontal)) = primary {
+                        self.last_down_interactive = true;
+                        let can_handoff =
+                            mb == MouseButton::Left && !self.handoff_blocked_at(tree, hit);
+                        self.pointer_scroll = Some(PointerScrollDrag {
+                            root: self.root,
+                            scroll_node: nid,
+                            fallback_vscroll,
+                            horizontal,
+                            start: page,
+                            last: page,
+                            active: false,
+                            vel_pt_s: (0.0, 0.0),
+                            last_move_at: Instant::now(),
+                            can_handoff,
+                            overscroll_px: 0.0,
+                            overscroll_start: page,
+                        });
                     }
                 }
 
@@ -686,6 +1017,7 @@ impl InputController {
                 }
             }
             PointerAction::Up => {
+                self.pointer_handoff = None;
                 if let Some(ps) = self.pointer_scroll.take()
                     && ps.active
                 {
@@ -940,27 +1272,49 @@ impl InputController {
                 let target = hit.unwrap_or(self.root);
                 let mut path = Vec::new();
                 let mut scroll_node = None;
+                let mut scroll_is_horiz = false;
+                let mut fallback_vscroll = None;
                 for nid in tree.ancestors(target) {
                     if let Some(node) = tree.nodes.get(&nid) {
                         if node.events.contains(EventKind::Touch) {
                             path.push(nid);
                         }
-                        if scroll_node.is_none() && node.kind == ViewKind::Scroll {
+                        if node.kind == ViewKind::Scroll {
                             let max_x = (node.scroll.content_size.width.0 - node.frame.size.width.0)
                                 .max(0.0);
                             let max_y = (node.scroll.content_size.height.0
                                 - node.frame.size.height.0)
                                 .max(0.0);
-                            if (node.scroll.horizontal && max_x > 0.5)
-                                || (!node.scroll.horizontal && max_y > 0.5)
+                            if scroll_node.is_none() {
+                                if (node.scroll.horizontal && max_x > 0.5)
+                                    || (!node.scroll.horizontal && max_y > 0.5)
+                                {
+                                    scroll_node = Some(nid);
+                                    scroll_is_horiz = node.scroll.horizontal;
+                                }
+                            } else if scroll_is_horiz
+                                && fallback_vscroll.is_none()
+                                && !node.scroll.horizontal
+                                && max_y > 0.5
                             {
-                                scroll_node = Some(nid);
+                                fallback_vscroll = Some(nid);
                             }
                         }
                     }
                 }
                 self.touches.retain(|t| t.id != touch_id);
                 let is_primary = self.touches.is_empty();
+                let can_handoff = is_primary && !self.handoff_blocked_at(tree, hit);
+                let handoff = if is_primary {
+                    self.build_handoff_candidate(tree, hit, page)
+                } else {
+                    // Multi-touch arrived: disqualify single-finger vertical handoff.
+                    for existing in &mut self.touches {
+                        existing.handoff = None;
+                        existing.can_handoff = false;
+                    }
+                    None
+                };
                 self.touches.push(ActiveTouch {
                     id: touch_id,
                     target,
@@ -973,9 +1327,14 @@ impl InputController {
                         0.5
                     },
                     scroll_node,
+                    fallback_vscroll,
                     scrolling: false,
                     vel_pt_s: (0.0, 0.0),
                     last_move_at: Instant::now(),
+                    handoff,
+                    can_handoff,
+                    overscroll_px: 0.0,
+                    overscroll_start: page,
                 });
 
                 self.dispatch_touch_event(tree, control, TouchPhase::Start, touch_id, timestamp, mods);
@@ -1007,15 +1366,20 @@ impl InputController {
                 }
             }
             TouchAction::Move => {
-                let mut scroll_update: Option<(NodeId, f32, f32)> = None;
+                let mut scroll_update: Option<(NodeId, f32, f32, Point<Points>, bool)> = None;
                 let mut cancel_press = false;
+                let mut touch_handoff_req: Option<GestureHandoffRequest> = None;
+                let single_finger = self.touches.len() == 1;
+                let cur_root = self.root;
+                let cur_scale = self.ui_scale;
                 if let Some(t) = self.touches.iter_mut().find(|t| t.id == touch_id) {
                     let now = Instant::now();
-                    let dx = page.x.0 - t.pos.x.0;
-                    let dy = page.y.0 - t.pos.y.0;
+                    let prev_pos = t.pos;
+                    let dx = page.x.0 - prev_pos.x.0;
+                    let dy = page.y.0 - prev_pos.y.0;
                     let total_dx = page.x.0 - t.start.x.0;
                     let total_dy = page.y.0 - t.start.y.0;
-                    let touch_slop = 8.0 * self.ui_scale;
+                    let touch_slop = 8.0 * cur_scale;
                     let dt = now
                         .saturating_duration_since(t.last_move_at)
                         .as_secs_f32()
@@ -1029,23 +1393,57 @@ impl InputController {
                     };
                     if !t.scrolling && (total_dx.abs() >= touch_slop || total_dy.abs() >= touch_slop) {
                         if let Some(sn) = t.scroll_node {
-                            let horiz = tree
+                            let (horiz, can_scroll_dir) = tree
                                 .nodes
                                 .get(&sn)
-                                .map(|n| n.scroll.horizontal)
-                                .unwrap_or(false);
+                                .map(|n| {
+                                    if n.scroll.horizontal {
+                                        (true, true)
+                                    } else {
+                                        let max_y = (n.scroll.content_size.height.0
+                                            - n.frame.size.height.0)
+                                            .max(0.0);
+                                        let oy = n.scroll.offset.y.0;
+                                        let ok = if total_dy > 0.0 {
+                                            oy > 0.5
+                                        } else {
+                                            oy < max_y - 0.5
+                                        };
+                                        (false, ok)
+                                    }
+                                })
+                                .unwrap_or((false, false));
                             let matches_axis = if horiz {
                                 total_dx.abs() >= touch_slop && total_dx.abs() >= total_dy.abs() * 0.75
                             } else {
                                 total_dy.abs() >= touch_slop && total_dy.abs() >= total_dx.abs() * 0.75
                             };
-                            if matches_axis {
+                            if matches_axis && can_scroll_dir {
                                 t.scrolling = true;
+                                t.handoff = None;
                                 self.scroll_anim = None;
-                            } else {
-                                // Cross-axis swipe (e.g. vertical swipe-up inside a horizontal
-                                // card deck): relinquish scroll ownership for this touch.
-                                t.scroll_node = None;
+                            } else if !matches_axis {
+                                if horiz
+                                    && let Some(vsid) = t.fallback_vscroll.take()
+                                {
+                                    t.scroll_node = Some(vsid);
+                                    let can_v = tree.nodes.get(&vsid).is_some_and(|n| {
+                                        let max_y = (n.scroll.content_size.height.0
+                                            - n.frame.size.height.0)
+                                            .max(0.0);
+                                        let oy = n.scroll.offset.y.0;
+                                        if total_dy > 0.0 { oy > 0.5 } else { oy < max_y - 0.5 }
+                                    });
+                                    if can_v {
+                                        t.scrolling = true;
+                                        t.handoff = None;
+                                        self.scroll_anim = None;
+                                    }
+                                } else {
+                                    // Cross-axis swipe (e.g. vertical swipe-up inside a horizontal
+                                    // card deck): relinquish scroll ownership for this touch.
+                                    t.scroll_node = None;
+                                }
                             }
                         }
                         cancel_press = true;
@@ -1053,11 +1451,14 @@ impl InputController {
                     if t.scrolling
                         && let Some(sn) = t.scroll_node
                     {
-                        let vx = (-dx / self.ui_scale) / dt;
-                        let vy = (-dy / self.ui_scale) / dt;
+                        let vx = (-dx / cur_scale) / dt;
+                        let vy = (-dy / cur_scale) / dt;
                         t.vel_pt_s.0 = t.vel_pt_s.0 * 0.45 + vx * 0.55;
                         t.vel_pt_s.1 = t.vel_pt_s.1 * 0.45 + vy * 0.55;
-                        scroll_update = Some((sn, -dx, -dy));
+                        scroll_update = Some((sn, -dx, -dy, prev_pos, single_finger && t.can_handoff));
+                    } else if single_finger {
+                        touch_handoff_req =
+                            Self::eval_handoff_move(&mut t.handoff, cur_root, page, cur_scale);
                     }
                 }
                 if cancel_press
@@ -1065,25 +1466,53 @@ impl InputController {
                 {
                     set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
                 }
-                if let Some((sn, sdx, sdy)) = scroll_update
+                if let Some((sn, sdx, sdy, prev_pos, allow_relay)) = scroll_update
                     && let Some(snode) = tree.nodes.get_mut(&sn)
                 {
                     let max_x =
                         (snode.scroll.content_size.width.0 - snode.frame.size.width.0).max(0.0);
                     let max_y =
                         (snode.scroll.content_size.height.0 - snode.frame.size.height.0).max(0.0);
+                    let mut relay_info: Option<(f32, f32)> = None;
                     if snode.scroll.horizontal {
                         snode.scroll.offset.x =
                             Points((snode.scroll.offset.x.0 + sdx).clamp(0.0, max_x));
                     } else {
-                        snode.scroll.offset.y =
-                            Points((snode.scroll.offset.y.0 + sdy).clamp(0.0, max_y));
+                        let prev_oy = snode.scroll.offset.y.0;
+                        let next_oy = (prev_oy + sdy).clamp(0.0, max_y);
+                        let consumed_dy = next_oy - prev_oy;
+                        let unconsumed_dy = sdy - consumed_dy;
+                        snode.scroll.offset.y = Points(next_oy);
+                        if allow_relay {
+                            relay_info = Some((consumed_dy, unconsumed_dy));
+                        }
                     }
                     snode.scroll.note_user_scroll();
                     let offset = snode.scroll.offset;
                     let applied = snode.scroll.applied;
                     tree.mark_root_dirty(self.root);
                     control.scroll(sn, offset, applied);
+                    if let Some((consumed_dy, unconsumed_dy)) = relay_info
+                        && let Some(t) = self.touches.iter_mut().find(|t| t.id == touch_id)
+                        && let Some(req) = Self::accumulate_overscroll_relay(
+                            cur_root,
+                            &mut t.overscroll_px,
+                            &mut t.overscroll_start,
+                            prev_pos,
+                            page,
+                            sdy,
+                            consumed_dy,
+                            unconsumed_dy,
+                            cur_scale,
+                        )
+                    {
+                        t.scrolling = false;
+                        t.vel_pt_s = (0.0, 0.0);
+                        touch_handoff_req = Some(req);
+                    }
+                }
+                if let Some(req) = touch_handoff_req {
+                    self.pending_gesture_handoff = Some(req);
                 }
                 self.dispatch_touch_event(tree, control, TouchPhase::Move, touch_id, timestamp, mods);
             }
@@ -2523,5 +2952,109 @@ mod tests {
         }
         let final_pt = tree.nodes[&sid].scroll.offset.y.0;
         assert!((final_pt - WHEEL_STEP_LOGICAL_PT).abs() <= 0.6);
+    }
+
+    #[test]
+    fn nested_scroll_boundary_handoff_respects_scroll_and_non_scroll_zones() {
+        let (mut tree, sid, control, _engine) = make_scroll_tree(1.0);
+        let mut input = InputController::new();
+        input.set_ui_scale(1.0);
+
+        // 1. Scroll view ALREADY AT TOP (offset.y == 0):
+        //    - Pulling DOWN past 14pt must trigger handoff (revealing previous app).
+        input.handle_pointer(&mut tree, &control, PointerAction::Down, 180, 120, 1, WireModifiers::default());
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 130, 1, WireModifiers::default());
+        assert!(input.take_gesture_handoff().is_none(), "below 14pt boundary slop must not hand off");
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 138, 1, WireModifiers::default());
+        let req = input.take_gesture_handoff().expect("at-top downward overscroll must hand off");
+        assert_eq!((req.start_x, req.start_y), (180, 120));
+        input.cancel_for_handoff(&mut tree, &control);
+
+        //    - Dragging UP from top must scroll content normally and NEVER hand off mid-list.
+        input.handle_pointer(&mut tree, &control, PointerAction::Down, 180, 220, 1, WireModifiers::default());
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 140, 1, WireModifiers::default());
+        assert!(input.take_gesture_handoff().is_none(), "scrolling into content must not hand off");
+        assert!(tree.nodes[&sid].scroll.offset.y.0 >= 75.0, "scroll offset must advance normally");
+        input.handle_pointer(&mut tree, &control, PointerAction::Up, 180, 140, 1, WireModifiers::default());
+
+        // 2. Continuous overscroll relay from mid-list (offset.y = 40):
+        //    - Reaching top with tiny (<18pt) overshoot must NOT accidentally switch apps.
+        //    - Continuing to pull past top by >=18pt in the SAME drag relays seamlessly!
+        tree.nodes.get_mut(&sid).unwrap().scroll.offset.y = Points(40.0);
+        input.handle_pointer(&mut tree, &control, PointerAction::Down, 180, 100, 1, WireModifiers::default());
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 150, 1, WireModifiers::default());
+        assert_eq!(tree.nodes[&sid].scroll.offset.y.0, 0.0);
+        assert!(
+            input.take_gesture_handoff().is_none(),
+            "small 10pt overshoot past top must not accidentally hand off"
+        );
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 166, 1, WireModifiers::default());
+        let relay = input
+            .take_gesture_handoff()
+            .expect("deliberate >=18pt continuous overscroll past top must relay");
+        assert_eq!(relay.start_x, 180);
+        assert!((relay.start_y - 140).abs() <= 2, "relay anchor should track boundary crossing");
+        input.cancel_for_handoff(&mut tree, &control);
+
+        //    - Same continuous overscroll relay past bottom boundary (max_y = 1700).
+        tree.nodes.get_mut(&sid).unwrap().scroll.offset.y = Points(1670.0);
+        input.handle_pointer(&mut tree, &control, PointerAction::Down, 180, 220, 1, WireModifiers::default());
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 180, 1, WireModifiers::default());
+        assert_eq!(tree.nodes[&sid].scroll.offset.y.0, 1700.0);
+        assert!(input.take_gesture_handoff().is_none(), "10pt overshoot past bottom must not hand off yet");
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 164, 1, WireModifiers::default());
+        let bottom_relay = input
+            .take_gesture_handoff()
+            .expect("deliberate >=18pt continuous overscroll past bottom must relay");
+        assert_eq!(bottom_relay.start_x, 180);
+        input.cancel_for_handoff(&mut tree, &control);
+
+        // 3. Scroll view ALREADY AT BOTTOM (offset.y == max_y = 1700) on Down:
+        //    - Pulling UP past 14pt must trigger handoff (revealing next app).
+        tree.nodes.get_mut(&sid).unwrap().scroll.offset.y = Points(1700.0);
+        input.handle_pointer(&mut tree, &control, PointerAction::Down, 180, 220, 1, WireModifiers::default());
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 200, 1, WireModifiers::default());
+        let req = input.take_gesture_handoff().expect("at-bottom upward overscroll must hand off");
+        assert_eq!((req.start_x, req.start_y), (180, 220));
+        input.cancel_for_handoff(&mut tree, &control);
+
+        // 4. Outer container MouseMove wrapping a `<Scroll>` (e.g. swipe-back shell) must NOT block handoff.
+        tree.nodes.get_mut(&ROOT_ID).unwrap().events.set(EventKind::MouseMove, true);
+        tree.nodes.get_mut(&sid).unwrap().scroll.offset.y = Points(0.0);
+        input.handle_pointer(&mut tree, &control, PointerAction::Down, 180, 120, 1, WireModifiers::default());
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 140, 1, WireModifiers::default());
+        assert!(
+            input.take_gesture_handoff().is_some(),
+            "outer MouseMove wrapper around <Scroll> must not block vertical handoff"
+        );
+        input.cancel_for_handoff(&mut tree, &control);
+        tree.nodes.get_mut(&ROOT_ID).unwrap().events.set(EventKind::MouseMove, false);
+
+        // 5. Non-scrollable view (e.g. Clock / Calculator / media canvas):
+        //    - Vertical swipe >= 10pt in either direction hands off immediately.
+        {
+            let snode = tree.nodes.get_mut(&sid).unwrap();
+            snode.scroll.offset.y = Points(0.0);
+            snode.scroll.content_size.height = Points(300.0);
+        }
+        input.handle_pointer(&mut tree, &control, PointerAction::Down, 180, 180, 1, WireModifiers::default());
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 180, 166, 1, WireModifiers::default());
+        assert!(input.take_gesture_handoff().is_some(), "non-scrollable view upward swipe must hand off");
+        input.cancel_for_handoff(&mut tree, &control);
+
+        // 6. Inner Input / custom MouseMove slider must NEVER be hijacked.
+        let inp_id: NodeId = 3;
+        let mut inode = ViewNode::new(inp_id, ViewKind::Input);
+        inode.parent = Some(sid);
+        inode.frame = Bounds {
+            origin: Point { x: Points(20.0), y: Points(20.0) },
+            size: Size { width: Points(200.0), height: Points(40.0) },
+        };
+        tree.nodes.insert(inp_id, inode);
+        tree.nodes.get_mut(&sid).unwrap().children.push(inp_id);
+        input.handle_pointer(&mut tree, &control, PointerAction::Down, 60, 40, 1, WireModifiers::default());
+        input.handle_pointer(&mut tree, &control, PointerAction::Move, 60, 120, 1, WireModifiers::default());
+        assert!(input.take_gesture_handoff().is_none(), "Input text field must never hand off");
+        input.handle_pointer(&mut tree, &control, PointerAction::Up, 60, 120, 1, WireModifiers::default());
     }
 }

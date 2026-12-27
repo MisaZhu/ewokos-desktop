@@ -14,6 +14,59 @@ import {
   type SystemPrefs,
 } from "../service/settingsService";
 
+function KeyValueRow(props: {
+  ui: Palette;
+  label: string;
+  value: string;
+  compact?: boolean;
+  fontSize?: number;
+  last?: boolean;
+}) {
+  const { ui, label, value, compact = false, fontSize = 13, last = false } = props;
+  // On compact / narrow screens, stack long multi-segment values neatly beneath
+  // the label so neither side gets squished or clipped against the card border.
+  const stack = compact && value.length > 18;
+  return (
+    <View
+      style={{
+        minHeight: stack ? 52 : 46,
+        paddingHorizontal: compact ? 16 : 20,
+        paddingVertical: 11,
+        flexDirection: stack ? "column" : "row",
+        alignItems: stack ? "flex-start" : "center",
+        justifyContent: stack ? "center" : "space-between",
+        borderBottomWidth: last ? 0 : 1,
+        borderColor: ui.hairline,
+        gap: stack ? 4 : compact ? 16 : 24,
+      }}
+    >
+      <Text
+        style={{
+          fontSize,
+          fontWeight: "500",
+          color: ui.text,
+          flexShrink: 0,
+          maxWidth: stack ? "100%" : "42%",
+        }}
+      >
+        {label}
+      </Text>
+      <Text
+        style={{
+          fontSize,
+          lineHeight: fontSize + 6,
+          color: ui.secondary,
+          textAlign: stack ? "left" : "right",
+          flex: stack ? undefined : 1,
+          minWidth: 0,
+        }}
+      >
+        {value}
+      </Text>
+    </View>
+  );
+}
+
 function SettingsSwitch(props: { ui: Palette; on: boolean; onToggle: () => void }) {
   return (
     <Button
@@ -313,14 +366,14 @@ export function WifiPane(props: {
         <View
           style={{
             minHeight: 52,
-            paddingHorizontal: compact ? 14 : 16,
-            paddingVertical: 11,
+            paddingHorizontal: compact ? 16 : 20,
+            paddingVertical: 12,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
             borderBottomWidth: wifi.available && wifi.connected ? 1 : 0,
             borderColor: ui.hairline,
-            gap: 12,
+            gap: 14,
           }}
         >
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
@@ -330,6 +383,7 @@ export function WifiPane(props: {
           <Button
             onPress={handleScan}
             style={{
+              flexShrink: 0,
               paddingHorizontal: 12,
               paddingVertical: 6,
               borderRadius: 8,
@@ -346,18 +400,26 @@ export function WifiPane(props: {
           <View
             style={{
               minHeight: 52,
-              paddingHorizontal: compact ? 14 : 16,
+              paddingHorizontal: compact ? 16 : 20,
               paddingVertical: 11,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 10,
+              gap: 12,
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
-              <Text style={{ fontSize: 15, fontWeight: "700", color: ui.accent }}>✓</Text>
+              <Text style={{ fontSize: 15, fontWeight: "700", color: ui.accent, flexShrink: 0 }}>✓</Text>
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: "600", color: ui.text }}>
+                <Text
+                  style={{
+                    fontSize: 15,
+                    fontWeight: "600",
+                    color: ui.text,
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis",
+                  }}
+                >
                   {wifi.ssid}
                 </Text>
                 <Text style={{ fontSize: 12, color: ui.secondary }}>
@@ -398,23 +460,15 @@ export function WifiPane(props: {
             ["MAC Address", net.mac || "—"],
             ["Interface", net.available ? `${net.linkDev || "/dev/eth0"} → ${net.interface || "/dev/net0"}` : "None"],
           ].map(([label, val], idx, arr) => (
-            <View
+            <KeyValueRow
               key={label}
-              style={{
-                minHeight: 44,
-                paddingHorizontal: compact ? 14 : 16,
-                paddingVertical: 10,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                borderBottomWidth: idx < arr.length - 1 ? 1 : 0,
-                borderColor: ui.hairline,
-                gap: 12,
-              }}
-            >
-              <Text style={{ fontSize: 14, fontWeight: "500", color: ui.text }}>{label}</Text>
-              <Text style={{ fontSize: 14, color: ui.secondary }}>{val}</Text>
-            </View>
+              ui={ui}
+              label={label}
+              value={val}
+              compact={compact}
+              fontSize={14}
+              last={idx === arr.length - 1}
+            />
           ))}
         </View>
         {net.connected ? (
@@ -483,25 +537,14 @@ export function WifiPane(props: {
               }
             }
             return nicRows.map(([label, val], idx, arr) => (
-              <View
+              <KeyValueRow
                 key={label}
-                style={{
-                  minHeight: 42,
-                  paddingHorizontal: compact ? 14 : 16,
-                  paddingVertical: 9,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  borderBottomWidth: idx < arr.length - 1 ? 1 : 0,
-                  borderColor: ui.hairline,
-                  gap: 12,
-                }}
-              >
-                <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>{label}</Text>
-                <Text numberOfLines={1} style={{ fontSize: 13, color: ui.secondary, textAlign: "right" }}>
-                  {val}
-                </Text>
-              </View>
+                ui={ui}
+                label={label}
+                value={val}
+                compact={compact}
+                last={idx === arr.length - 1}
+              />
             ));
           })()}
         </View>
@@ -536,7 +579,7 @@ export function WifiPane(props: {
                   hoverStyle={{ backgroundColor: ui.rowHover }}
                   style={{
                     minHeight: 50,
-                    paddingHorizontal: compact ? 14 : 16,
+                    paddingHorizontal: compact ? 16 : 20,
                     paddingVertical: 10,
                     flexDirection: "row",
                     alignItems: "center",
@@ -544,11 +587,19 @@ export function WifiPane(props: {
                     borderBottomWidth: idx < otherNetworks.length - 1 ? 1 : 0,
                     borderColor: ui.hairline,
                     backgroundColor: "transparent",
-                    gap: 10,
+                    gap: 12,
                   }}
                 >
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>
+                    <Text
+                      style={{
+                        fontSize: 15,
+                        fontWeight: "500",
+                        color: ui.text,
+                        numberOfLines: 1,
+                        textOverflow: "ellipsis",
+                      }}
+                    >
                       {netItem.ssid}
                     </Text>
                     <Text style={{ fontSize: 12, color: ui.secondary }}>
@@ -635,17 +686,17 @@ export function BluetoothPane(props: {
             overflow: "hidden",
           }}
         >
-          <View
-            style={{
-              minHeight: 52,
-              paddingHorizontal: compact ? 14 : 16,
-              paddingVertical: 11,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-            }}
-          >
+            <View
+              style={{
+                minHeight: 52,
+                paddingHorizontal: compact ? 16 : 20,
+                paddingVertical: 12,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 14,
+              }}
+            >
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>Bluetooth</Text>
               <Text style={{ fontSize: 13, lineHeight: 18, color: ui.secondary }}>
@@ -672,6 +723,7 @@ export function BluetoothPane(props: {
               <Button
                 onPress={() => void refreshConnectivity()}
                 style={{
+                  flexShrink: 0,
                   paddingHorizontal: 12,
                   paddingVertical: 6,
                   borderRadius: 8,
@@ -759,7 +811,7 @@ export function BluetoothPane(props: {
                     hoverStyle={{ backgroundColor: ui.rowHover }}
                     style={{
                       minHeight: 52,
-                      paddingHorizontal: compact ? 14 : 16,
+                      paddingHorizontal: compact ? 16 : 20,
                       paddingVertical: 10,
                       flexDirection: "row",
                       alignItems: "center",
@@ -767,11 +819,19 @@ export function BluetoothPane(props: {
                       borderBottomWidth: idx < devices.length - 1 ? 1 : 0,
                       borderColor: ui.hairline,
                       backgroundColor: "transparent",
-                      gap: 10,
+                      gap: 12,
                     }}
                   >
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: "500", color: ui.text }}>
+                      <Text
+                        style={{
+                          fontSize: 14,
+                          fontWeight: "500",
+                          color: ui.text,
+                          numberOfLines: 1,
+                          textOverflow: "ellipsis",
+                        }}
+                      >
                         {dev.name}
                       </Text>
                       <Text style={{ fontSize: 12, color: ui.secondary }}>
@@ -780,6 +840,7 @@ export function BluetoothPane(props: {
                     </View>
                     <Text
                       style={{
+                        flexShrink: 0,
                         fontSize: 13,
                         fontWeight: "500",
                         color: dev.connected ? ui.accent : ui.muted,
@@ -827,25 +888,14 @@ export function BluetoothPane(props: {
               btMouse?.present ? `Active (${btMouse.path})` : "Not Mounted (/dev/mouse1)",
             ],
           ].map(([label, val], idx, arr) => (
-            <View
+            <KeyValueRow
               key={label}
-              style={{
-                minHeight: 42,
-                paddingHorizontal: compact ? 14 : 16,
-                paddingVertical: 9,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                borderBottomWidth: idx < arr.length - 1 ? 1 : 0,
-                borderColor: ui.hairline,
-                gap: 12,
-              }}
-            >
-              <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>{label}</Text>
-              <Text numberOfLines={1} style={{ fontSize: 13, color: ui.secondary, textAlign: "right" }}>
-                {val}
-              </Text>
-            </View>
+              ui={ui}
+              label={label}
+              value={val}
+              compact={compact}
+              last={idx === arr.length - 1}
+            />
           ))}
         </View>
       </View>
@@ -1016,28 +1066,14 @@ export function AboutPane(props: {
         }}
       >
         {rows.map(([label, val], idx) => (
-          <View
+          <KeyValueRow
             key={label}
-            style={{
-              minHeight: 44,
-              paddingHorizontal: compact ? 14 : 16,
-              paddingVertical: 9,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              borderBottomWidth: idx < rows.length - 1 ? 1 : 0,
-              borderColor: ui.hairline,
-              gap: 12,
-            }}
-          >
-            <Text style={{ fontSize: 13, fontWeight: "500", color: ui.text }}>{label}</Text>
-            <Text
-              numberOfLines={1}
-              style={{ fontSize: 13, color: ui.secondary, textAlign: "right", flex: 1 }}
-            >
-              {val}
-            </Text>
-          </View>
+            ui={ui}
+            label={label}
+            value={val}
+            compact={compact}
+            last={idx === rows.length - 1}
+          />
         ))}
       </View>
     </View>
@@ -1059,7 +1095,8 @@ export function AboutPane(props: {
           borderRadius: 12,
           borderWidth: 1,
           borderColor: ui.hairline,
-          padding: compact ? 14 : 18,
+          paddingHorizontal: compact ? 16 : 20,
+          paddingVertical: compact ? 14 : 18,
           flexDirection: "row",
           alignItems: "center",
           gap: 14,
@@ -1073,15 +1110,32 @@ export function AboutPane(props: {
             backgroundColor: ui.accent,
             alignItems: "center",
             justifyContent: "center",
+            flexShrink: 0,
           }}
         >
           <Image src={EWOK_LOGO} style={{ width: 34, height: 34, tintColor: ui.onAccent }} />
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text numberOfLines={1} style={{ fontSize: 17, fontWeight: "700", color: ui.text }}>
+          <Text
+            style={{
+              fontSize: 17,
+              fontWeight: "700",
+              color: ui.text,
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+            }}
+          >
             {modelName}
           </Text>
-          <Text numberOfLines={2} style={{ fontSize: 12, lineHeight: 17, color: ui.secondary }}>
+          <Text
+            style={{
+              fontSize: 12,
+              lineHeight: 17,
+              color: ui.secondary,
+              numberOfLines: 2,
+              textOverflow: "ellipsis",
+            }}
+          >
             {heroSub || "EwokOS 1.3 · AArch64 Micro-Kernel OS"}
           </Text>
         </View>
@@ -1089,7 +1143,8 @@ export function AboutPane(props: {
           <Button
             onPress={onRefreshHardware}
             style={{
-              paddingHorizontal: 10,
+              flexShrink: 0,
+              paddingHorizontal: 12,
               paddingVertical: 6,
               borderRadius: 8,
               backgroundColor: ui.control,

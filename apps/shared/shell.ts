@@ -318,12 +318,26 @@ export function connectShell(opts?: {
   }
 }
 
+export interface WindowTransformOptions {
+  tx?: number;
+  ty?: number;
+  scaleX?: number;
+  scaleY?: number;
+  opacity?: number;
+  durationMs?: number;
+  ease?: "none" | "out" | "spring";
+  reset?: boolean;
+}
+
 export const shellWm = {
   activate: (id: number) => call<null>("wm.activate", { id }).catch(() => {}),
+  raise: (id: number) => call<null>("wm.raise", { id }).catch(() => {}),
   minimize: (id: number) => call<null>("wm.minimize", { id }).catch(() => {}),
   maximize: (id: number) => call<null>("wm.maximize", { id }).catch(() => {}),
   restore: (id: number) => call<null>("wm.restore", { id }).catch(() => {}),
   close: (id: number) => call<null>("wm.close", { id }).catch(() => {}),
+  setTransform: (winId: number, opts: WindowTransformOptions) =>
+    call<{ ok?: boolean }>("window.setTransform", { winId, ...opts }).catch(() => ({ ok: false })),
   setGeometry: (id: number, rect: Rect) =>
     call<{ ok: boolean }>("wm.setGeometry", {
       id,

@@ -553,6 +553,7 @@ pub fn dispatch_service(
             }
         }
         "wm.activate" => svc_wm_hibernated_or(args, HibOp::Wake, |id| desk.activate_window(id)),
+        "wm.raise" => svc_wm_hibernated_or(args, HibOp::Noop, |id| desk.raise_window(id)),
         "wm.minimize" => svc_wm_hibernated_or(args, HibOp::Noop, |id| {
             desk.set_state(id, win_state::MINIMIZED)
         }),
@@ -741,6 +742,8 @@ pub fn dispatch_service(
                 "edge_top" | "edgeSwipeTop" => gesture::EDGE_SWIPE_TOP,
                 "edge_left" | "edgeSwipeLeft" => gesture::EDGE_SWIPE_LEFT,
                 "edge_right" | "edgeSwipeRight" => gesture::EDGE_SWIPE_RIGHT,
+                "app_feed" | "appFeed" => gesture::APP_FEED,
+                "drag" => gesture::DRAG,
                 "swipe" => gesture::SWIPE,
                 "pinch" => gesture::PINCH,
                 "long_press" | "longPress" => gesture::LONG_PRESS,

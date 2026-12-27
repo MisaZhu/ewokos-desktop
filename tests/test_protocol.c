@@ -650,6 +650,7 @@ static void test_validate_v10(void) {
     CHECK(desk_req_payload_size(DESK_REQ_WIN_INTERACTIVE_RESIZE) == 8);
     CHECK(desk_req_payload_size(DESK_REQ_KEY_GRAB) == 16);
     CHECK(desk_req_payload_size(DESK_REQ_GESTURE_GRAB) == 16);
+    CHECK(desk_req_payload_size(DESK_REQ_GESTURE_HANDOFF) == 16);
     CHECK(desk_req_payload_size(DESK_REQ_TEXT_INPUT_STATE) == 32);
     CHECK(desk_req_payload_size(DESK_REQ_IME_COMMIT) == 72);
     CHECK(desk_req_payload_size(DESK_REQ_IME_PREEDIT) == 80);
@@ -665,6 +666,7 @@ static void test_validate_v10(void) {
     CHECK(desk_rep_payload_size(DESK_REQ_WIN_INTERACTIVE_RESIZE) == 0);
     CHECK(desk_rep_payload_size(DESK_REQ_KEY_GRAB) == 0);
     CHECK(desk_rep_payload_size(DESK_REQ_GESTURE_GRAB) == 0);
+    CHECK(desk_rep_payload_size(DESK_REQ_GESTURE_HANDOFF) == 0);
     CHECK(desk_rep_payload_size(DESK_REQ_TEXT_INPUT_STATE) == 0);
     CHECK(desk_rep_payload_size(DESK_REQ_IME_COMMIT) == 0);
     CHECK(desk_rep_payload_size(DESK_REQ_IME_PREEDIT) == 0);

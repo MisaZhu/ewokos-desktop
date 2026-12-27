@@ -55,6 +55,7 @@ static void destroy_window(win_t* w, bool send_focus_next) {
     w->mapped = false;
     if (g_ptr_win == w) g_ptr_win = NULL;
     if (g_grab_win == w) g_grab_win = NULL;
+    if (g_btn_grab_win == w) g_btn_grab_win = NULL;
     if (g_lock_win == w) g_lock_win = NULL;
     if (g_drag_win == w) { drag_flush_damage(); g_drag_win = NULL; g_dragging = false; g_drag_drawn_valid = false; g_drag_dirty = false; }
     if (g_resize_win == w) { g_resize_win = NULL; g_resizing = false; g_resize_edges = 0; }
@@ -62,6 +63,7 @@ static void destroy_window(win_t* w, bool send_focus_next) {
     if (g_tl_press_win == w) { g_tl_press_win = NULL; g_tl_press_part = 0; }
     if (g_widget_hover_win == w) { g_widget_hover_win = NULL; g_widget_close_hover = false; }
     if (g_widget_close_win == w) { g_widget_close_win = NULL; }
+    if (g_auto_feed_win == w) auto_feed_clear();
     for (int i = 0; i < DESK_TOUCH_MAX; i++) {
         if (g_touch_slots[i].target == w)
             g_touch_slots[i].target = NULL;
@@ -700,6 +702,10 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 if (g_gesture_grabs[i].used && g_gesture_grabs[i].conn == c)
                     g_gesture_grabs[i].used = false;
             }
+            if (g_handoff_active && !gesture_has_grab(g_handoff_kind, 1u))
+                gesture_handoff_cancel(false);
+            if (g_auto_feed_armed && !gesture_has_grab(DESK_GESTURE_APP_FEED, 1u))
+                auto_feed_clear();
         } else if (entering_mobile && prev_mode == DESK_WM_POLICY_DESKTOP) {
             /* Entering Mobile/Pad touch shell: start touch-first so tapping an
              * input box auto-shows the soft keyboard until physical typing occurs. */
@@ -1407,6 +1413,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
             }
             if (g_widget_hover_win == w) { g_widget_hover_win = NULL; g_widget_close_hover = false; }
             if (g_widget_close_win == w) { g_widget_close_win = NULL; }
+    if (g_auto_feed_win == w) auto_feed_clear();
             if (was_panel)
                 refit_windows_to_work_area(false);
             damage_all();
@@ -1744,6 +1751,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
         g_resize_win = NULL;
         g_resize_edges = 0;
         g_wm_button_down = true;
+        g_btn_grab_win = NULL;
         g_dragging = true;
         g_drag_win = w;
         win_extent(w, &g_drag_drawn_rect);
@@ -2011,18 +2019,33 @@ int32_t handle_request(conn_t* c, uint16_t type,
         if (plen < sizeof(desk_req_gesture_grab_t))
             return DESK_ERR_INVAL;
         const desk_req_gesture_grab_t* r = (const desk_req_gesture_grab_t*)p;
-        if (r->kind == 0)
-            return DESK_ERR_INVAL;
         if (!r->enable) {
+            if (r->kind == 0 && r->grab_id == 0)
+                return DESK_ERR_INVAL;
             for (int i = 0; i < DESK_MAX_GESTURE_GRABS; i++) {
-                if (g_gesture_grabs[i].used && g_gesture_grabs[i].conn == c &&
-                        g_gesture_grabs[i].kind == r->kind &&
-                        g_gesture_grabs[i].fingers == r->fingers) {
+                if (!g_gesture_grabs[i].used || g_gesture_grabs[i].conn != c)
+                    continue;
+                bool match = (r->kind != 0)
+                        ? (g_gesture_grabs[i].kind == r->kind &&
+                           g_gesture_grabs[i].fingers == r->fingers)
+                        : (g_gesture_grabs[i].grab_id == r->grab_id);
+                if (match) {
+                    uint32_t old_kind = g_gesture_grabs[i].kind;
                     g_gesture_grabs[i].used = false;
+                    if (g_handoff_active && g_handoff_kind == old_kind &&
+                            !gesture_has_grab(old_kind, 1u)) {
+                        gesture_handoff_cancel(false);
+                    }
+                    if (g_auto_feed_armed && old_kind == DESK_GESTURE_APP_FEED &&
+                            !gesture_has_grab(DESK_GESTURE_APP_FEED, 1u)) {
+                        auto_feed_clear();
+                    }
                 }
             }
             return DESK_OK;
         }
+        if (r->kind == 0)
+            return DESK_ERR_INVAL;
         int free_slot = -1;
         for (int i = 0; i < DESK_MAX_GESTURE_GRABS; i++) {
             if (g_gesture_grabs[i].used) {
@@ -2045,6 +2068,15 @@ int32_t handle_request(conn_t* c, uint16_t type,
         g_gesture_grabs[free_slot].fingers = r->fingers;
         g_gesture_grabs[free_slot].grab_id = r->grab_id;
         return DESK_OK;
+    }
+    case DESK_REQ_GESTURE_HANDOFF: {
+        if (plen < sizeof(desk_req_gesture_handoff_t))
+            return DESK_ERR_INVAL;
+        const desk_req_gesture_handoff_t* r = (const desk_req_gesture_handoff_t*)p;
+        win_t* w = find_win(r->win_id);
+        if (w == NULL || w->conn != c)
+            return DESK_ERR_NOSUCH;
+        return gesture_handoff_begin(w, r->kind, r->start_x, r->start_y);
     }
 
     case DESK_REQ_CLIPBOARD_SET: {
@@ -2329,6 +2361,13 @@ int32_t handle_request(conn_t* c, uint16_t type,
         win_t* w = find_win(r->win_id);
         if (w == NULL || (w->conn != c && !conn_is_shell(c)))
             return DESK_ERR_NOSUCH;
+        if ((r->flags & DESK_TRANSFORM_RESET) == 0u) {
+            /* Interactive shell transform (e.g. App Feed / Mission Control) takes
+             * immediate visual ownership; cancel any deferred Genie/open anim so a
+             * freshly restored SHM commit cannot hijack the live 1:1 drag. */
+            w->pending_genie_in = false;
+            w->pending_open_anim = false;
+        }
         damage_win(w);
         desk_anim_set(&w->anim, r->flags, r->tx, r->ty, r->scale_x, r->scale_y,
                 r->opacity, r->duration_ms, kernel_tic_ms(0));

@@ -3,7 +3,23 @@
   "version": "0.1.0",
   "private": true,
   "description": "EwokOS touch-first mobile shell",
+  "files": [
+    "app/",
+    "service/",
+    "widgets/",
+    "skill/",
+    "bundle.nshb"
+  ],
   "entities": [
+    {
+      "id": "os.service.MobileAppFeed",
+      "type": "service",
+      "name": "Mobile Vertical App Feed Service",
+      "entry": "service/appFeedController.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Douyin-style vertical full-screen app switcher state machine and 1:1 compositor transform orchestrator"
+    },
     {
       "id": "os.widget.StatusBar",
       "type": "widget",
@@ -33,6 +49,13 @@
       "type": "widget",
       "name": "Assistive Button",
       "entry": "widgets/AssistiveButton.tsx"
+    },
+    {
+      "id": "os.widget.AppFeedHud",
+      "type": "widget",
+      "name": "Vertical App Switcher HUD",
+      "entry": "widgets/AppFeedHud.tsx",
+      "dependsOn": ["os.service.MobileAppFeed"]
     },
     {
       "id": "os.app.DesktopMobile",

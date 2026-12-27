@@ -159,6 +159,8 @@ int32_t desk_key_grab(desk_conn_t* c, uint32_t keycode, uint32_t modifiers,
         bool enable, uint32_t grab_id);
 int32_t desk_gesture_grab(desk_conn_t* c, uint32_t kind, uint32_t fingers,
         bool enable, uint32_t grab_id);
+int32_t desk_gesture_handoff(desk_conn_t* c, int32_t win_id, uint32_t kind,
+        int32_t start_x, int32_t start_y);
 
 /* ---- clipboard / drag-and-drop / notification ----------------------------- */
 int32_t desk_clipboard_set(desk_conn_t* c, const char* mime,

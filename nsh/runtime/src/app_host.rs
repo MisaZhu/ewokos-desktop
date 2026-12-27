@@ -1265,22 +1265,18 @@ impl AppInstance {
         0
     }
 
-    fn find_sibling_at(&self, exclude_sid: u32, gx: i32, gy: i32) -> Option<(u32, i32, i32)> {
-        let mut best: Option<(u8, u32, i32, i32)> = None;
+    fn find_panel_sibling_at(&self, exclude_sid: u32, gx: i32, gy: i32) -> Option<(u32, i32, i32)> {
         for (&sid, slot) in &self.slots {
-            if sid == exclude_sid || !slot.shown {
+            if sid == exclude_sid || !slot.shown || slot.role != Role::Panel {
                 continue;
             }
             let lx = gx - slot.conf.x;
             let ly = gy - slot.conf.y;
             if lx >= 0 && ly >= 0 && lx < slot.conf.w && ly < slot.conf.h {
-                let layer = role_layer(slot.role);
-                if best.is_none_or(|(best_layer, _, _, _)| layer > best_layer) {
-                    best = Some((layer, sid, lx, ly));
-                }
+                return Some((sid, lx, ly));
             }
         }
-        best.map(|(_, sid, lx, ly)| (sid, lx, ly))
+        None
     }
 }
 
@@ -1327,9 +1323,10 @@ impl MultiAppRuntime {
                 | conn_flag::CAPTURE
                 | conn_flag::INPUT_INJECT
                 | conn_flag::WANT_TOUCH
+                | conn_flag::GESTURE_HANDOFF
         } else {
             // `deskd` grants CAPTURE only to an app Zygote registered for it.
-            conn_flag::WANT_TOUCH | conn_flag::CAPTURE
+            conn_flag::WANT_TOUCH | conn_flag::CAPTURE | conn_flag::GESTURE_HANDOFF
         };
         let desk = DeskConn::connect_ex("/dev/desk", flags)
             .ok_or_else(|| "failed to connect to /dev/desk".to_string())?;
@@ -3238,6 +3235,7 @@ impl MultiAppRuntime {
                     gesture::TAP => "tap",
                     gesture::DOUBLE_TAP => "double_tap",
                     gesture::LONG_PRESS => "long_press",
+                    gesture::DRAG => "drag",
                     gesture::SWIPE => "swipe",
                     gesture::PINCH => "pinch",
                     gesture::ROTATE => "rotate",
@@ -3245,6 +3243,7 @@ impl MultiAppRuntime {
                     gesture::EDGE_SWIPE_RIGHT => "edge_right",
                     gesture::EDGE_SWIPE_TOP => "edge_top",
                     gesture::EDGE_SWIPE_BOTTOM => "edge_bottom",
+                    gesture::APP_FEED => "app_feed",
                     _ => "unknown",
                 };
                 let phase_name = match ev.u2 {
@@ -3470,13 +3469,15 @@ impl MultiAppRuntime {
                 let (lx, ly) = (ev.i0 - slot.conf.x, ev.i1 - slot.conf.y);
                 let outside = lx < 0 || ly < 0 || lx >= slot.conf.w || ly >= slot.conf.h;
                 let (target_sid, tx, ty) = if outside && slot.grabbed {
-                    match app.find_sibling_at(sid, ev.i0, ev.i1) {
+                    match app.find_panel_sibling_at(sid, ev.i0, ev.i1) {
                         Some(found) => found,
                         None => (sid, lx, ly),
                     }
                 } else {
                     (sid, lx, ly)
                 };
+                let slot_win_id = slot.conf.win_id;
+                let slot_role = slot.role;
                 if let Some(root) = app.surfaces.by_sid(target_sid).map(|s| s.root)
                     && let Ok(mut t) = app.tree.lock()
                 {
@@ -3490,6 +3491,20 @@ impl MultiAppRuntime {
                         0,
                         WireModifiers(ev.u2),
                     );
+                    if let Some(req) = app.input.take_gesture_handoff()
+                        && ev.kind == evt::POINTER_MOTION
+                        && target_sid == sid
+                        && slot_role == Role::Normal
+                        && !app.is_shell
+                        && self.desk.gesture_handoff(
+                            slot_win_id,
+                            gesture::APP_FEED,
+                            req.start_x,
+                            req.start_y,
+                        )
+                    {
+                        app.input.cancel_for_handoff(&mut t, &app.control);
+                    }
                 }
             }
             evt::POINTER_BUTTON => {
@@ -3503,26 +3518,25 @@ impl MultiAppRuntime {
                 if outside && slot.grabbed {
                     if pressed {
                         app.on_blur(&self.desk, sid);
-                    }
-                    if let Some((sib_sid, sx, sy)) = app.find_sibling_at(sid, ev.i0, ev.i1)
-                        && let Some(root) = app.surfaces.by_sid(sib_sid).map(|s| s.root)
-                        && let Ok(mut t) = app.tree.lock()
-                    {
-                        let action = if pressed {
-                            PointerAction::Down
-                        } else {
-                            PointerAction::Up
-                        };
-                        app.input.set_root(root);
-                        app.input.handle_pointer(
-                            &mut t,
-                            &app.control,
-                            action,
-                            sx,
-                            sy,
-                            desk_button_to_wire(ev.u0),
-                            WireModifiers(ev.u2),
-                        );
+                        // Forward outside-popup presses ONLY to sibling panels (e.g. macOS
+                        // MenuBar switching), NEVER to `Role::Desktop` (HomeScreen) or normal
+                        // windows — dismissing a popup must consume the click and never launch
+                        // an app icon underneath.
+                        if let Some((sib_sid, sx, sy)) = app.find_panel_sibling_at(sid, ev.i0, ev.i1)
+                            && let Some(root) = app.surfaces.by_sid(sib_sid).map(|s| s.root)
+                            && let Ok(mut t) = app.tree.lock()
+                        {
+                            app.input.set_root(root);
+                            app.input.handle_pointer(
+                                &mut t,
+                                &app.control,
+                                PointerAction::Down,
+                                sx,
+                                sy,
+                                desk_button_to_wire(ev.u0),
+                                WireModifiers(ev.u2),
+                            );
+                        }
                     }
                     return;
                 }
@@ -3708,7 +3722,15 @@ impl MultiAppRuntime {
                 let Some(slot) = app.slots.get(&sid) else {
                     return;
                 };
+                if !slot.shown && ev.kind != evt::TOUCH_CANCEL {
+                    return;
+                }
                 let (lx, ly) = (ev.i0 - slot.conf.x, ev.i1 - slot.conf.y);
+                let outside = lx < 0 || ly < 0 || lx >= slot.conf.w || ly >= slot.conf.h;
+                if ev.kind == evt::TOUCH_DOWN && outside && slot.grabbed {
+                    app.on_blur(&self.desk, sid);
+                    return;
+                }
                 let action = match ev.kind {
                     evt::TOUCH_DOWN => TouchAction::Down,
                     evt::TOUCH_MOTION => TouchAction::Move,
@@ -3716,6 +3738,8 @@ impl MultiAppRuntime {
                     _ => TouchAction::Cancel,
                 };
                 let pressure = (ev.u0 as f32 / 65535.0).clamp(0.0, 1.0);
+                let slot_win_id = slot.conf.win_id;
+                let slot_role = slot.role;
                 if let Some(root) = app.surfaces.by_sid(sid).map(|s| s.root)
                     && let Ok(mut t) = app.tree.lock()
                 {
@@ -3729,6 +3753,19 @@ impl MultiAppRuntime {
                         ly,
                         pressure,
                     );
+                    if let Some(req) = app.input.take_gesture_handoff()
+                        && ev.kind == evt::TOUCH_MOTION
+                        && slot_role == Role::Normal
+                        && !app.is_shell
+                        && self.desk.gesture_handoff(
+                            slot_win_id,
+                            gesture::APP_FEED,
+                            req.start_x,
+                            req.start_y,
+                        )
+                    {
+                        app.input.cancel_for_handoff(&mut t, &app.control);
+                    }
                 }
             }
             _ => {}
@@ -3868,17 +3905,6 @@ fn load_shared_font() -> (EwokTextEngine, &'static str) {
     }
     klog_line("nsh: warning: system TTF not found, using fallback metrics");
     (EwokTextEngine::new(None), "fallback")
-}
-
-fn role_layer(role: Role) -> u8 {
-    match role {
-        Role::Desktop => 0,
-        Role::Widget => 1,
-        Role::Normal | Role::Dialog => 2,
-        Role::Panel => 3,
-        Role::Popup => 4,
-        Role::Overlay => 5,
-    }
 }
 
 /// Scales a logical length (`pt`) to physical pixels (`px`), snapping to

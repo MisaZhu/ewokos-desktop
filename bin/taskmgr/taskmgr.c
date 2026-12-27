@@ -213,6 +213,8 @@ typedef struct {
     uint32_t sb_until_ms;
 
     int32_t ptr_x, ptr_y;
+    bool press_active;
+    int32_t press_x, press_y;
     bool dirty;
     bool in_flight;
     bool close_req;
@@ -1721,6 +1723,8 @@ static void handle_event(app_t* a, desk_event_t* ev) {
         }
         break;
     case DESK_EVT_POINTER_LEAVE:
+        a->press_active = false;
+        a->dragging_sb = false;
         if (a->hover_row != -1 || a->sb_hover) {
             a->hover_row = -1;
             a->sb_hover = false;
@@ -1735,11 +1739,29 @@ static void handle_event(app_t* a, desk_event_t* ev) {
             a->ptr_x = lx;
             a->ptr_y = ly;
             if (ev->u.pointer_button.buttons & DESK_BTN_LEFT) {
-                handle_click(a, lx, ly);
-            } else if (a->dragging_sb) {
-                a->dragging_sb = false;
-                a->sb_until_ms = now_ms() + 1200u;
-                a->dirty = true;
+                if (a->max_scroll_y > 0 && a->rc_sb_thumb.h > 0 && pt_in(&a->rc_scrollbar, lx, ly)) {
+                    handle_click(a, lx, ly);
+                    a->press_active = false;
+                } else {
+                    a->press_active = true;
+                    a->press_x = lx;
+                    a->press_y = ly;
+                }
+            } else {
+                if (a->dragging_sb) {
+                    a->dragging_sb = false;
+                    a->sb_until_ms = now_ms() + 1200u;
+                    a->dirty = true;
+                } else if (a->press_active) {
+                    int32_t slop = tm_scale_px(a, 24);
+                    int32_t dx = lx - a->press_x;
+                    int32_t dy = ly - a->press_y;
+                    if (dx < 0) dx = -dx;
+                    if (dy < 0) dy = -dy;
+                    if (dx <= slop && dy <= slop)
+                        handle_click(a, lx, ly);
+                }
+                a->press_active = false;
             }
         }
         break;

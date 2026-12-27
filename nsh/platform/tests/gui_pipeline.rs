@@ -4785,3 +4785,607 @@ fn entity_state_and_control_operates_hello_and_embedded_weather() {
     assert_eq!(stale["ok"], false);
     assert_eq!(stale["error"], "stale_state");
 }
+
+#[test]
+fn settings_about_and_general_right_text_never_clips_and_keeps_breathing_room() {
+    use nsh_engine::HostChannel;
+    use serde_json::json;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../apps/settings/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/app/App.tsx");
+
+    let pi_hardware = json!({
+        "ok": true,
+        "arch": "aarch64",
+        "machine": "raspix",
+        "pageSizeKb": 4,
+        "board": {
+            "model": "Raspberry Pi Zero 2 W Rev 1.0",
+            "revisionHex": "902120",
+            "soc": "Broadcom BCM2710A1",
+            "tempC": 47.6,
+            "tempMaxC": 85.0,
+            "coreVoltageV": 1.25,
+            "sdramVoltageV": 1.20,
+            "gpuMemBytes": 48 * 1024 * 1024,
+            "serial": "00000000a1b2c3d4",
+            "manufacturer": "Sony UK",
+            "firmwareRevisionHex": "0x65a3c120",
+            "clocksMHz": { "arm": 1000, "core": 250, "sdram": 400, "emmc": 200, "v3d": 300, "h264": 250 }
+        },
+        "cpu": { "cores": 4, "coreBusy": [12, 8, 15, 6], "uptimeSec": 142, "taskCount": 58, "procCount": 31 },
+        "mem": {
+            "phyTotal": 512 * 1024 * 1024,
+            "managed": 448 * 1024 * 1024,
+            "firmware": 48 * 1024 * 1024,
+            "used": 64 * 1024 * 1024,
+            "free": 384 * 1024 * 1024,
+            "shm": 22 * 1024 * 1024,
+            "dmaUsed": 14 * 1024 * 1024
+        },
+        "devices": {
+            "desk": { "present": true, "path": "/dev/desk", "driver": "/drivers/deskd" },
+            "disp0": { "present": true, "path": "/dev/disp0", "driver": "/drivers/raspix/fbdisplayd" },
+            "audio": { "present": true, "path": "/dev/audio", "driver": "/drivers/audiod" },
+            "sound0": { "present": true, "path": "/dev/sound0", "driver": "/drivers/raspix/hdmi_soundd" },
+            "net0": { "present": true, "path": "/dev/net0", "driver": "/drivers/netd" },
+            "wl0": { "present": true, "path": "/dev/wl0", "driver": "/drivers/raspix/wland" },
+            "bt0": { "present": true, "path": "/dev/bt0", "driver": "/drivers/raspix/btd" },
+            "keyb0": { "present": true, "path": "/dev/keyb0", "driver": "/drivers/raspix/hid_keybd" },
+            "mouse0": { "present": true, "path": "/dev/mouse0", "driver": "/drivers/raspix/hid_moused" }
+        },
+        "runtime": { "zygoteActive": true },
+        "audio": { "volume": 80 }
+    });
+
+    // Test both Raspberry Pi Zero 2 W wide desktop (800x480) and compact mobile (360x640).
+    for (label, vw, vh, min_right_inset) in [
+        ("pi-zero2w-800x480", 800.0_f32, 480.0_f32, 36),
+        ("compact-360x640", 360.0_f32, 640.0_f32, 24),
+    ] {
+        let viewport = Size::new(Points(vw), Points(vh));
+        let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+        let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+        let text_engine = EwokTextEngine::new(None);
+
+        let host = HostChannel::new();
+        let hw_cl = pi_hardware.clone();
+        host.handle("ewok.sys.hardware", move |call| call.resolve(hw_cl.clone()));
+        host.handle("ewok.display.info", move |call| {
+            call.resolve(json!({ "width": vw as u32, "height": vh as u32, "physicalWidth": vw as u32, "physicalHeight": vh as u32, "scale": 1.0, "rotation": 0 }));
+        });
+        host.handle("ewok.gpu.info", |call| {
+            call.resolve(json!({ "g2dAvailable": true, "deskVersion": "1.3", "fps": 60 }));
+        });
+        host.handle("ewok.audio.info", |call| {
+            call.resolve(json!({ "available": true, "volume": 80, "hwAvailable": true, "mixerAvailable": true }));
+        });
+        host.handle("ewok.net.info", |call| {
+            call.resolve(json!({ "available": true, "connected": true, "ip": "192.168.1.105", "netmask": "255.255.255.0", "gateway": "192.168.1.1", "mac": "b8:27:eb:12:34:56", "interface": "/dev/net0", "linkDev": "/dev/wl0" }));
+        });
+        host.handle("ewok.wifi.state", |call| {
+            call.resolve(json!({ "available": true, "connected": true, "ssid": "EwokLab-5G", "auth": "WPA2-PSK", "cipher": "CCMP", "channel": 6, "rssi": -54, "mac": "b8:27:eb:12:34:56" }));
+        });
+        host.handle("ewok.bt.state", |call| {
+            call.resolve(json!({ "available": true, "powered": true, "ready": true, "leSupported": true }));
+        });
+        host.handle("ewok.bt.devices", |call| call.resolve(json!({ "devices": [] })));
+        host.handle("ewok.session.info", |call| {
+            call.resolve(json!({ "mode": "desktop", "shell": "/apps/desktop" }));
+        });
+        host.handle("ewok.fs.read", |call| call.resolve(json!({ "ok": false })));
+        host.handle("ewok.fs.write", |call| call.resolve(json!({ "ok": true })));
+        host.handle("ewok.window.selfId", |call| call.resolve(json!({ "winId": 11 })));
+        host.handle("ewok.window.setBackdrop", |call| call.resolve(json!({ "ok": true })));
+        host.handle("ewok.settings.broadcast", |call| call.resolve(json!({ "ok": true })));
+
+        let mut caps = nsh_core::access::Capabilities::all();
+        caps.host = vec!["ewok.*".into()];
+        let policy = nsh_engine::Policy {
+            harden: false,
+            declared: Some(caps),
+            granted: None,
+        };
+
+        let mut cfg = EngineConfig::new(App::Js(Bundle::source(built.clone()).with_policy(policy)));
+        cfg.viewport = viewport;
+        cfg.environment = ewokos_environment(vw as u32, vh as u32, ColorScheme::Dark);
+        cfg.header_heights = NO_NATIVE_HEADER;
+        cfg.ui_sets = vec![nsh_base::registry()];
+        cfg.cache = CacheOptions::off();
+        cfg.host = host.clone();
+
+        let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start settings");
+        let control = engine.control();
+        let root = {
+            let t = tree.lock().unwrap();
+            t.window_roots.iter().next().copied().unwrap_or(ROOT_ID)
+        };
+        control.set_root_size(root, viewport, EdgeInsets::default());
+        for _ in 0..8 {
+            settle(&tree, &control, &mut engine);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+
+        let mut src_images = SourceImageCache::default();
+        let mut img_table = ImageTable::new();
+        let mut input = InputController::new();
+        input.set_root(root);
+
+        // Open About section (in compact mode, scroll root list down to About first).
+        if vw < 680.0 {
+            let root_scroll = {
+                let t = tree.lock().unwrap();
+                t.nodes.iter().find_map(|(&id, n)| {
+                    if n.kind == nsh_core::ViewKind::Scroll && !n.scroll.horizontal { Some(id) } else { None }
+                }).expect("compact root scroll")
+            };
+            {
+                let mut t = tree.lock().unwrap();
+                if let Some(n) = t.nodes.get_mut(&root_scroll) {
+                    n.scroll.offset.y = Points(400.0);
+                    control.scroll(root_scroll, n.scroll.offset, n.scroll.applied);
+                }
+            }
+            for _ in 0..4 {
+                settle(&tree, &control, &mut engine);
+            }
+        }
+        let frame_nav = {
+            let t = tree.lock().unwrap();
+            paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+        };
+        let (ax, ay) = find_text_xy(&frame_nav, "About").expect("About item");
+        {
+            let mut t = tree.lock().unwrap();
+            input.handle_pointer(&mut t, &control, PointerAction::Down, ax + 6, ay + 6, 1, WireModifiers::default());
+            input.handle_pointer(&mut t, &control, PointerAction::Up, ax + 6, ay + 6, 1, WireModifiers::default());
+        }
+        for _ in 0..12 {
+            settle(&tree, &control, &mut engine);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let frame_about = {
+            let t = tree.lock().unwrap();
+            paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+        };
+        let max_allowed_right = vw as i32 - min_right_inset;
+        let mut checked_about_rows = 0usize;
+        for op in &frame_about.ops {
+            if let DrawCmd::Text { x, w, text, .. } = op {
+                let s = text.as_ref();
+                if s.contains("ARM 1000")
+                    || s.contains("BCM2710A1")
+                    || s.contains("Raspberry Pi Zero 2 W")
+                    || s.contains("512 MB")
+                    || s.contains("47.6")
+                {
+                    checked_about_rows += 1;
+                    assert!(
+                        *x + *w <= max_allowed_right,
+                        "{label}: About text {s:?} overflows or lacks right breathing room (right={}, max={max_allowed_right}, vw={vw})",
+                        *x + *w
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_about_rows >= 3,
+            "{label}: expected to inspect >= 3 Pi Zero 2 W About text ops, found {checked_about_rows}; texts={:?}",
+            all_texts(&frame_about)
+        );
+    }
+}
+
+#[test]
+fn desktop_mobile_vertical_feed_switches_apps_like_douyin() {
+    use nsh_engine::HostChannel;
+    use serde_json::json;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
+
+    let viewport = Size::new(Points(420.0), Points(844.0));
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+    let text_engine = EwokTextEngine::new(None);
+
+    let activated: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+    let activated_cl = activated.clone();
+    let raised: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+    let raised_cl = raised.clone();
+    let transforms: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let transforms_cl = transforms.clone();
+    let grabs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let grabs_cl = grabs.clone();
+    let ungrabs: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let ungrabs_cl = ungrabs.clone();
+    let next_grab_id = Arc::new(std::sync::atomic::AtomicU64::new(10));
+    let next_grab_id_cl = next_grab_id.clone();
+
+    let initial_wins = json!([
+        { "id": 10, "title": "Music", "app": "music", "state": "maximized", "focused": true, "mapped": true }
+    ]);
+
+    let host = HostChannel::new();
+    host.handle("ewok.wm.setPolicy", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.display.info", |call| {
+        call.resolve(json!({
+            "width": 420, "height": 844, "scale": 2.0, "rotation": 0,
+            "shape": "rect", "radius": 0,
+            "safe": { "x": 0, "y": 0, "width": 420, "height": 844 }
+        }));
+    });
+    host.handle("ewok.display.setInsets", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.gesture.grab", move |call| {
+        let kind = call
+            .data()
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        grabs_cl.lock().unwrap().push(kind);
+        let id = next_grab_id_cl.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        call.resolve(json!({ "ok": true, "grabId": id }));
+    });
+    host.handle("ewok.gesture.ungrab", move |call| {
+        if let Some(id) = call.data().get("grabId").and_then(|v| v.as_u64()) {
+            ungrabs_cl.lock().unwrap().push(id);
+        }
+        call.resolve(json!({ "ok": true }));
+    });
+    let init_w = initial_wins.clone();
+    host.handle("ewok.wm.subscribe", move |call| {
+        call.resolve(json!({ "windows": init_w.clone() }));
+    });
+    host.handle("ewok.wm.activate", move |call| {
+        if let Some(id) = call.data().get("id").and_then(|v| v.as_i64()) {
+            activated_cl.lock().unwrap().push(id);
+        }
+        call.resolve(json!(null));
+    });
+    host.handle("ewok.wm.raise", move |call| {
+        if let Some(id) = call.data().get("id").and_then(|v| v.as_i64()) {
+            raised_cl.lock().unwrap().push(id);
+        }
+        call.resolve(json!(null));
+    });
+    host.handle("ewok.wm.restore", |call| call.resolve(json!(null)));
+    host.handle("ewok.wm.minimize", |call| call.resolve(json!(null)));
+    host.handle("ewok.window.setTransform", move |call| {
+        transforms_cl.lock().unwrap().push(call.data().clone());
+        call.resolve(json!({ "ok": true }));
+    });
+    host.handle("ewok.window.background", |call| call.resolve(serde_json::Value::Null));
+    host.handle("ewok.fs.read", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.apps.list", |call| {
+        call.resolve(json!({
+            "ok": true,
+            "apps": [
+                { "id": "os.app.Music", "shortId": "music", "name": "Music", "role": "app", "path": "/apps/music", "icon": "music", "category": "media", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 10, "pinned": true, "accent": "#f43f5e", "native": false },
+                { "id": "os.app.Finder", "shortId": "finder", "name": "Finder", "role": "app", "path": "/apps/finder", "icon": "finder", "category": "utilities", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 20, "pinned": true, "accent": "#2563eb", "native": false },
+                { "id": "os.app.Settings", "shortId": "settings", "name": "Settings", "role": "app", "path": "/apps/settings", "icon": "settings", "category": "system", "formFactors": ["mobile"], "orientation": "any", "launchMode": "singleInstance", "dockOrder": 30, "pinned": true, "accent": "#64748b", "native": false }
+            ]
+        }));
+    });
+
+    let mut caps = nsh_core::access::Capabilities::all();
+    caps.windows.get_or_insert_with(Default::default).overlay = true;
+    caps.host = vec!["ewok.*".into()];
+    let policy = nsh_engine::Policy {
+        harden: false,
+        declared: Some(caps),
+        granted: None,
+    };
+
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built).with_policy(policy)));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(420, 844, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host.clone();
+    let mut engine = LocalEngine::start(cfg, text_engine, sink).expect("start desktop-mobile");
+    let control = engine.control();
+
+    let _ = host.send(
+        "ewok.connected",
+        json!({
+            "display": {
+                "width": 420, "height": 844, "scale": 2.0, "rotation": 0,
+                "shape": "rect", "radius": 0,
+                "safe": { "x": 0, "y": 0, "width": 420, "height": 844 }
+            }
+        }),
+    );
+
+    let take_cmds = |tree: &Arc<Mutex<ViewTree>>| {
+        let mut t = tree.lock().unwrap();
+        std::mem::take(&mut t.window_commands)
+    };
+
+    let mut rail_ever_opened = false;
+    let mut statusbar_root: Option<nsh_core::NodeId> = None;
+    for _ in 0..8 {
+        settle(&tree, &control, &mut engine);
+        for (root, cmd) in take_cmds(&tree) {
+            if let nsh_core::desktop::DesktopCommand::OpenWindow(o) = cmd {
+                if o.options.id == "mobile-feed-rail" {
+                    rail_ever_opened = true;
+                } else if o.options.id == "mobile-statusbar" {
+                    statusbar_root = Some(root);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 1. Zero-occlusion invariant: mobile-feed-rail must NEVER exist, and `app_feed`
+    //    must NOT be grabbed while fewer than 2 apps are open.
+    assert!(!rail_ever_opened, "mobile-feed-rail must not exist (zero app occlusion)");
+    assert!(
+        !grabs.lock().unwrap().iter().any(|k| k == "app_feed"),
+        "app_feed gesture must not be grabbed with < 2 apps open"
+    );
+
+    // 2. Push 3 running apps: shell dynamically grabs `app_feed`, still opening ZERO floating rail!
+    let _ = host.send(
+        "ewok.wm.windows",
+        json!({
+            "windows": [
+                { "id": 10, "title": "Music", "app": "music", "state": "maximized", "focused": true, "mapped": true },
+                { "id": 11, "title": "Finder", "app": "finder", "state": "maximized", "focused": false, "mapped": true },
+                { "id": 12, "title": "Settings", "app": "settings", "state": "maximized", "focused": false, "mapped": true }
+            ]
+        }),
+    );
+    for _ in 0..10 {
+        settle(&tree, &control, &mut engine);
+        for (root, cmd) in take_cmds(&tree) {
+            if let nsh_core::desktop::DesktopCommand::OpenWindow(o) = cmd {
+                if o.options.id == "mobile-feed-rail" {
+                    rail_ever_opened = true;
+                } else if o.options.id == "mobile-statusbar" {
+                    statusbar_root = Some(root);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!rail_ever_opened, "mobile-feed-rail must never open even with >= 2 apps");
+    assert!(
+        grabs.lock().unwrap().iter().any(|k| k == "app_feed"),
+        "shell must dynamically grab `app_feed` when >= 2 apps are running"
+    );
+
+    // 3. Nested-scroll boundary handoff (`app_feed` begin -> update -> end) dragging UP past 20%:
+    //    must stage neighbor 11 via wm.raise, emit pure 1:1 zero-scale transforms, show transient
+    //    mobile-feed-hud, and commit wm.activate(11) on release.
+    let mut hud_opened = false;
+    let _ = host.send(
+        "ewok.gesture",
+        json!({ "kind": "app_feed", "phase": "begin", "x": 210, "y": 500, "dx": 0, "dy": -22 }),
+    );
+    for y in [440, 350, 260] {
+        let _ = host.send(
+            "ewok.gesture",
+            json!({ "kind": "app_feed", "phase": "update", "x": 210, "y": y, "dx": 0, "dy": y - 522 }),
+        );
+        settle(&tree, &control, &mut engine);
+        for (_, cmd) in take_cmds(&tree) {
+            if matches!(cmd, nsh_core::desktop::DesktopCommand::OpenWindow(o) if o.options.id == "mobile-feed-hud") {
+                hud_opened = true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = host.send(
+        "ewok.gesture",
+        json!({ "kind": "app_feed", "phase": "end", "x": 210, "y": 260, "dx": 0, "dy": -262 }),
+    );
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+        for (_, cmd) in take_cmds(&tree) {
+            if matches!(cmd, nsh_core::desktop::DesktopCommand::OpenWindow(o) if o.options.id == "mobile-feed-hud") {
+                hud_opened = true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert!(hud_opened, "app_feed handoff drag must show transient mobile-feed-hud");
+    {
+        let r = raised.lock().unwrap();
+        assert!(r.contains(&11), "expected neighbor 11 to be staged via wm.raise; got {r:?}");
+    }
+    {
+        let acts = activated.lock().unwrap();
+        assert_eq!(acts.last().copied(), Some(11), "upward handoff drag must activate next app 11; got {acts:?}");
+    }
+    {
+        let xforms = transforms.lock().unwrap();
+        assert!(
+            xforms.iter().any(|x| x["winId"] == 10 && x["ty"].as_f64().unwrap_or(0.0) < 0.0 && x["scaleX"] == 1.0 && x["scaleY"] == 1.0),
+            "outgoing app 10 must slide upward with 1:1 zero-scale transform; got {xforms:?}"
+        );
+        assert!(
+            xforms.iter().any(|x| x["winId"] == 11 && x["ty"] == 0 && x["ease"] == "out"),
+            "incoming app 11 must ease smoothly to ty=0 on commit; got {xforms:?}"
+        );
+    }
+
+    // 4. Simulate MRU reorder ([11, 10, 12]) and test discrete Alt+Wheel (`app_feed` discrete)
+    //    plus StatusBar wheel: stable feed order MUST advance 11 -> 12 -> 10 without ping-ponging!
+    let _ = host.send(
+        "ewok.wm.windows",
+        json!({
+            "windows": [
+                { "id": 11, "title": "Finder", "app": "finder", "state": "maximized", "focused": true, "mapped": true },
+                { "id": 10, "title": "Music", "app": "music", "state": "maximized", "focused": false, "mapped": true },
+                { "id": 12, "title": "Settings", "app": "settings", "state": "maximized", "focused": false, "mapped": true }
+            ]
+        }),
+    );
+    for _ in 0..4 {
+        settle(&tree, &control, &mut engine);
+    }
+    let _ = host.send(
+        "ewok.gesture",
+        json!({ "kind": "app_feed", "phase": "discrete", "x": 200, "y": 400, "dx": 0, "dy": -120 }),
+    );
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let acts_s4 = activated.lock().unwrap().clone();
+    assert_eq!(
+        acts_s4.last().copied(),
+        Some(12),
+        "stable feed order must advance 11 -> 12 despite MRU reorder; acts={acts_s4:?}"
+    );
+
+    // Push MRU [12, 11, 10] and scroll wheel over existing StatusBar -> loops smoothly 12 -> 10!
+    let _ = host.send(
+        "ewok.wm.windows",
+        json!({
+            "windows": [
+                { "id": 12, "title": "Settings", "app": "settings", "state": "maximized", "focused": true, "mapped": true },
+                { "id": 11, "title": "Finder", "app": "finder", "state": "maximized", "focused": false, "mapped": true },
+                { "id": 10, "title": "Music", "app": "music", "state": "maximized", "focused": false, "mapped": true }
+            ]
+        }),
+    );
+    for _ in 0..4 {
+        settle(&tree, &control, &mut engine);
+    }
+    if let Some(sb_root) = statusbar_root {
+        control.set_root_size(sb_root, Size::new(Points(420.0), Points(34.0)), EdgeInsets::default());
+        for _ in 0..3 {
+            settle(&tree, &control, &mut engine);
+        }
+        let mut sb_input = InputController::new();
+        sb_input.set_root(sb_root);
+        let mut t = tree.lock().unwrap();
+        sb_input.handle_wheel(&mut t, &control, 120, 16, 0, 36, WireModifiers::default());
+    }
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+    }
+    let acts_s4b = activated.lock().unwrap().clone();
+    assert_eq!(
+        acts_s4b.last().copied(),
+        Some(10),
+        "looping feed via StatusBar wheel must wrap 12 -> 10; acts={acts_s4b:?}"
+    );
+
+    // 5. Short slow `app_feed` drag below threshold must spring back WITHOUT activating another app.
+    let _ = host.send(
+        "ewok.wm.windows",
+        json!({
+            "windows": [
+                { "id": 10, "title": "Music", "app": "music", "state": "maximized", "focused": true, "mapped": true },
+                { "id": 11, "title": "Finder", "app": "finder", "state": "maximized", "focused": false, "mapped": true },
+                { "id": 12, "title": "Settings", "app": "settings", "state": "maximized", "focused": false, "mapped": true }
+            ]
+        }),
+    );
+    for _ in 0..4 {
+        settle(&tree, &control, &mut engine);
+    }
+    let act_count_before = activated.lock().unwrap().len();
+    transforms.lock().unwrap().clear();
+    let _ = host.send("ewok.gesture", json!({ "kind": "app_feed", "phase": "begin", "x": 210, "y": 400, "dx": 0, "dy": -16 }));
+    let _ = host.send("ewok.gesture", json!({ "kind": "app_feed", "phase": "update", "x": 210, "y": 382, "dx": 0, "dy": -34 }));
+    for _ in 0..4 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    let _ = host.send("ewok.gesture", json!({ "kind": "app_feed", "phase": "end", "x": 210, "y": 382, "dx": 0, "dy": -34 }));
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+    }
+    assert_eq!(
+        activated.lock().unwrap().len(),
+        act_count_before,
+        "short slow drag below commit threshold must NOT switch apps"
+    );
+    let xforms_s5 = transforms.lock().unwrap().clone();
+    assert!(
+        xforms_s5.iter().any(|x| x["winId"] == 10 && x["ty"] == 0 && x["ease"] == "spring"),
+        "cancelled drag must spring anchor window 10 back to ty=0; got {xforms_s5:?}"
+    );
+
+    // 6. Dropping back to 1 window must dynamically ungrab `app_feed`.
+    let _ = host.send(
+        "ewok.wm.windows",
+        json!({
+            "windows": [
+                { "id": 10, "title": "Music", "app": "music", "state": "maximized", "focused": true, "mapped": true }
+            ]
+        }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !ungrabs.lock().unwrap().is_empty(),
+        "shell must release `app_feed` grab when fewer than 2 apps remain open"
+    );
+
+    // Re-open 3 windows for top-left edge_top pull-down test.
+    let _ = host.send(
+        "ewok.wm.windows",
+        json!({
+            "windows": [
+                { "id": 10, "title": "Music", "app": "music", "state": "maximized", "focused": true, "mapped": true },
+                { "id": 11, "title": "Finder", "app": "finder", "state": "maximized", "focused": false, "mapped": true },
+                { "id": 12, "title": "Settings", "app": "settings", "state": "maximized", "focused": false, "mapped": true }
+            ]
+        }),
+    );
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+    }
+
+    // 7. Top-left edge_top pull-down must switch to previous app (10 -> 12) and NOT open ControlShade.
+    let mut shade_opened = false;
+    let _ = take_cmds(&tree);
+    let _ = host.send("ewok.gesture", json!({ "kind": "edge_top", "phase": "begin", "x": 80, "y": 40, "dx": 0, "dy": 40 }));
+    for _ in 0..3 {
+        settle(&tree, &control, &mut engine);
+        for (_, cmd) in take_cmds(&tree) {
+            if matches!(cmd, nsh_core::desktop::DesktopCommand::OpenWindow(o) if o.options.id == "mobile-shade") {
+                shade_opened = true;
+            }
+        }
+    }
+    let _ = host.send("ewok.gesture", json!({ "kind": "edge_top", "phase": "update", "x": 80, "y": 280, "dx": 0, "dy": 280 }));
+    for _ in 0..3 {
+        settle(&tree, &control, &mut engine);
+        for (_, cmd) in take_cmds(&tree) {
+            if matches!(cmd, nsh_core::desktop::DesktopCommand::OpenWindow(o) if o.options.id == "mobile-shade") {
+                shade_opened = true;
+            }
+        }
+    }
+    let _ = host.send("ewok.gesture", json!({ "kind": "edge_top", "phase": "end", "x": 80, "y": 280, "dx": 0, "dy": 280 }));
+    for _ in 0..5 {
+        settle(&tree, &control, &mut engine);
+        for (_, cmd) in take_cmds(&tree) {
+            if matches!(cmd, nsh_core::desktop::DesktopCommand::OpenWindow(o) if o.options.id == "mobile-shade") {
+                shade_opened = true;
+            }
+        }
+    }
+    assert!(!shade_opened, "top-left edge_top pull-down must NOT open mobile-shade");
+    let acts_s6 = activated.lock().unwrap().clone();
+    assert_eq!(
+        acts_s6.last().copied(),
+        Some(12),
+        "top-left edge_top pull-down must switch to previous app 12; acts={acts_s6:?}"
+    );
+}

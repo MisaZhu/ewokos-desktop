@@ -76,6 +76,8 @@ uint32_t desk_perm_grant_hello_flags(bool is_privileged, uint32_t req_flags) {
     uint32_t granted = 0u;
     if ((req_flags & DESK_CONN_FLAG_WANT_TOUCH) != 0u)
         granted |= DESK_CONN_FLAG_WANT_TOUCH;
+    if ((req_flags & DESK_CONN_FLAG_GESTURE_HANDOFF) != 0u)
+        granted |= DESK_CONN_FLAG_GESTURE_HANDOFF;
     if (!is_privileged)
         return granted;
     if ((req_flags & DESK_CONN_FLAG_SHELL) != 0u)
@@ -596,4 +598,27 @@ uint32_t desk_gesture_rec_tick(desk_gesture_rec_t* r,
         return n;
     }
     return 0u;
+}
+
+desk_auto_feed_decision_t desk_auto_feed_eval(
+        int32_t dx, int32_t dy, uint32_t scale_milli) {
+    int32_t trig_px  = desk_pt_to_px(16, scale_milli);
+    int32_t horiz_px = desk_pt_to_px(12, scale_milli);
+    int32_t adx = iabs32(dx);
+    int32_t ady = iabs32(dy);
+    /* Clearly horizontal or shallow diagonal drag -> preserve for app (sliders, text selection). */
+    if (adx >= horiz_px && adx * 10 >= ady * 8)
+        return DESK_AUTO_FEED_DISARM;
+    /* Clearly vertical drag above tap slop -> hand off to Shell APP_FEED. */
+    if (ady >= trig_px && ady * 10 >= adx * 14)
+        return DESK_AUTO_FEED_TRIGGER;
+    return DESK_AUTO_FEED_PENDING;
+}
+
+bool desk_auto_feed_in_edge_zone(
+        int32_t y, int32_t disp_h, uint32_t scale_milli) {
+    if (disp_h <= 0)
+        return false;
+    int32_t edge_px = desk_pt_to_px(20, scale_milli);
+    return (y <= edge_px) || (y >= disp_h - edge_px);
 }

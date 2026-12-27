@@ -150,6 +150,21 @@ void xbridge_handle_desk_event(xbridge_t* b, const desk_event_t* ev) {
         break;
     }
 
+    case DESK_EVT_POINTER_LEAVE: {
+        xbridge_win_t* w = xbridge_find_by_desk_win(b, ev->u.win_simple.win_id);
+        if (w != NULL && w->xinfo != NULL && w->btn_down) {
+            int32_t fx = w->down_x;
+            int32_t fy = w->down_y;
+            int32_t xbtn = desk_btn_to_x(w->down_btn);
+            w->btn_down = false;
+            w->dragged = false;
+            /* Release pressed state without emitting MOUSE_STATE_CLICK (e.g.
+             * after compositor gesture handoff takes over the drag). */
+            push_mouse(b, w, MOUSE_STATE_UP, xbtn, b->ptr_x, b->ptr_y, fx, fy);
+        }
+        break;
+    }
+
     case DESK_EVT_POINTER_MOTION: {
         b->ptr_x = ev->u.pointer_motion.x;
         b->ptr_y = ev->u.pointer_motion.y;

@@ -154,6 +154,7 @@ export function AssistiveButton(props: AssistiveButtonProps) {
   let tapTimer: ReturnType<typeof setTimeout> | null = null;
   let holdFired = false;
   let dragStarted = false;
+  let menuWasOpenOnDown = false;
   let pressStart: { x: number; y: number } | null = null;
   let lastTapMs = 0;
 
@@ -177,6 +178,7 @@ export function AssistiveButton(props: AssistiveButtonProps) {
     pressing.set(false);
     holdFired = false;
     dragStarted = false;
+    menuWasOpenOnDown = false;
     pressStart = null;
   };
 
@@ -192,6 +194,18 @@ export function AssistiveButton(props: AssistiveButtonProps) {
     }
   });
 
+  // Whenever the popup menu closes (via action, blur, or toggle), clear any stale
+  // tap timer and double-tap timestamp so the next tap starts from a clean slate.
+  let prevMenuOpen = props.menuOpen();
+  effect(() => {
+    const open = props.menuOpen();
+    if (prevMenuOpen && !open) {
+      clearTap();
+      lastTapMs = 0;
+    }
+    prevMenuOpen = open;
+  });
+
   const bounds = () => computeAssistiveButtonBounds(props.width(), props.height(), props.anchor());
   const size = () => bounds().width;
   const active = () => hovered() || pressing() || props.menuOpen();
@@ -202,6 +216,7 @@ export function AssistiveButton(props: AssistiveButtonProps) {
     clearHold();
     clearTap();
     lastTapMs = 0;
+    menuWasOpenOnDown = false;
     pressStart = null;
     if (props.menuOpen()) {
       props.onCloseMenu();
@@ -217,6 +232,7 @@ export function AssistiveButton(props: AssistiveButtonProps) {
     pressing.set(true);
     holdFired = false;
     dragStarted = false;
+    menuWasOpenOnDown = props.menuOpen();
     pressStart = readEventPoint(ev);
     clearHold();
     holdTimer = setTimeout(() => {
@@ -248,12 +264,21 @@ export function AssistiveButton(props: AssistiveButtonProps) {
     clearHold();
     pressing.set(false);
     pressStart = null;
+    const hadMenuOpen = menuWasOpenOnDown || props.menuOpen();
+    menuWasOpenOnDown = false;
     if (dragStarted) {
       dragStarted = false;
       return;
     }
     if (holdFired) {
       holdFired = false;
+      return;
+    }
+    // Always close cleanly if the menu was open when tapped (never trigger double-tap Recents).
+    if (hadMenuOpen) {
+      lastTapMs = 0;
+      clearTap();
+      props.onCloseMenu();
       return;
     }
     const now = Date.now();
@@ -265,15 +290,11 @@ export function AssistiveButton(props: AssistiveButtonProps) {
     }
     lastTapMs = now;
     clearTap();
-    // Toggle immediately when closing; short delay only if waiting for possible double-tap.
-    if (props.menuOpen()) {
+    // Short delay only when opening so a double-tap can open Recents smoothly.
+    tapTimer = setTimeout(() => {
+      tapTimer = null;
       props.onToggleMenu();
-    } else {
-      tapTimer = setTimeout(() => {
-        tapTimer = null;
-        props.onToggleMenu();
-      }, 170);
-    }
+    }, 170);
   };
 
   const onTouch = (ev?: PointerCoordsEvent) => {
@@ -377,7 +398,7 @@ export interface AssistiveMenuProps {
   width: () => number;
   height: () => number;
   anchor: () => AssistiveAnchor;
-  onClose: () => void;
+  onClose: (byDismiss?: boolean) => void;
   onGoHome: () => void;
   onOpenRecents: () => void;
   onOpenShade: () => void;
@@ -389,12 +410,14 @@ export function AssistiveMenu(props: AssistiveMenuProps) {
   const bounds = () => computeAssistiveMenuBounds(props.width(), props.height(), props.anchor());
   const panelBg = () => (isLight() ? "rgba(248,250,252,0.92)" : "rgba(20,24,34,0.88)");
   const tileBg = () => (isLight() ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.10)");
+  const tileHoverBg = () => (isLight() ? "rgba(15,23,42,0.15)" : "rgba(255,255,255,0.18)");
+  const tileActiveBg = () => (isLight() ? "rgba(15,23,42,0.22)" : "rgba(255,255,255,0.26)");
   const borderCol = () => (isLight() ? "rgba(15,23,42,0.14)" : "rgba(255,255,255,0.16)");
   const fg = () => (isLight() ? "#0f172a" : "#f8fafc");
   const glyphs = () => (isLight() ? GLYPHS_DARK : GLYPHS_LIGHT);
 
   const runAction = (fn: () => void) => {
-    props.onClose();
+    props.onClose(false);
     fn();
   };
 
@@ -403,6 +426,8 @@ export function AssistiveMenu(props: AssistiveMenuProps) {
       accessible={true}
       role="button"
       accessibilityLabel={label}
+      hoverStyle={{ backgroundColor: tileHoverBg() }}
+      activeStyle={{ backgroundColor: tileActiveBg() }}
       style={{
         flex: 1,
         height: 86,
@@ -441,13 +466,13 @@ export function AssistiveMenu(props: AssistiveMenuProps) {
       defaultPosition={{ x: bounds().x, y: bounds().y }}
       defaultSize={{ width: bounds().width, height: bounds().height }}
       transparent
-      focusable={true}
+      focusable={false}
       movable={false}
       resizable={false}
       taskbar={false}
       closable={false}
       onOpenChange={({ open }: { open: boolean }) => {
-        if (!open) props.onClose();
+        if (!open) props.onClose(true);
       }}
     >
       <If when={props.open()}>

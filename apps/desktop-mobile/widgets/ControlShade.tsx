@@ -26,7 +26,7 @@ export interface ControlShadeProps {
   height?: () => number;
   keyboardOpen?: () => boolean;
   onToggleKeyboard?: () => void;
-  onClose: () => void;
+  onClose: (byDismiss?: boolean) => void;
   onLaunchApp: (app: AppEntry) => void;
 }
 
@@ -610,13 +610,13 @@ export function ControlShade(props: ControlShadeProps) {
       defaultPosition={{ x: bounds().x, y: bounds().y }}
       defaultSize={{ width: bounds().width, height: bounds().height }}
       transparent
-      focusable={true}
+      focusable={false}
       movable={false}
       resizable={false}
       taskbar={false}
       closable={false}
       onOpenChange={({ open }: { open: boolean }) => {
-        if (!open) props.onClose();
+        if (!open) props.onClose(true);
       }}
     >
       <If when={props.open() && isFluent()}>

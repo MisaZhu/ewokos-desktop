@@ -432,6 +432,10 @@ static void teardown_conn(conn_t* c) {
         if (g_gesture_grabs[i].used && g_gesture_grabs[i].conn == c)
             g_gesture_grabs[i].used = false;
     }
+    if (g_handoff_active && !gesture_has_grab(g_handoff_kind, 1u))
+        gesture_handoff_cancel(false);
+    if (g_auto_feed_armed && !gesture_has_grab(DESK_GESTURE_APP_FEED, 1u))
+        auto_feed_clear();
     for (int i = 0; i < MAX_SUBSURFACES; i++) {
         if (g_srv.subsurfaces[i].used && g_srv.subsurfaces[i].conn == c)
             destroy_subsurface(&g_srv.subsurfaces[i]);
@@ -453,6 +457,7 @@ static void teardown_conn(conn_t* c) {
         w->mapped = false;
         if (g_ptr_win == w) g_ptr_win = NULL;
         if (g_grab_win == w) g_grab_win = NULL;
+        if (g_btn_grab_win == w) g_btn_grab_win = NULL;
         if (g_lock_win == w) g_lock_win = NULL;
         if (g_drag_win == w) { drag_flush_damage(); g_drag_win = NULL; g_dragging = false; g_drag_drawn_valid = false; g_drag_dirty = false; }
         if (g_resize_win == w) { g_resize_win = NULL; g_resizing = false; g_resize_edges = 0; }
@@ -460,6 +465,7 @@ static void teardown_conn(conn_t* c) {
         if (g_tl_press_win == w) { g_tl_press_win = NULL; g_tl_press_part = 0; }
         if (g_widget_hover_win == w) { g_widget_hover_win = NULL; g_widget_close_hover = false; }
         if (g_widget_close_win == w) { g_widget_close_win = NULL; }
+        if (g_auto_feed_win == w) auto_feed_clear();
         for (int t = 0; t < DESK_TOUCH_MAX; t++) {
             if (g_touch_slots[t].target == w)
                 g_touch_slots[t].target = NULL;

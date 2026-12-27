@@ -42,6 +42,8 @@ static void pointer_send_leave(win_t* w) {
 win_t* current_route_target(void) {
     if (g_lock_win != NULL) return g_lock_win;
     if (g_grab_win != NULL) return g_grab_win;
+    if (g_btn_grab_win != NULL && g_btn_grab_win->used && g_btn_grab_win->mapped && g_buttons != 0)
+        return g_btn_grab_win;
     return pointer_target_at(g_ptr_x, g_ptr_y);
 }
 
@@ -178,7 +180,49 @@ static void dnd_finish_drop(void) {
     g_dnd_len = 0;
 }
 
+static bool win_manages_gesture_handoff(const win_t* w) {
+    if (w == NULL || !w->used || w->conn == NULL)
+        return false;
+    return (w->conn->conn_flags & DESK_CONN_FLAG_GESTURE_HANDOFF) != 0u;
+}
+
 static void handle_pointer_moved(int32_t oldx, int32_t oldy, int32_t relx, int32_t rely) {
+        if (g_handoff_active && !g_handoff_is_touch) {
+            emit_gesture_phased(g_handoff_kind, DESK_GESTURE_PHASE_UPDATE,
+                    g_ptr_x, g_ptr_y,
+                    g_ptr_x - g_handoff_start_x, g_ptr_y - g_handoff_start_y,
+                    1000, 0, 1u, NULL);
+            damage_cursor(oldx, oldy);
+            damage_cursor(g_ptr_x, g_ptr_y);
+            return;
+        }
+        if (g_auto_feed_armed && !g_auto_feed_is_touch) {
+            if (g_auto_feed_win == NULL || !g_auto_feed_win->used || !g_auto_feed_win->mapped ||
+                    (g_buttons & DESK_BTN_LEFT) == 0 ||
+                    g_dnd_active || g_resizing || g_dragging || g_wm_button_down ||
+                    g_lock_win != NULL || g_grab_win != NULL ||
+                    !gesture_has_grab(DESK_GESTURE_APP_FEED, 1u)) {
+                auto_feed_clear();
+            } else {
+                desk_auto_feed_decision_t dec = desk_auto_feed_eval(
+                        g_ptr_x - g_auto_feed_start_x,
+                        g_ptr_y - g_auto_feed_start_y,
+                        g_scale);
+                if (dec == DESK_AUTO_FEED_DISARM) {
+                    auto_feed_clear();
+                } else if (dec == DESK_AUTO_FEED_TRIGGER) {
+                    win_t* aw = g_auto_feed_win;
+                    int32_t lsx = g_auto_feed_start_x - aw->x;
+                    int32_t lsy = g_auto_feed_start_y - aw->y;
+                    auto_feed_clear();
+                    if (gesture_handoff_begin(aw, DESK_GESTURE_APP_FEED, lsx, lsy) == DESK_OK) {
+                        damage_cursor(oldx, oldy);
+                        damage_cursor(g_ptr_x, g_ptr_y);
+                        return;
+                    }
+                }
+            }
+        }
         if (g_dnd_active) {
             dnd_update_motion();
         } else if (g_resizing && g_resize_win != NULL && g_resize_win->used) {
@@ -336,10 +380,15 @@ static void handle_pointer_button(uint32_t bit, bool down) {
         else g_buttons &= ~bit;
 
         if (down) {
+            if (g_handoff_active)
+                gesture_handoff_cancel(true);
+            auto_feed_clear();
             if (g_lock_win != NULL || g_grab_win != NULL) {
+                g_grab_dismiss_swallow = (g_grab_win != NULL && g_lock_win == NULL);
                 pointer_send_button(current_route_target(), bit);
                 return;
             }
+            g_grab_dismiss_swallow = false;
             hit_t h = hit_at(g_ptr_x, g_ptr_y);
             if (h.win != NULL) {
                 win_t* w = h.win;
@@ -469,11 +518,44 @@ static void handle_pointer_button(uint32_t bit, bool down) {
                             g_ptr_win = w;
                             pointer_send_enter(w);
                         }
+                        if (g_btn_grab_win == NULL)
+                            g_btn_grab_win = w;
                         pointer_send_button(w, bit);
+                        if (bit == DESK_BTN_LEFT &&
+                                w->type == DESK_WIN_TYPE_NORMAL &&
+                                !win_manages_gesture_handoff(w) &&
+                                gesture_has_grab(DESK_GESTURE_APP_FEED, 1u)) {
+                            bool synth_touch = (g_touch_primary_slot >= 0 &&
+                                    g_touch_primary_slot < DESK_TOUCH_MAX &&
+                                    g_touch_slots[g_touch_primary_slot].active);
+                            if (!synth_touch || !desk_auto_feed_in_edge_zone(g_ptr_y, g_h, g_scale)) {
+                                g_auto_feed_armed = true;
+                                g_auto_feed_is_touch = false;
+                                g_auto_feed_touch_slot = -1;
+                                g_auto_feed_win = w;
+                                g_auto_feed_start_x = g_ptr_x;
+                                g_auto_feed_start_y = g_ptr_y;
+                            }
+                        }
                     }
                 }
             }
         } else {
+            if (!g_auto_feed_is_touch && (g_buttons & DESK_BTN_LEFT) == 0)
+                auto_feed_clear();
+            if (g_handoff_active && !g_handoff_is_touch) {
+                if (g_buttons == 0) {
+                    uint32_t kind = g_handoff_kind;
+                    int32_t dx = g_ptr_x - g_handoff_start_x;
+                    int32_t dy = g_ptr_y - g_handoff_start_y;
+                    g_handoff_active = false;
+                    g_handoff_kind = 0;
+                    emit_gesture_phased(kind, DESK_GESTURE_PHASE_END,
+                            g_ptr_x, g_ptr_y, dx, dy, 1000, 0, 1u, NULL);
+                    pointer_update_hover(false, g_ptr_x, g_ptr_y, 0, 0);
+                }
+                return;
+            }
             if (g_dnd_active) {
                 dnd_finish_drop();
             } else if (g_wm_button_down) {
@@ -546,7 +628,24 @@ static void handle_pointer_button(uint32_t bit, bool down) {
                 }
             } else if (g_lock_win != NULL || g_grab_win != NULL) {
                 pointer_send_button(current_route_target(), bit);
+                if (g_buttons == 0)
+                    g_grab_dismiss_swallow = false;
+            } else if (g_grab_dismiss_swallow) {
+                /* The press was consumed to dismiss a grabbed popup; swallow the
+                 * matching release so it never leaks into HomeScreen or an app below. */
+                if (g_buttons == 0) {
+                    g_grab_dismiss_swallow = false;
+                    pointer_update_hover(false, g_ptr_x, g_ptr_y, 0, 0);
+                }
+            } else if (g_btn_grab_win != NULL && g_btn_grab_win->used && g_btn_grab_win->mapped) {
+                win_t* grabbed = g_btn_grab_win;
+                pointer_send_button(grabbed, bit);
+                if (g_buttons == 0) {
+                    g_btn_grab_win = NULL;
+                    pointer_update_hover(false, g_ptr_x, g_ptr_y, 0, 0);
+                }
             } else {
+                g_btn_grab_win = NULL;
                 win_t* target = pointer_target_at(g_ptr_x, g_ptr_y);
                 if (g_ptr_win != target) {
                     if (g_ptr_win != NULL) pointer_send_leave(g_ptr_win);
@@ -570,6 +669,12 @@ void handle_mouse_event(const mouse_evt_t* m) {
             if (mouse_wheel_driver_inverted())
                 up = !up;
             value = up ? -DESK_AXIS_UNIT : DESK_AXIS_UNIT;
+            if ((g_mods & DESK_MOD_ALT) != 0 &&
+                    gesture_has_grab(DESK_GESTURE_APP_FEED, 1u)) {
+                emit_gesture_phased(DESK_GESTURE_APP_FEED, DESK_GESTURE_PHASE_DISCRETE,
+                        g_ptr_x, g_ptr_y, 0, (value > 0) ? -120 : 120, 1000, 0, 1u, NULL);
+                return;
+            }
         } else {
             value = (m->button == MOUSE_BUTTON_SCROLL_RIGHT) ? DESK_AXIS_UNIT : -DESK_AXIS_UNIT;
         }
@@ -957,9 +1062,102 @@ static bool win_wants_raw_touch(const win_t* w) {
            ((w->conn->conn_flags & DESK_CONN_FLAG_WANT_TOUCH) != 0);
 }
 
+void auto_feed_clear(void) {
+    g_auto_feed_armed = false;
+    g_auto_feed_is_touch = false;
+    g_auto_feed_touch_slot = -1;
+    g_auto_feed_win = NULL;
+}
+
+static int count_active_touch_slots(void) {
+    int n = 0;
+    for (int k = 0; k < DESK_TOUCH_MAX; k++) {
+        if (g_touch_slots[k].active)
+            n++;
+    }
+    return n;
+}
+
+bool gesture_has_grab(uint32_t kind, uint32_t fingers) {
+    for (int i = 0; i < DESK_MAX_GESTURE_GRABS; i++) {
+        gesture_grab_t* g = &g_gesture_grabs[i];
+        if (!g->used || g->conn == NULL || !g->conn->used)
+            continue;
+        if (g->kind == kind && (g->fingers == 0 || g->fingers == fingers))
+            return true;
+    }
+    return false;
+}
+
+void gesture_handoff_cancel(bool emit_cancel) {
+    auto_feed_clear();
+    if (!g_handoff_active)
+        return;
+    uint32_t kind = g_handoff_kind;
+    g_handoff_active = false;
+    g_handoff_kind = 0;
+    g_handoff_is_touch = false;
+    g_handoff_touch_slot = -1;
+    if (emit_cancel && kind != 0) {
+        emit_gesture_phased(kind, DESK_GESTURE_PHASE_CANCEL,
+                g_ptr_x, g_ptr_y, 0, 0, 1000, 0, 1u, NULL);
+    }
+}
+
+int32_t gesture_handoff_begin(win_t* w, uint32_t kind,
+        int32_t local_start_x, int32_t local_start_y) {
+    if (w == NULL || !w->used || !w->mapped || kind == 0)
+        return DESK_ERR_INVAL;
+    if (w->type != DESK_WIN_TYPE_NORMAL)
+        return DESK_ERR_INVAL;
+    if (!gesture_has_grab(kind, 1u))
+        return DESK_ERR_NOSUCH;
+    if (g_handoff_active)
+        return DESK_ERR_BUSY;
+
+    /* Raw multi-touch handoff (real touchscreen with WANT_TOUCH / TOUCH_NATIVE). */
+    if (g_touch_primary_slot >= 0 && g_touch_primary_slot < DESK_TOUCH_MAX) {
+        touch_slot_t* s = &g_touch_slots[g_touch_primary_slot];
+        if (s->active && !s->claimed_by_grab && s->target == w && win_wants_raw_touch(w)) {
+            g_handoff_active = true;
+            g_handoff_kind = kind;
+            g_handoff_is_touch = true;
+            g_handoff_touch_slot = g_touch_primary_slot;
+            g_handoff_start_x = w->x + local_start_x;
+            g_handoff_start_y = w->y + local_start_y;
+            emit_gesture_phased(kind, DESK_GESTURE_PHASE_BEGIN,
+                    s->x, s->y, s->x - g_handoff_start_x, s->y - g_handoff_start_y,
+                    1000, 0, 1u, NULL);
+            return DESK_OK;
+        }
+    }
+
+    /* Pointer handoff (mouse, QEMU virtio-tablet, or touch-synthesized pointer). */
+    if ((g_buttons & DESK_BTN_LEFT) != 0 && (g_btn_grab_win == w || g_ptr_win == w)) {
+        g_handoff_active = true;
+        g_handoff_kind = kind;
+        g_handoff_is_touch = false;
+        g_handoff_touch_slot = -1;
+        g_handoff_start_x = w->x + local_start_x;
+        g_handoff_start_y = w->y + local_start_y;
+        if (g_btn_grab_win == w)
+            g_btn_grab_win = NULL;
+        if (g_ptr_win == w) {
+            pointer_send_leave(w);
+            g_ptr_win = NULL;
+        }
+        emit_gesture_phased(kind, DESK_GESTURE_PHASE_BEGIN,
+                g_ptr_x, g_ptr_y, g_ptr_x - g_handoff_start_x, g_ptr_y - g_handoff_start_y,
+                1000, 0, 1u, NULL);
+        return DESK_OK;
+    }
+
+    return DESK_ERR_BUSY;
+}
+
 static void touch_send_raw(win_t* w, uint16_t type, int32_t slot, int32_t id,
         int32_t x, int32_t y, uint32_t pressure) {
-    if (w == NULL || !w->used || w->conn == NULL)
+    if (w == NULL || !w->used || (!w->mapped && type != DESK_EVT_TOUCH_CANCEL) || w->conn == NULL)
         return;
     desk_evt_touch_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -1022,7 +1220,9 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
         if (c->tip != 0) {
             seen[slot] = true;
             if (!s->active) {
-                win_t* target = pointer_target_at(sx, sy);
+                win_t* target = (g_lock_win != NULL && g_lock_win->used && g_lock_win->mapped) ? g_lock_win :
+                        (g_grab_win != NULL && g_grab_win->used && g_grab_win->mapped) ? g_grab_win :
+                        pointer_target_at(sx, sy);
                 s->active = true;
                 s->claimed_by_grab = false;
                 s->id = (int32_t)c->id;
@@ -1034,6 +1234,8 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
                 s->down_ms = now;
                 if (g_touch_primary_slot < 0)
                     g_touch_primary_slot = slot;
+                if (count_active_touch_slots() > 1)
+                    auto_feed_clear();
                 uint32_t ng = desk_gesture_rec_feed(&g_gesture_rec, slot, s->id, 1u,
                         sx, sy, now, g_w, g_h, g_scale, gouts, 4);
                 for (uint32_t g = 0; g < ng; g++) {
@@ -1043,13 +1245,31 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
                 }
                 if (!s->claimed_by_grab) {
                     if (win_wants_raw_touch(target)) {
-                        if (target->type == DESK_WIN_TYPE_DESKTOP)
-                            set_focus(NULL);
-                        else if ((target->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
-                            set_focus(target);
-                        win_raise(target);
+                        bool is_outside_grab = (target == g_grab_win &&
+                                (sx < target->x || sy < target->y ||
+                                 sx >= target->x + target->w || sy >= target->y + target->h));
+                        if (!is_outside_grab) {
+                            if (target->type == DESK_WIN_TYPE_DESKTOP)
+                                set_focus(NULL);
+                            else if ((target->flags & DESK_WIN_FLAG_NO_FOCUS) == 0)
+                                set_focus(target);
+                            win_raise(target);
+                        }
                         touch_send_raw(target, DESK_EVT_TOUCH_DOWN, slot, s->id,
                                 sx, sy, DESK_PRESSURE_MAX);
+                        if (count_active_touch_slots() == 1 &&
+                                g_touch_primary_slot == slot &&
+                                target->type == DESK_WIN_TYPE_NORMAL &&
+                                !win_manages_gesture_handoff(target) &&
+                                gesture_has_grab(DESK_GESTURE_APP_FEED, 1u) &&
+                                !desk_auto_feed_in_edge_zone(sy, g_h, g_scale)) {
+                            g_auto_feed_armed = true;
+                            g_auto_feed_is_touch = true;
+                            g_auto_feed_touch_slot = slot;
+                            g_auto_feed_win = target;
+                            g_auto_feed_start_x = sx;
+                            g_auto_feed_start_y = sy;
+                        }
                     } else if (g_touch_primary_slot == slot) {
                         touch_synth_pointer(sx, sy, MOUSE_STATE_DOWN);
                     }
@@ -1057,12 +1277,44 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
             } else if (sx != s->x || sy != s->y) {
                 s->x = sx;
                 s->y = sy;
+                if (g_handoff_active && g_handoff_is_touch && slot == g_handoff_touch_slot) {
+                    emit_gesture_phased(g_handoff_kind, DESK_GESTURE_PHASE_UPDATE,
+                            sx, sy, sx - g_handoff_start_x, sy - g_handoff_start_y,
+                            1000, 0, 1u, NULL);
+                    continue;
+                }
                 uint32_t ng = desk_gesture_rec_feed(&g_gesture_rec, slot, s->id, 2u,
                         sx, sy, now, g_w, g_h, g_scale, gouts, 4);
                 for (uint32_t g = 0; g < ng; g++) {
                     emit_gesture_phased(gouts[g].kind, gouts[g].phase,
                             gouts[g].x, gouts[g].y, gouts[g].dx, gouts[g].dy,
                             gouts[g].scale, gouts[g].rotation, gouts[g].fingers, s->target);
+                }
+                if (g_auto_feed_armed && g_auto_feed_is_touch && slot == g_auto_feed_touch_slot) {
+                    if (s->claimed_by_grab || count_active_touch_slots() != 1 ||
+                            g_auto_feed_win == NULL || !g_auto_feed_win->used || !g_auto_feed_win->mapped ||
+                            g_auto_feed_win != s->target ||
+                            !gesture_has_grab(DESK_GESTURE_APP_FEED, 1u)) {
+                        auto_feed_clear();
+                    } else {
+                        desk_auto_feed_decision_t dec = desk_auto_feed_eval(
+                                sx - g_auto_feed_start_x,
+                                sy - g_auto_feed_start_y,
+                                g_scale);
+                        if (dec == DESK_AUTO_FEED_DISARM) {
+                            auto_feed_clear();
+                        } else if (dec == DESK_AUTO_FEED_TRIGGER) {
+                            win_t* aw = g_auto_feed_win;
+                            int32_t lsx = g_auto_feed_start_x - aw->x;
+                            int32_t lsy = g_auto_feed_start_y - aw->y;
+                            auto_feed_clear();
+                            if (gesture_handoff_begin(aw, DESK_GESTURE_APP_FEED, lsx, lsy) == DESK_OK) {
+                                desk_gesture_rec_feed(&g_gesture_rec, slot, s->id, 3u,
+                                        sx, sy, now, g_w, g_h, g_scale, gouts, 4);
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if (!s->claimed_by_grab) {
                     if (g_dragging && g_touch_primary_slot == slot) {
@@ -1083,12 +1335,33 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
         touch_slot_t* s = &g_touch_slots[slot];
         if (!s->active || seen[slot])
             continue;
-        uint32_t ng = desk_gesture_rec_feed(&g_gesture_rec, slot, s->id, 0u,
-                s->x, s->y, now, g_w, g_h, g_scale, gouts, 4);
-        for (uint32_t g = 0; g < ng; g++) {
-            emit_gesture_phased(gouts[g].kind, gouts[g].phase,
-                    gouts[g].x, gouts[g].y, gouts[g].dx, gouts[g].dy,
-                    gouts[g].scale, gouts[g].rotation, gouts[g].fingers, s->target);
+        if (g_auto_feed_armed && g_auto_feed_is_touch && slot == g_auto_feed_touch_slot)
+            auto_feed_clear();
+        bool ended_handoff = false;
+        if (g_handoff_active && g_handoff_is_touch && slot == g_handoff_touch_slot) {
+            uint32_t kind = g_handoff_kind;
+            int32_t dx = s->x - g_handoff_start_x;
+            int32_t dy = s->y - g_handoff_start_y;
+            g_handoff_active = false;
+            g_handoff_kind = 0;
+            g_handoff_is_touch = false;
+            g_handoff_touch_slot = -1;
+            emit_gesture_phased(kind, DESK_GESTURE_PHASE_END,
+                    s->x, s->y, dx, dy, 1000, 0, 1u, NULL);
+            s->claimed_by_grab = true;
+            ended_handoff = true;
+        }
+        if (ended_handoff) {
+            desk_gesture_rec_feed(&g_gesture_rec, slot, s->id, 3u,
+                    s->x, s->y, now, g_w, g_h, g_scale, gouts, 4);
+        } else {
+            uint32_t ng = desk_gesture_rec_feed(&g_gesture_rec, slot, s->id, 0u,
+                    s->x, s->y, now, g_w, g_h, g_scale, gouts, 4);
+            for (uint32_t g = 0; g < ng; g++) {
+                emit_gesture_phased(gouts[g].kind, gouts[g].phase,
+                        gouts[g].x, gouts[g].y, gouts[g].dx, gouts[g].dy,
+                        gouts[g].scale, gouts[g].rotation, gouts[g].fingers, s->target);
+            }
         }
 
         if (!s->claimed_by_grab) {

@@ -84,6 +84,7 @@ static const desk_req_info_t k_reqs[] = {
     { DESK_REQ_KEY_GRAB,              (int16_t)sizeof(desk_req_key_grab_t),           0, 0, 0 },
     { DESK_REQ_GESTURE_GRAB,          (int16_t)sizeof(desk_req_gesture_grab_t),       0, 0, 0 },
     { DESK_REQ_INJECT_INPUT,          (int16_t)sizeof(desk_req_inject_input_t),       0, 0, 0 },
+    { DESK_REQ_GESTURE_HANDOFF,       (int16_t)sizeof(desk_req_gesture_handoff_t),    0, 0, 0 },
 
     { DESK_REQ_CLIPBOARD_SET,         -1, (int16_t)sizeof(desk_req_clipboard_set_t),  0, 0 },
     { DESK_REQ_CLIPBOARD_GET,         -1, (int16_t)sizeof(desk_req_clipboard_get_t),  -1, (int16_t)sizeof(desk_rep_clipboard_get_t) },

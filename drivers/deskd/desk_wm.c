@@ -114,6 +114,8 @@ uint32_t g_buttons;
 uint32_t g_mods;
 win_t* g_ptr_win;
 win_t* g_grab_win;
+bool g_grab_dismiss_swallow;
+win_t* g_btn_grab_win;
 win_t* g_lock_win;
 win_t* g_focus_win;
 bool g_dragging;
@@ -146,6 +148,16 @@ uint64_t g_last_resize_cfg_ms;
 
 key_grab_t g_key_grabs[DESK_MAX_KEY_GRABS];
 gesture_grab_t g_gesture_grabs[DESK_MAX_GESTURE_GRABS];
+bool g_handoff_active;
+uint32_t g_handoff_kind;
+int32_t g_handoff_start_x, g_handoff_start_y;
+bool g_handoff_is_touch;
+int32_t g_handoff_touch_slot = -1;
+bool g_auto_feed_armed;
+bool g_auto_feed_is_touch;
+int32_t g_auto_feed_touch_slot = -1;
+win_t* g_auto_feed_win;
+int32_t g_auto_feed_start_x, g_auto_feed_start_y;
 
 /* v1.0 / v1.3 IME / virtual keyboard routing */
 conn_t* g_ime_conn;
@@ -868,6 +880,7 @@ void release_lock_grab(win_t* w) {
     if (w == NULL) return;
     if (g_lock_win == w) g_lock_win = NULL;
     if (g_grab_win == w) g_grab_win = NULL;
+    if (g_btn_grab_win == w) g_btn_grab_win = NULL;
 }
 
 void set_focus(win_t* w) {
