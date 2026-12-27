@@ -407,9 +407,11 @@ EWOK_CC     ?= $(if $(EWOK_TC),$(EWOK_TC)/aarch64-none-elf-gcc,aarch64-none-elf-
 EWOK_LD     ?= $(if $(EWOK_TC),$(EWOK_TC)/aarch64-none-elf-ld,aarch64-none-elf-ld)
 EWOK_AR     ?= $(if $(EWOK_TC),$(EWOK_TC)/aarch64-none-elf-ar,aarch64-none-elf-ar)
 EWOK_OBJ     = $(EWOK_OUT)/obj
-EWOK_INC     = -I$(EWOKOS_SDK)/include \
-               -I$(PROTO_DIR)/include -I$(PROTO_DIR)/include/desk \
-               -I$(LIBDESK_DIR)/include -I$(LIBDUI_DIR)/include
+# Project headers must precede $(EWOKOS_SDK)/include: the SDK holds a staged
+# snapshot (install-sdk) that goes stale when protocol/dui headers evolve.
+EWOK_INC     = -I$(PROTO_DIR)/include -I$(PROTO_DIR)/include/desk \
+               -I$(LIBDESK_DIR)/include -I$(LIBDUI_DIR)/include \
+               -I$(EWOKOS_SDK)/include
 EWOK_CFLAGS  = -march=armv8-a -Wall -Wextra -fPIC \
 	-fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
 	-Wno-unused-parameter -Wno-incompatible-pointer-types \
