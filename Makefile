@@ -76,9 +76,9 @@ include $(PROJS_ROOT_DIR)/make.inc
 
 EWOKOS_DIR      := $(abspath $(EWOKOS_ROOT_DIR))
 EWOKOS_SDK      := $(abspath $(SDK_DIR))
-TARGET_DIR      ?= $(SDK_DIR)/rootfs
 DESK_TAKEOVER_INIT         ?= 0
 DESK_INSTALL_BOARD_DRIVERS ?= 0
+DESK_INSTALL_BOARD_CFG     ?= 0
 
 # Map upstream EwokOS HW name to a local board descriptor when available.
 ifeq ($(origin BOARD), undefined)
@@ -97,6 +97,7 @@ else
 BOARD           ?= virt
 DESK_TAKEOVER_INIT         ?= 1
 DESK_INSTALL_BOARD_DRIVERS ?= 1
+DESK_INSTALL_BOARD_CFG     ?= 1
 ifeq ($(origin EWOKOS_DIR), undefined)
 ifneq ($(wildcard ../../system/basic ../../kernel),)
 EWOKOS_DIR      := ../..
@@ -155,6 +156,20 @@ ifneq ($(strip $(BSP_LFLAGS)),)
 BOARD_BSP_LIBS       := $(strip $(BSP_LFLAGS))
 BOARD_TCC_BSP_LIBS   := $(subst $(_SPACE),$(_COMMA),$(patsubst -l%,"%",$(filter -l%,$(BOARD_BSP_LIBS))))
 endif
+endif
+
+# Machine-local persistent root staging: `<machine>/system/build_$(ARCH)`, the
+# FINAL_DIR of the machine's system/Makefile (e.g.
+# hardwares/qcom/8gen3/system/build_aarch64, porting.qemu/system/build_aarch64).
+# The machine's `make final` merges BUILD_DIR/rootfs into this tree, so EwokOS
+# subproject mode stages desktop straight into it (no intermediate rootfs).
+ifneq ($(strip $(MACHINE_MAKE_INC)),)
+HW_SYS_BUILD_DIR = $(dir $(MACHINE_MAKE_INC))build_$(BOARD_ARCH)
+else ifneq ($(strip $(BOARD_EWOKOS_DIR)),)
+HW_SYS_BUILD_DIR = $(BOARD_EWOKOS_DIR)/system/build_$(BOARD_ARCH)
+endif
+ifeq ($(PROJS_MODE),1)
+TARGET_DIR      ?= $(HW_SYS_BUILD_DIR)
 endif
 
 BOARD_ARCH           ?= aarch64
@@ -691,9 +706,11 @@ deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	./$(NSH_PRECOMPILE_BIN) "$(OVERLAY)/apps"
 	cp -R etc/desk/. $(OVERLAY)/etc/desk/
 	cp etc/desk.json $(OVERLAY)/etc/desk.json
-	cp $(BOARD_INIT_RD) $(OVERLAY)/etc/desk/init0.rd
-	cp $(BOARD_DISPLAY_JSON) $(OVERLAY)/etc/desk/display.json
-	@if [ "$(DESK_TAKEOVER_INIT)" = "1" ]; then \
+	@if [ "$(DESK_INSTALL_BOARD_CFG)" = "1" ]; then \
+		cp $(BOARD_INIT_RD) $(OVERLAY)/etc/desk/init0.rd; \
+		cp $(BOARD_DISPLAY_JSON) $(OVERLAY)/etc/desk/display.json; \
+	fi
+	@if [ "$(DESK_INSTALL_BOARD_CFG)" = "1" ] && [ "$(DESK_TAKEOVER_INIT)" = "1" ]; then \
 		cp $(BOARD_INIT_RD) $(OVERLAY)/etc/init0.rd; \
 		cp $(BOARD_DISPLAY_JSON) $(OVERLAY)/etc/display.json; \
 	fi
