@@ -1,0 +1,17 @@
+{
+  "name": "@ewok/settings-apps-widget",
+  "version": "1.0.0",
+  "description": "NSH, C, and X apps, Services, Widgets, and Skills manager pane for EwokOS Settings",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.SettingsApps",
+      "type": "widget",
+      "name": "Apps & Entities Management Pane",
+      "entry": "SettingsAppsWidget.tsx",
+      "dependsOn": [
+        "os.service.Settings"
+      ]
+    }
+  ]
+}

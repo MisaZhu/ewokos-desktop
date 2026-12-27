@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/video-skill",
+  "version": "1.0.0",
+  "description": "Play local video clips, control transport, seeking, volume, and mute in Video.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Video",
+      "type": "skill",
+      "name": "video",
+      "entry": "SKILL.md",
+      "description": "Play local video clips, control transport, seeking, volume, and mute in Video."
+    }
+  ]
+}

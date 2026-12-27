@@ -4,10 +4,12 @@ Source of truth for the EwokOS Desktop CSS-like theme token system. Adding a new
 
 ## Files & Live Reload
 
-- `/etc/desk/theme.json` — active theme selector persisted across boots: `{ "theme": "macos-dark" }` (missing/invalid falls back to built-in defaults).
-- `/etc/desk/themes/<name>.json` — one theme per file: `{"name", "extends"?, "tokens": { "--token": "value" }}`.
+- `/etc/desk/theme.json` — active theme & style selector persisted across boots: `{ "theme": "macos", "style": "dark" }` (missing/invalid falls back to built-in defaults).
+- `/etc/desk/themes/<name>.json` — one v3 theme pack per file: `{"schemaVersion": 3, "name", "extends"?, "tokens": { ... }, "styles": { "<styleId>": { ... } }}`.
+- `/etc/desk/user-themes/<name>.json` — user-installed custom themes (cannot shadow built-ins; only styles explicitly declared in `styles` or inherited via `extends` are exposed).
 - `extends` — single inheritance (parent applied first, child overrides); cycles stop safely.
-- **Shipped themes**: `macos-dark` (default), `macos-light`, `apple-light`, `midnight-ocean`, `emerald-noir`.
+- **Shipped themes**: `macos` (default), `win11` (both implement `dark`, `light`, `glass` + `glass-light`, `ar`).
+- **Decoupled, extensible styles**: styles are owned strictly by each theme's `styles` map (no closed allowlist, no synthetic fallback styles). Each entry can be either a flat token map (`{"--bg-window": "..."}`) or a structured descriptor (`{"label": "E-Ink", "sub": "Paper", "order": 50, "tokens": { ... }}`). A `<style>-light` variant folds into `hasLightMode: true` on `<style>`. Settings only renders styles implemented by the active theme.
 - **Live hot-reload**: System Settings (`/apps/settings`) writes the active theme to `/etc/desk/theme.json` and `/tmp/desk-theme.txt`, then broadcasts `ewok.settings.changed` via `ewok.settings.broadcast`; `deskd` reloads window chrome tokens immediately via `dui_theme_load()` + `damage_all()`, and all running NSH apps update their palettes in real time.
 
 ## Value syntax & rules

@@ -250,11 +250,168 @@ static void test_shell_safe_arg_parser(void) {
     ewok_ctx_free(&ctx);
 }
 
+static void test_fractal_standalone_and_nested_registry(void) {
+    char root[] = "/tmp/ewok_cli_fractal_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+
+    char p[512];
+    /* 1. Pure standalone app with ZERO service/widget/skill */
+    snprintf(p, sizeof(p), "%s/notes", root);
+    assert(ewok_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/notes/package.json", root);
+    const char* notes_pkg =
+        "{\"name\":\"@ewok/notes\",\"version\":\"1.0.0\",\"entities\":["
+        "{\"id\":\"os.app.Notes\",\"type\":\"app\",\"shortId\":\"notes\",\"entry\":\"App.tsx\"}"
+        "]}";
+    assert(ewok_write_file(p, notes_pkg, strlen(notes_pkg)));
+
+    /* 2. Top-level standalone service & skill */
+    snprintf(p, sizeof(p), "%s/clock-service", root);
+    assert(ewok_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/clock-service/package.json", root);
+    const char* clock_svc =
+        "{\"name\":\"@ewok/clock-service\",\"version\":\"1.0.0\",\"entities\":["
+        "{\"id\":\"os.service.Clock\",\"type\":\"service\",\"entry\":\"clockService.ts\"}"
+        "]}";
+    assert(ewok_write_file(p, clock_svc, strlen(clock_svc)));
+
+    snprintf(p, sizeof(p), "%s/ops-skill", root);
+    assert(ewok_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/ops-skill/package.json", root);
+    const char* ops_skill =
+        "{\"name\":\"@ewok/ops-skill\",\"version\":\"1.0.0\",\"entities\":["
+        "{\"id\":\"os.skill.Ops\",\"type\":\"skill\",\"entry\":\"SKILL.md\"}"
+        "]}";
+    assert(ewok_write_file(p, ops_skill, strlen(ops_skill)));
+
+    /* 3. App cluster containing nested xx-service, xx-widget, xx-skill */
+    snprintf(p, sizeof(p), "%s/radio/radio-service", root);
+    assert(ewok_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/radio/radio-widget", root);
+    assert(ewok_mkdir_p(p, 0755));
+    snprintf(p, sizeof(p), "%s/radio/radio-skill", root);
+    assert(ewok_mkdir_p(p, 0755));
+
+    snprintf(p, sizeof(p), "%s/radio/package.json", root);
+    const char* radio_app =
+        "{\"name\":\"@ewok/radio\",\"version\":\"1.0.0\",\"entities\":["
+        "{\"id\":\"os.app.Radio\",\"type\":\"app\",\"shortId\":\"radio\",\"entry\":\"App.tsx\","
+        "\"dependsOn\":[\"os.widget.Radio\",\"os.service.Radio\",\"os.service.Clock\"]}"
+        "]}";
+    assert(ewok_write_file(p, radio_app, strlen(radio_app)));
+
+    snprintf(p, sizeof(p), "%s/radio/radio-service/package.json", root);
+    const char* radio_svc =
+        "{\"name\":\"@ewok/radio-service\",\"version\":\"1.0.0\",\"entities\":["
+        "{\"id\":\"os.service.Radio\",\"type\":\"service\",\"entry\":\"radioService.ts\"}"
+        "]}";
+    assert(ewok_write_file(p, radio_svc, strlen(radio_svc)));
+
+    snprintf(p, sizeof(p), "%s/radio/radio-widget/package.json", root);
+    const char* radio_wgt =
+        "{\"name\":\"@ewok/radio-widget\",\"version\":\"1.0.0\",\"entities\":["
+        "{\"id\":\"os.widget.Radio\",\"type\":\"widget\",\"entry\":\"RadioWidget.tsx\","
+        "\"dependsOn\":[\"os.service.Radio\"]}"
+        "]}";
+    assert(ewok_write_file(p, radio_wgt, strlen(radio_wgt)));
+
+    snprintf(p, sizeof(p), "%s/radio/radio-skill/package.json", root);
+    const char* radio_sk =
+        "{\"name\":\"@ewok/radio-skill\",\"version\":\"1.0.0\",\"entities\":["
+        "{\"id\":\"os.skill.Radio\",\"type\":\"skill\",\"entry\":\"SKILL.md\"}"
+        "]}";
+    assert(ewok_write_file(p, radio_sk, strlen(radio_sk)));
+
+    ewok_registry_t reg;
+    ewok_registry_init(&reg);
+    assert(ewok_registry_scan(&reg, root));
+    assert(reg.pkg_count == 7);
+    assert(reg.count == 7);
+
+    char err[256] = {0};
+    assert(ewok_registry_validate_graph(&reg, err, sizeof(err)));
+    assert(ewok_registry_find(&reg, "os.app.Notes", "app") != NULL);
+    assert(ewok_registry_find(&reg, "os.service.Clock", "service") != NULL);
+    assert(ewok_registry_find(&reg, "os.skill.Ops", "skill") != NULL);
+    assert(ewok_registry_find(&reg, "os.widget.Radio", "widget") != NULL);
+    assert(ewok_registry_find(&reg, "os.service.Radio", "service") != NULL);
+    assert(ewok_registry_find(&reg, "os.skill.Radio", "skill") != NULL);
+
+    /* Uninstalling whole cluster `radio` should NOT be blocked by its own nested entities */
+    assert(ewok_registry_check_reverse_deps(&reg, "radio", err, sizeof(err)));
+    /* Uninstalling standalone `clock-service` MUST be blocked because `radio` depends on it */
+    assert(!ewok_registry_check_reverse_deps(&reg, "clock-service", err, sizeof(err)));
+
+    ewok_registry_free(&reg);
+    ewok_rm_rf(root);
+}
+
+static void test_binding_json_validation(void) {
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/ewok_cli_bindings_%d", (int)getpid());
+    ewok_rm_rf(root);
+    assert(ewok_mkdir_p(root, 0755));
+
+    char pkg[320], p[384];
+    snprintf(pkg, sizeof(pkg), "%s/demo", root);
+    assert(ewok_mkdir_p(pkg, 0755));
+    snprintf(p, sizeof(p), "%s/package.json", pkg);
+    const char* s_pkg = "{\"name\":\"@ewok/demo\",\"version\":\"1.0.0\",\"entities\":[{\"id\":\"os.app.Demo\",\"type\":\"app\",\"entry\":\"Demo.tsx\"}]}";
+    assert(ewok_write_file(p, s_pkg, strlen(s_pkg)));
+
+    /* 1) Valid implicit binding.json passes */
+    snprintf(p, sizeof(p), "%s/binding.json", pkg);
+    const char* s_ok = "{\"version\":1,\"bindings\":[{\"id\":\"r1\",\"from\":\"weather.state.city\",\"to\":\"clock.control.setCity\",\"param\":\"city\"}]}";
+    assert(ewok_write_file(p, s_ok, strlen(s_ok)));
+    ewok_registry_t reg;
+    ewok_registry_init(&reg);
+    assert(ewok_registry_scan(&reg, root));
+    char err[256] = {0};
+    assert(ewok_registry_validate_graph(&reg, err, sizeof(err)));
+    ewok_registry_free(&reg);
+
+    /* 2) Invalid endpoint syntax rejected */
+    const char* s_bad = "{\"bindings\":[{\"from\":\"bad_no_state\",\"to\":\"clock.control.setCity\"}]}";
+    assert(ewok_write_file(p, s_bad, strlen(s_bad)));
+    ewok_registry_init(&reg);
+    assert(ewok_registry_scan(&reg, root));
+    assert(!ewok_registry_validate_graph(&reg, err, sizeof(err)));
+    assert(strstr(err, "invalid") != NULL);
+    ewok_registry_free(&reg);
+
+    /* 3) Ambiguous binding.json + bindings.json rejected */
+    const char* s_arr = "[{\"from\":\"a.state.x\",\"to\":\"b.control.y\"}]";
+    assert(ewok_write_file(p, s_arr, strlen(s_arr)));
+    char p2[384];
+    snprintf(p2, sizeof(p2), "%s/bindings.json", pkg);
+    assert(ewok_write_file(p2, s_arr, strlen(s_arr)));
+    ewok_registry_init(&reg);
+    assert(ewok_registry_scan(&reg, root));
+    assert(!ewok_registry_validate_graph(&reg, err, sizeof(err)));
+    assert(strstr(err, "both binding.json and bindings.json") != NULL);
+    ewok_registry_free(&reg);
+    unlink(p2);
+
+    /* 4) Unsafe traversal in explicit entity.bindings rejected */
+    snprintf(p, sizeof(p), "%s/package.json", pkg);
+    const char* s_esc = "{\"name\":\"@ewok/demo\",\"version\":\"1.0.0\",\"entities\":[{\"id\":\"os.app.Demo\",\"type\":\"app\",\"entry\":\"Demo.tsx\",\"bindings\":\"../escape.json\"}]}";
+    assert(ewok_write_file(p, s_esc, strlen(s_esc)));
+    ewok_registry_init(&reg);
+    assert(ewok_registry_scan(&reg, root));
+    assert(!ewok_registry_validate_graph(&reg, err, sizeof(err)));
+    assert(strstr(err, "unsafe bindings path") != NULL);
+    ewok_registry_free(&reg);
+
+    ewok_rm_rf(root);
+}
+
 int main(void) {
     printf("Running test_ewok_cli...\n");
     RUN_TEST(test_jdom_and_raw_slice);
     RUN_TEST(test_sha256_and_sri);
     RUN_TEST(test_registry_and_graph_validation);
+    RUN_TEST(test_fractal_standalone_and_nested_registry);
+    RUN_TEST(test_binding_json_validation);
     RUN_TEST(test_ctrl_ipc_hosted_and_ambiguity);
     RUN_TEST(test_tgz_extract_and_traversal_guard);
     RUN_TEST(test_shell_safe_arg_parser);

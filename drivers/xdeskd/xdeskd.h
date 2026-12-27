@@ -70,6 +70,7 @@ typedef struct xbridge_win {
     /* Cached metadata to avoid redundant Desk IPC calls */
     char last_title[XWIN_TITLE_MAX];
     uint32_t last_style;
+    uint32_t last_state;
     bool last_alpha;
 
     /* Per-window pointer gesture tracking (DOWN -> DRAG / CLICK / DBLCLICK) */

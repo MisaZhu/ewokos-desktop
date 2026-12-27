@@ -216,8 +216,68 @@ fn discover_icon_file(path: &Path, dir_name: &str) -> Option<String> {
     Some(format!("asset:/__apps__/{dir_name}/res/icon.png"))
 }
 
-/// Scans `/apps/*/package.json` and returns the flat entity registry across all
-/// four EwokOS entity classes (`app`, `widget`, `service`, `skill`).
+fn is_skip_nested_dir(name: &str) -> bool {
+    name.is_empty()
+        || name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "assets" | "references" | "scripts" | "res"
+        )
+}
+
+/// Collects all fractal package directories under `apps_root`:
+/// - Level 1: `<apps_root>/<slug>/package.json` (standalone app, widget, service, or skill)
+/// - Level 2: `<apps_root>/<cluster>/<sub_slug>/package.json` (nested entity inside a cluster)
+///
+/// Returns `(rel_slug, dir_path)` sorted deterministically by `rel_slug`.
+pub fn collect_package_dirs(apps_root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = fs::read_dir(apps_root) else {
+        return Vec::new();
+    };
+    let mut top_dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    top_dirs.sort();
+
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for dir in top_dirs {
+        let Some(top_name) = dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if top_name.is_empty() || top_name == "shared" || top_name.starts_with('.') {
+            continue;
+        }
+        if dir.join("package.json").is_file() {
+            out.push((top_name.to_string(), dir.clone()));
+        }
+        if let Ok(sub_rd) = fs::read_dir(&dir) {
+            let mut sub_dirs: Vec<PathBuf> = sub_rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            sub_dirs.sort();
+            for sub in sub_dirs {
+                let Some(sub_name) = sub.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if is_skip_nested_dir(sub_name) {
+                    continue;
+                }
+                if sub.join("package.json").is_file() {
+                    out.push((format!("{top_name}/{sub_name}"), sub));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Scans `/apps/*/package.json` and `/apps/*/*/package.json` and returns the flat
+/// entity registry across all four EwokOS entity classes (`app`, `widget`, `service`, `skill`).
 pub fn discover_entities_registry(
     filter_type: Option<&str>,
     filter_package: Option<&str>,
@@ -225,8 +285,9 @@ pub fn discover_entities_registry(
     discover_entities_in_root(Path::new("/apps"), filter_type, filter_package)
 }
 
-/// Scans an explicit `apps_root` for `*/package.json` and emits every declared
-/// `app` / `widget` / `service` / `skill` entity in flat registry order.
+/// Scans an explicit `apps_root` for fractal `package.json` manifests (both top-level
+/// standalone entities and nested entities inside app/widget clusters) and emits every
+/// declared `app` / `widget` / `service` / `skill` entity in flat registry order.
 pub fn discover_entities_in_root(
     apps_root: &Path,
     filter_type: Option<&str>,
@@ -236,28 +297,18 @@ pub fn discover_entities_in_root(
     let prefix = apps_root.to_string_lossy();
     let prefix = prefix.trim_end_matches('/');
 
-    let Ok(rd) = fs::read_dir(apps_root) else {
-        return out;
-    };
-    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-
-    for p in dirs {
-        let dir_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if dir_name.is_empty() || dir_name == "shared" || dir_name.starts_with('.') {
-            continue;
-        }
+    for (rel_slug, p) in collect_package_dirs(apps_root) {
         let Some(pkg) = read_package(&p) else {
             continue;
         };
         let pkg_name = pkg
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or(dir_name)
+            .unwrap_or(&rel_slug)
             .to_string();
         if let Some(want_pkg) = filter_package
             && pkg_name != want_pkg
-            && dir_name != want_pkg
+            && rel_slug != want_pkg
         {
             continue;
         }
@@ -266,7 +317,7 @@ pub fn discover_entities_in_root(
             .and_then(Value::as_str)
             .unwrap_or("0.0.0")
             .to_string();
-        let pkg_dir = format!("{prefix}/{dir_name}");
+        let pkg_dir = format!("{prefix}/{rel_slug}");
         let Some(entities) = pkg.get("entities").and_then(Value::as_array) else {
             continue;
         };
@@ -303,6 +354,9 @@ pub fn discover_entities_in_root(
                 for key in [
                     "shortId",
                     "role",
+                    "icon",
+                    "accent",
+                    "category",
                     "standalone",
                     "runtime",
                     "singleton",
@@ -371,7 +425,7 @@ pub fn discover_apps_in_root(
             if dir_name.is_empty() || dir_name == "shared" || dir_name.starts_with('.') {
                 continue;
             }
-            let Some(pkg) = read_package(&p) else {
+            if !p.join("package.json").is_file() {
                 // Native EwokOS X app fallback: `/apps/<dir>/<dir>` executable
                 // with optional native PNG icon `/apps/<dir>/res/icon.png`.
                 let bin_path = p.join(&dir_name);
@@ -431,110 +485,116 @@ pub fn discover_apps_in_root(
                     obj.insert("iconFile".to_string(), Value::String(uri));
                 }
                 entries.push(entry);
-                continue;
-            };
-
-            // Pure service/skill/library packages have no launchable window entity.
-            let Some(m) = primary_launch_entity(&pkg) else {
-                continue;
-            };
-            let entity_type = m.get("type").and_then(Value::as_str).unwrap_or("app");
-            let id = m
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or(&dir_name)
-                .to_string();
-            let short_id = m
-                .get("shortId")
-                .and_then(Value::as_str)
-                .unwrap_or(&dir_name)
-                .to_string();
-            let name = m
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(&short_id)
-                .to_string();
-            let role = m
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("app")
-                .to_string();
-            if let Some(want_role) = filter_role
-                && role != want_role
-            {
-                continue;
             }
-            let form_factors: Vec<String> = m
-                .get("formFactors")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_else(|| vec!["desktop".to_string(), "mobile".to_string()]);
-            if let Some(ff) = form_factor
-                && !form_factors.iter().any(|x| x == ff)
-            {
-                continue;
-            }
-            let icon = m
-                .get("icon")
-                .and_then(Value::as_str)
-                .unwrap_or(&short_id)
-                .to_string();
-            let category = m
-                .get("category")
-                .and_then(Value::as_str)
-                .unwrap_or("utilities")
-                .to_string();
-            let launch_mode = m
-                .get("launchMode")
-                .and_then(Value::as_str)
-                .unwrap_or("singleInstance")
-                .to_string();
-            let orientation = m
-                .get("orientation")
-                .and_then(Value::as_str)
-                .unwrap_or("any")
-                .to_string();
-            let dock_order = m.get("dockOrder").and_then(Value::as_i64).unwrap_or(100);
-            let pinned = m.get("pinned").and_then(Value::as_bool).unwrap_or(false);
-            let accent = m
-                .get("accent")
-                .and_then(Value::as_str)
-                .unwrap_or("#3b82f6")
-                .to_string();
-            let pkg_name = pkg
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(&dir_name);
-            let pkg_version = pkg
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or("0.0.0");
-            let path = format!("{apps_root_prefix}/{dir_name}");
-            entries.push(json!({
-                "id": id,
-                "shortId": short_id,
-                "name": name,
-                "role": role,
-                "entityType": entity_type,
-                "package": pkg_name,
-                "version": pkg_version,
-                "path": path,
-                "icon": icon,
-                "category": category,
-                "formFactors": form_factors,
-                "orientation": orientation,
-                "launchMode": launch_mode,
-                "dockOrder": dock_order,
-                "pinned": pinned,
-                "accent": accent,
-                "native": false,
-            }));
         }
+    }
+
+    // Fractal package scan: discover every launchable `app` or `standalone: true` `widget`
+    // at both top-level `/apps/<slug>/package.json` and nested `/apps/<cluster>/<sub_slug>/package.json`.
+    for (rel_slug, p) in collect_package_dirs(apps_root) {
+        let Some(pkg) = read_package(&p) else {
+            continue;
+        };
+        let Some(m) = primary_launch_entity(&pkg) else {
+            continue;
+        };
+        let fallback_slug = rel_slug.rsplit('/').next().unwrap_or(&rel_slug);
+        let entity_type = m.get("type").and_then(Value::as_str).unwrap_or("app");
+        let id = m
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_slug)
+            .to_string();
+        let short_id = m
+            .get("shortId")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_slug)
+            .to_string();
+        let name = m
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&short_id)
+            .to_string();
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("app")
+            .to_string();
+        if let Some(want_role) = filter_role
+            && role != want_role
+        {
+            continue;
+        }
+        let form_factors: Vec<String> = m
+            .get("formFactors")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["desktop".to_string(), "mobile".to_string()]);
+        if let Some(ff) = form_factor
+            && !form_factors.iter().any(|x| x == ff)
+        {
+            continue;
+        }
+        let icon = m
+            .get("icon")
+            .and_then(Value::as_str)
+            .unwrap_or(&short_id)
+            .to_string();
+        let category = m
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("utilities")
+            .to_string();
+        let launch_mode = m
+            .get("launchMode")
+            .and_then(Value::as_str)
+            .unwrap_or("singleInstance")
+            .to_string();
+        let orientation = m
+            .get("orientation")
+            .and_then(Value::as_str)
+            .unwrap_or("any")
+            .to_string();
+        let dock_order = m.get("dockOrder").and_then(Value::as_i64).unwrap_or(100);
+        let pinned = m.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+        let accent = m
+            .get("accent")
+            .and_then(Value::as_str)
+            .unwrap_or("#3b82f6")
+            .to_string();
+        let pkg_name = pkg
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&rel_slug);
+        let pkg_version = pkg
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0");
+        let path = format!("{apps_root_prefix}/{rel_slug}");
+        entries.push(json!({
+            "id": id,
+            "shortId": short_id,
+            "name": name,
+            "role": role,
+            "entityType": entity_type,
+            "package": pkg_name,
+            "version": pkg_version,
+            "path": path,
+            "icon": icon,
+            "category": category,
+            "formFactors": form_factors,
+            "orientation": orientation,
+            "launchMode": launch_mode,
+            "dockOrder": dock_order,
+            "pinned": pinned,
+            "accent": accent,
+            "native": false,
+        }));
     }
 
     // Optional native binary app entries (e.g. /bin/taskmgr) in /etc/desk/apps.json.
@@ -654,12 +714,15 @@ pub fn load_app(target: &str, app_id_override: Option<&str>) -> Result<LoadedApp
         .and_then(|m| m.get("entry"))
         .and_then(Value::as_str);
 
+    let root_bindings = resolve_entity_bindings_json(&root_dir, entity, true)?;
+
     let mut bundle = load_bundle(
         &root_dir,
         explicit_file.as_deref(),
         entry_rel,
         &entity_id,
         &entity_type,
+        root_bindings.as_deref(),
     )?;
     apply_entity_manifest(&mut bundle, &app_id, entity)?;
 
@@ -729,9 +792,10 @@ fn load_bundle(
     entry_rel: Option<&str>,
     root_entity_id: &str,
     root_entity_type: &str,
+    root_bindings: Option<&[Value]>,
 ) -> Result<Bundle, String> {
     if let Some(file) = explicit_file {
-        return load_single_entry(root, file, root_entity_id, root_entity_type);
+        return load_single_entry(root, file, root_entity_id, root_entity_type, root_bindings);
     }
 
     // Prefer precompiled `bundle.nshb` (QuickJS bytecode pack for entry + chunks)
@@ -767,7 +831,7 @@ fn load_bundle(
     }
 
     if let Some(entry) = tsx_entry {
-        return compile_tsx_project(root, &entry, root_entity_id, root_entity_type);
+        return compile_tsx_project(root, &entry, root_entity_id, root_entity_type, root_bindings);
     }
 
     if prebuilt_nshb.is_file() {
@@ -889,6 +953,7 @@ fn load_single_entry(
     file: &Path,
     root_entity_id: &str,
     root_entity_type: &str,
+    root_bindings: Option<&[Value]>,
 ) -> Result<Bundle, String> {
     match file.extension().and_then(|e| e.to_str()) {
         Some("nshb") => load_nshb(file),
@@ -902,7 +967,7 @@ fn load_single_entry(
             Ok(Bundle::source(code))
         }
         Some("tsx" | "ts" | "jsx") => {
-            compile_tsx_project(root, file, root_entity_id, root_entity_type)
+            compile_tsx_project(root, file, root_entity_id, root_entity_type, root_bindings)
         }
         _ => Err(format!("unsupported entry file: {}", file.display())),
     }
@@ -925,6 +990,17 @@ fn sources_newer_than(root: &Path, artifact: &Path) -> bool {
     let (art_mtime, _) = file_stamp(artifact);
     if art_mtime == 0 {
         return false;
+    }
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("json")
+                && file_stamp(&p).0 > art_mtime
+            {
+                return true;
+            }
+        }
     }
     let mut files = Vec::new();
     collect_source_files(root, root, &mut files);
@@ -970,13 +1046,539 @@ fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)
     }
 }
 
+fn normalize_chunk_id(base: &str, name: &str) -> String {
+    if !name.starts_with('.') {
+        return name.to_owned();
+    }
+    let mut directory = base.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut rest = name;
+    loop {
+        if let Some(next) = rest.strip_prefix("./") {
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("../") {
+            let last = directory.rsplit('/').next().unwrap_or("");
+            if directory.is_empty() || matches!(last, "." | "..") {
+                break;
+            }
+            directory = directory.rsplit_once('/').map_or("", |(dir, _)| dir);
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    if directory.is_empty() {
+        rest.to_owned()
+    } else {
+        format!("{directory}/{rest}")
+    }
+}
+
+fn normalize_fs_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_relative_script(from_file: &Path, spec: &str) -> Option<PathBuf> {
+    let dir = from_file.parent()?;
+    let raw = normalize_fs_path(&dir.join(spec));
+    if raw.is_file() {
+        return Some(raw);
+    }
+    for ext in ["tsx", "ts", "jsx", "js"] {
+        let mut os = raw.as_os_str().to_os_string();
+        os.push(".");
+        os.push(ext);
+        let cand = PathBuf::from(os);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    for idx in ["index.tsx", "index.ts", "index.jsx", "index.js"] {
+        let cand = raw.join(idx);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Extracts static ES relative module specifiers (`from "./..."`, `from "../..."`,
+/// `import "./..."`, `import "../..."`) from already-compiled JS module text.
+fn extract_relative_imports(js: &str) -> Vec<String> {
+    let bytes = js.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Skip line comments
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip block comments
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Match keyword `from` or `import` at identifier boundary
+        let kw_len = if bytes[i..].starts_with(b"from") {
+            4
+        } else if bytes[i..].starts_with(b"import") {
+            6
+        } else {
+            0
+        };
+        if kw_len > 0 {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$');
+            let next_pos = i + kw_len;
+            let next_ok = next_pos < bytes.len()
+                && !(bytes[next_pos].is_ascii_alphanumeric() || bytes[next_pos] == b'_' || bytes[next_pos] == b'$');
+            if prev_ok && next_ok {
+                let mut j = next_pos;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    let start = j;
+                    while j < bytes.len() && bytes[j] != q && bytes[j] != b'\n' {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if j < bytes.len() && bytes[j] == q {
+                        if let Ok(spec) = std::str::from_utf8(&bytes[start..j])
+                            && (spec.starts_with("./") || spec.starts_with("../"))
+                        {
+                            out.push(spec.to_string());
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Resolves `(apps_root, shared_dir, pkg_depth)` for any fractal package directory:
+/// - Level 1 (`/apps/<pkg>`): `pkg_depth = 1`, canonical shared prefix `../shared`
+/// - Level 2 (`/apps/<cluster>/<sub_pkg>`): `pkg_depth = 2`, canonical shared prefix `../../shared`
+fn resolve_fractal_root(pkg_root: &Path) -> (Option<PathBuf>, Option<PathBuf>, usize) {
+    let norm = normalize_fs_path(pkg_root);
+    if let Some(p1) = norm.parent() {
+        let s1 = p1.join("shared");
+        if s1.is_dir() {
+            return (Some(p1.to_path_buf()), Some(s1), 1);
+        }
+        if let Some(p2) = p1.parent() {
+            let s2 = p2.join("shared");
+            if s2.is_dir() {
+                return (Some(p2.to_path_buf()), Some(s2), 2);
+            }
+            if p2 == Path::new("/apps") {
+                return (Some(p2.to_path_buf()), None, 2);
+            }
+        }
+        if p1 == Path::new("/apps") {
+            return (Some(p1.to_path_buf()), None, 1);
+        }
+        return (Some(p1.to_path_buf()), None, 1);
+    }
+    let fallback = PathBuf::from("/apps/shared");
+    (
+        Some(PathBuf::from("/apps")),
+        fallback.is_dir().then_some(fallback),
+        1,
+    )
+}
+
+/// BFS transitive collector for external relative imports (e.g. a cluster app importing
+/// a top-level `../foo-service/FooService`, or a nested standalone widget importing a
+/// sibling `../foo-service/FooService` or top-level `../../bar-service/BarService`).
+#[cfg(feature = "tsx")]
+fn collect_external_relative_chunks(
+    apps_root: &Path,
+    shared_dir: Option<&Path>,
+    initial_queue: Vec<(PathBuf, String, String)>,
+    seen_ids: &mut std::collections::HashSet<String>,
+    ui_sets: &[SetDescription],
+    out_chunks: &mut Vec<Chunk>,
+) -> Result<(), String> {
+    use std::collections::VecDeque;
+
+    let norm_apps_root = normalize_fs_path(apps_root);
+    let norm_shared = shared_dir.map(normalize_fs_path);
+    let mut queue: VecDeque<(PathBuf, String, String)> = initial_queue.into_iter().collect();
+
+    while let Some((cur_abs, cur_chunk_id, cur_code)) = queue.pop_front() {
+        for spec in extract_relative_imports(&cur_code) {
+            let target_chunk = normalize_chunk_id(&cur_chunk_id, &spec);
+            let target_stem = strip_script_ext(&target_chunk);
+            if seen_ids.contains(&target_stem) {
+                continue;
+            }
+            let Some(target_abs) = resolve_relative_script(&cur_abs, &spec) else {
+                continue;
+            };
+            let norm_target = normalize_fs_path(&target_abs);
+            if !norm_target.starts_with(&norm_apps_root) {
+                continue;
+            }
+            if let Some(ref sdir) = norm_shared
+                && norm_target.starts_with(sdir)
+            {
+                continue;
+            }
+            let ext = norm_target
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("ts");
+            let compile_name = format!("{target_stem}.{ext}");
+            let compiled = compile_file_cached(&norm_target, &compile_name, ui_sets)?;
+            seen_ids.insert(target_stem.clone());
+            out_chunks.push(Chunk::source(target_stem.clone(), compiled.clone()));
+            queue.push_back((norm_target, target_stem, compiled));
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_relative_package_path(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') {
+        return false;
+    }
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Parses `"<target>.state"` or `"<target>.state.<path>"` into `(target, path_segments)`.
+pub fn parse_binding_state_endpoint(raw: &str) -> Option<(String, Vec<String>)> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let idx = if let Some(pos) = s.find(".state.") {
+        pos
+    } else if s.ends_with(".state") {
+        s.len() - ".state".len()
+    } else {
+        return None;
+    };
+    let target = &s[..idx];
+    if target.is_empty() || target.split('.').any(str::is_empty) {
+        return None;
+    }
+    let rest = &s[idx + ".state".len()..];
+    if rest.is_empty() {
+        return Some((target.to_string(), Vec::new()));
+    }
+    let path_str = rest.strip_prefix('.')?;
+    if path_str.is_empty() {
+        return None;
+    }
+    let path: Vec<String> = path_str.split('.').map(ToString::to_string).collect();
+    if path.iter().any(String::is_empty) {
+        return None;
+    }
+    Some((target.to_string(), path))
+}
+
+/// Parses `"<target>.control.<action>"` into `(target, action)`.
+pub fn parse_binding_control_endpoint(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let idx = s.find(".control.")?;
+    let target = &s[..idx];
+    let action = &s[idx + ".control.".len()..];
+    if target.is_empty()
+        || target.split('.').any(str::is_empty)
+        || action.is_empty()
+        || action.contains('.')
+    {
+        return None;
+    }
+    Some((target.to_string(), action.to_string()))
+}
+
+fn validate_binding_rules_value(
+    path: &Path,
+    raw: Value,
+) -> Result<(Option<String>, Vec<Value>), String> {
+    let (owner, rules_arr) = match raw {
+        Value::Array(arr) => (None, arr),
+        Value::Object(mut obj) => {
+            if let Some(v) = obj.get("version")
+                && !v.is_number()
+            {
+                return Err(format!(
+                    "{}: \"version\" must be a number",
+                    path.display()
+                ));
+            }
+            let owner = match obj.get("owner") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => {
+                    return Err(format!(
+                        "{}: \"owner\" must be a non-empty string",
+                        path.display()
+                    ));
+                }
+            };
+            let Some(Value::Array(arr)) = obj.remove("bindings") else {
+                return Err(format!(
+                    "{}: expected top-level array or object with \"bindings\": [...]",
+                    path.display()
+                ));
+            };
+            (owner, arr)
+        }
+        _ => {
+            return Err(format!(
+                "{}: expected top-level JSON array or object with \"bindings\": [...]",
+                path.display()
+            ));
+        }
+    };
+
+    let mut seen_ids = std::collections::HashSet::new();
+    for (idx, rule) in rules_arr.iter().enumerate() {
+        let Some(obj) = rule.as_object() else {
+            return Err(format!(
+                "{}: binding[{idx}] must be a JSON object",
+                path.display()
+            ));
+        };
+        if let Some(id_val) = obj.get("id") {
+            let Some(id_str) = id_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(format!(
+                    "{}: binding[{idx}].id must be a non-empty string",
+                    path.display()
+                ));
+            };
+            if !seen_ids.insert(id_str.to_string()) {
+                return Err(format!(
+                    "{}: duplicate binding id '{id_str}'",
+                    path.display()
+                ));
+            }
+        }
+        let Some(from_str) = obj.get("from").and_then(Value::as_str) else {
+            return Err(format!(
+                "{}: binding[{idx}] missing string \"from\"",
+                path.display()
+            ));
+        };
+        if parse_binding_state_endpoint(from_str).is_none() {
+            return Err(format!(
+                "{}: binding[{idx}].from '{}' is invalid (expected \"<target>.state\" or \"<target>.state.<path>\")",
+                path.display(),
+                from_str
+            ));
+        }
+        let Some(to_str) = obj.get("to").and_then(Value::as_str) else {
+            return Err(format!(
+                "{}: binding[{idx}] missing string \"to\"",
+                path.display()
+            ));
+        };
+        if parse_binding_control_endpoint(to_str).is_none() {
+            return Err(format!(
+                "{}: binding[{idx}].to '{}' is invalid (expected \"<target>.control.<action>\")",
+                path.display(),
+                to_str
+            ));
+        }
+        for bool_field in ["enabled", "syncInitial", "skipUndefined", "fanOut"] {
+            if let Some(v) = obj.get(bool_field)
+                && !v.is_boolean()
+            {
+                return Err(format!(
+                    "{}: binding[{idx}].{bool_field} must be a boolean",
+                    path.display()
+                ));
+            }
+        }
+        if let Some(v) = obj.get("param")
+            && v.as_str().map(str::trim).unwrap_or("").is_empty()
+        {
+            return Err(format!(
+                "{}: binding[{idx}].param must be a non-empty string",
+                path.display()
+            ));
+        }
+        if let Some(v) = obj.get("params")
+            && !v.is_object()
+        {
+            return Err(format!(
+                "{}: binding[{idx}].params must be a JSON object",
+                path.display()
+            ));
+        }
+        if let Some(v) = obj.get("map") {
+            let Some(m) = v.as_object() else {
+                return Err(format!(
+                    "{}: binding[{idx}].map must be a JSON object of string paths",
+                    path.display()
+                ));
+            };
+            if m.values().any(|mv| mv.as_str().map(str::trim).unwrap_or("").is_empty()) {
+                return Err(format!(
+                    "{}: binding[{idx}].map values must be non-empty strings",
+                    path.display()
+                ));
+            }
+        }
+        if let Some(v) = obj.get("when")
+            && !v.is_object()
+        {
+            return Err(format!(
+                "{}: binding[{idx}].when must be a JSON object",
+                path.display()
+            ));
+        }
+        for num_field in ["debounceMs", "throttleMs"] {
+            if let Some(v) = obj.get(num_field) {
+                let ok = v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
+                if !ok {
+                    return Err(format!(
+                        "{}: binding[{idx}].{num_field} must be a non-negative number",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok((owner, rules_arr))
+}
+
+/// Discovers and validates an entity's `binding.json` / `bindings.json` file:
+/// 1. Explicit `entity["bindings"]` (or `entity["binding"]`) relative path inside `pkg_dir`.
+/// 2. Implicit `pkg_dir/binding.json` or `pkg_dir/bindings.json` (fails if both exist without
+///    explicit disambiguation in `package.json`).
+pub fn resolve_entity_bindings_json(
+    pkg_dir: &Path,
+    entity: Option<&Value>,
+    is_primary_or_sole: bool,
+) -> Result<Option<Vec<Value>>, String> {
+    let entity_id = entity
+        .and_then(|e| e.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    if let Some(ent) = entity
+        && let Some(explicit) = ent.get("bindings").or_else(|| ent.get("binding"))
+        && !explicit.is_null()
+    {
+        let Some(rel) = explicit.as_str() else {
+            return Err(format!(
+                "{}: entity '{}' \"bindings\" must be a relative path string (e.g. \"binding.json\")",
+                pkg_dir.display(),
+                entity_id
+            ));
+        };
+        if !is_safe_relative_package_path(rel) {
+            return Err(format!(
+                "{}: entity '{}' has unsafe bindings path '{}'",
+                pkg_dir.display(),
+                entity_id,
+                rel
+            ));
+        }
+        let full = pkg_dir.join(rel.trim());
+        if !full.is_file() {
+            return Err(format!(
+                "{}: entity '{}' bindings file '{}' does not exist",
+                pkg_dir.display(),
+                entity_id,
+                rel
+            ));
+        }
+        let raw_text = fs::read_to_string(&full)
+            .map_err(|e| format!("read {}: {e}", full.display()))?;
+        let parsed: Value = serde_json::from_str(&raw_text)
+            .map_err(|e| format!("parse {}: {e}", full.display()))?;
+        let (_owner, rules) = validate_binding_rules_value(&full, parsed)?;
+        return Ok(if rules.is_empty() { None } else { Some(rules) });
+    }
+
+    let b1 = pkg_dir.join("binding.json");
+    let b2 = pkg_dir.join("bindings.json");
+    let has_b1 = b1.is_file();
+    let has_b2 = b2.is_file();
+    if has_b1 && has_b2 {
+        return Err(format!(
+            "{}: ambiguous binding files (both binding.json and bindings.json exist); keep one or set \"bindings\" in package.json",
+            pkg_dir.display()
+        ));
+    }
+    let candidate = if has_b1 {
+        b1
+    } else if has_b2 {
+        b2
+    } else {
+        return Ok(None);
+    };
+
+    let raw_text = fs::read_to_string(&candidate)
+        .map_err(|e| format!("read {}: {e}", candidate.display()))?;
+    let parsed: Value = serde_json::from_str(&raw_text)
+        .map_err(|e| format!("parse {}: {e}", candidate.display()))?;
+    let (owner, rules) = validate_binding_rules_value(&candidate, parsed)?;
+    if let Some(ref own) = owner {
+        if !entity_id.is_empty() && own != entity_id {
+            return Ok(None);
+        }
+    } else if !is_primary_or_sole {
+        return Ok(None);
+    }
+    Ok(if rules.is_empty() { None } else { Some(rules) })
+}
+
 #[cfg(feature = "tsx")]
 fn compile_tsx_project(
     root: &Path,
     entry: &Path,
     root_entity_id: &str,
     root_entity_type: &str,
+    root_bindings: Option<&[Value]>,
 ) -> Result<Bundle, String> {
+    use std::collections::HashSet;
+
     let ui_sets: Vec<SetDescription> = vec![crate::base_registry().into()];
     let entry_rel = entry
         .strip_prefix(root)
@@ -987,15 +1589,40 @@ fn compile_tsx_project(
     let entry_in_subdir = entry_rel.contains('/');
     let entry_stem = strip_script_ext(&entry_rel);
 
+    let (apps_root, shared_dir, pkg_depth) = resolve_fractal_root(root);
+    let shared_prefix = if pkg_depth >= 2 { "../../shared" } else { "../shared" };
+    let has_shared_bindings = shared_dir
+        .as_ref()
+        .is_some_and(|d| d.join("bindings.ts").is_file());
+
     let mut all_files = Vec::new();
     collect_source_files(root, root, &mut all_files);
 
     let mut chunks = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut bfs_seeds: Vec<(PathBuf, String, String)> = Vec::new();
+
+    let has_root_bindings = root_bindings.is_some_and(|b| !b.is_empty());
+    let bindings_field = match root_bindings {
+        Some(rules) if !rules.is_empty() => format!(
+            ", bindings: {}",
+            serde_json::to_string(rules).unwrap_or_else(|_| "[]".to_string())
+        ),
+        _ => String::new(),
+    };
+    let bindings_auto_import = if has_root_bindings && has_shared_bindings {
+        format!("import \"{shared_prefix}/bindings\";\n")
+    } else {
+        String::new()
+    };
     let meta_src = format!(
-        "globalThis.__EWOK_ROOT_ENTITY = {{ id: {}, type: {} }};\n",
+        "globalThis.__EWOK_ROOT_ENTITY = {{ id: {}, type: {}{} }};\n{}",
         serde_json::to_string(root_entity_id).unwrap_or_else(|_| "\"\"".to_string()),
         serde_json::to_string(root_entity_type).unwrap_or_else(|_| "\"app\"".to_string()),
+        bindings_field,
+        bindings_auto_import,
     );
+    seen_ids.insert("__ewok_root_meta".to_string());
     chunks.push(Chunk::source("__ewok_root_meta", meta_src));
 
     let entry_code = if entry_in_subdir {
@@ -1005,41 +1632,55 @@ fn compile_tsx_project(
         for (abs, rel) in all_files {
             let code = compile_file_cached(&abs, &rel, &ui_sets)?;
             let stem = strip_script_ext(&rel);
+            seen_ids.insert(stem.clone());
+            bfs_seeds.push((abs, stem.clone(), code.clone()));
             chunks.push(Chunk::source(stem, code));
         }
         format!("import \"./__ewok_root_meta\";\nimport \"./{entry_stem}\";\n")
     } else {
         let code = compile_file_cached(entry, &entry_rel, &ui_sets)?;
+        bfs_seeds.push((entry.to_path_buf(), "__bundle__".to_string(), code.clone()));
         for (abs, rel) in all_files {
             if abs == entry {
                 continue;
             }
             let c = compile_file_cached(&abs, &rel, &ui_sets)?;
             let stem = strip_script_ext(&rel);
+            seen_ids.insert(stem.clone());
+            bfs_seeds.push((abs, stem.clone(), c.clone()));
             chunks.push(Chunk::source(stem, c));
         }
         format!("import \"./__ewok_root_meta\";\n{code}")
     };
 
     // Inject system shared modules from `/apps/shared/*.{ts,tsx}` under canonical
-    // `../shared/<stem>` chunk ids, which match `../shared/*`, `../../shared/*`,
-    // and `../../../shared/*` after QuickJS `normalize_chunk`.
-    let shared_dir = root
-        .parent()
-        .map(|p| p.join("shared"))
-        .filter(|p| p.is_dir())
-        .or_else(|| {
-            let p = PathBuf::from("/apps/shared");
-            p.is_dir().then_some(p)
-        });
-    if let Some(sdir) = shared_dir {
+    // `../shared/<stem>` (level-1 package) or `../../shared/<stem>` (level-2 nested
+    // standalone package inside a cluster) so every relative import collapses to one
+    // canonical shared chunk instance.
+    if let Some(ref sdir) = shared_dir {
         let mut shared_files = Vec::new();
-        collect_source_files(&sdir, &sdir, &mut shared_files);
+        collect_source_files(sdir, sdir, &mut shared_files);
         for (abs, rel) in shared_files {
-            let code = compile_file_cached(&abs, &format!("../shared/{rel}"), &ui_sets)?;
+            let code = compile_file_cached(&abs, &format!("{shared_prefix}/{rel}"), &ui_sets)?;
             let stem = strip_script_ext(&rel);
-            chunks.push(Chunk::source(format!("../shared/{stem}"), code));
+            let id = format!("{shared_prefix}/{stem}");
+            seen_ids.insert(id.clone());
+            chunks.push(Chunk::source(id, code));
         }
+    }
+
+    // Resolve any transitive external relative imports (e.g. sibling services/widgets
+    // moved outside a cluster to top-level `/apps/`, or sibling services inside the
+    // same cluster when launching a nested standalone widget directly).
+    if let Some(ref aroot) = apps_root {
+        collect_external_relative_chunks(
+            aroot,
+            shared_dir.as_deref(),
+            bfs_seeds,
+            &mut seen_ids,
+            &ui_sets,
+            &mut chunks,
+        )?;
     }
 
     let mut bundle = Bundle::source(entry_code);
@@ -1055,6 +1696,7 @@ fn compile_tsx_project(
     entry: &Path,
     _root_entity_id: &str,
     _root_entity_type: &str,
+    _root_bindings: Option<&[Value]>,
 ) -> Result<Bundle, String> {
     Err(format!(
         "cannot compile {} (runtime built without `tsx` feature)",
@@ -1062,35 +1704,39 @@ fn compile_tsx_project(
     ))
 }
 
-/// Validates the static `package.json` entity dependency graph across `apps_root`:
+/// Validates the static `package.json` entity dependency graph & `binding.json` files across `apps_root`:
 /// 1. Every ID in `dependsOn` (required dependency) must exist in an installed `package.json`.
 ///    Missing targets are only allowed in `optionalDependsOn`.
 /// 2. A `widget` entity must NEVER depend on an `app` entity (`widget -> app` forbidden across
 ///    both `dependsOn` and `optionalDependsOn`).
 /// 3. No cycles (`A -> A` or `A -> B -> ... -> A`) may exist across `dependsOn` + `optionalDependsOn`.
+/// 4. Every entity's `binding.json` / `bindings.json` (or explicit `entity.bindings`) must be valid
+///    JSON with valid endpoints, and any explicit canonical `os.*` entity reference must match
+///    installed entity contracts (`stateParams` / `controlParams` when declared).
 pub fn validate_entity_graph(apps_root: &Path) -> Result<(), String> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     let mut types: HashMap<String, String> = HashMap::new();
     let mut required_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut optional_deps: HashMap<String, HashSet<String>> = HashMap::new();
     let mut all_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut state_keys: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut control_keys: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut entity_bindings_map: Vec<(String, Vec<Value>)> = Vec::new();
 
-    let Ok(rd) = fs::read_dir(apps_root) else {
-        return Ok(());
-    };
-    let mut dirs: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-
-    for dir in dirs {
+    let pkg_dirs = collect_package_dirs(apps_root);
+    for (_slug, dir) in pkg_dirs {
         let Some(pkg) = read_package(&dir) else {
             continue;
         };
         let Some(entities) = pkg.get("entities").and_then(Value::as_array) else {
             continue;
         };
+        let primary_id = primary_launch_entity(&pkg)
+            .and_then(|e| e.get("id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let sole = entities.len() == 1;
         for ent in entities {
             let Some(id) = ent.get("id").and_then(Value::as_str) else {
                 continue;
@@ -1100,6 +1746,7 @@ pub fn validate_entity_graph(apps_root: &Path) -> Result<(), String> {
             };
             types.insert(id.to_string(), kind.to_string());
             let mut req = Vec::new();
+            let mut opt = HashSet::new();
             let mut combined = Vec::new();
             if let Some(arr) = ent.get("dependsOn").and_then(Value::as_array) {
                 for dep in arr {
@@ -1112,12 +1759,49 @@ pub fn validate_entity_graph(apps_root: &Path) -> Result<(), String> {
             if let Some(arr) = ent.get("optionalDependsOn").and_then(Value::as_array) {
                 for dep in arr {
                     if let Some(dep_id) = dep.as_str() {
+                        opt.insert(dep_id.to_string());
                         combined.push(dep_id.to_string());
                     }
                 }
             }
+            if let Some(arr) = ent.get("stateParams").and_then(Value::as_array) {
+                let mut sk = HashSet::new();
+                for sp in arr {
+                    if let Some(k) = sp.get("key").and_then(Value::as_str) {
+                        sk.insert(k.to_string());
+                    }
+                }
+                if !sk.is_empty() {
+                    state_keys.insert(id.to_string(), sk);
+                }
+            }
+            if let Some(arr) = ent.get("controlParams").and_then(Value::as_array) {
+                let mut ck = HashSet::new();
+                for cp in arr {
+                    if let Some(k) = cp.get("key").and_then(Value::as_str) {
+                        ck.insert(k.to_string());
+                    }
+                    if let Some(aliases) = cp.get("aliases").and_then(Value::as_array) {
+                        for a in aliases {
+                            if let Some(as_str) = a.as_str() {
+                                ck.insert(as_str.to_string());
+                            }
+                        }
+                    }
+                }
+                if !ck.is_empty() {
+                    control_keys.insert(id.to_string(), ck);
+                }
+            }
             required_deps.insert(id.to_string(), req);
+            optional_deps.insert(id.to_string(), opt);
             all_deps.insert(id.to_string(), combined);
+
+            let is_primary_or_sole = sole || primary_id.as_deref() == Some(id);
+            if let Some(rules) = resolve_entity_bindings_json(&dir, Some(ent), is_primary_or_sole)?
+            {
+                entity_bindings_map.push((id.to_string(), rules));
+            }
         }
     }
 
@@ -1193,6 +1877,59 @@ pub fn validate_entity_graph(apps_root: &Path) -> Result<(), String> {
             dfs(&id, &all_deps, &mut state, &mut path)?;
         }
     }
+
+    // Rule 4: Validate explicit canonical entity references inside `binding.json`.
+    let is_canonical_entity = |target: &str| {
+        (target.starts_with("os.app.") || target.starts_with("os.widget."))
+            && target.split('.').count() >= 3
+    };
+    for (owner_id, rules) in entity_bindings_map {
+        let opt_set = optional_deps.get(&owner_id);
+        for rule in rules {
+            let Some(obj) = rule.as_object() else {
+                continue;
+            };
+            if let Some(from_str) = obj.get("from").and_then(Value::as_str)
+                && let Some((target, path_segs)) = parse_binding_state_endpoint(from_str)
+                && is_canonical_entity(&target)
+            {
+                if !types.contains_key(&target) {
+                    let is_opt = opt_set.is_some_and(|s| s.contains(&target));
+                    if !is_opt {
+                        return Err(format!(
+                            "binding in '{owner_id}' references unknown entity '{target}' in from='{from_str}'"
+                        ));
+                    }
+                } else if let Some(first_key) = path_segs.first()
+                    && let Some(declared) = state_keys.get(&target)
+                    && !declared.contains(first_key)
+                {
+                    return Err(format!(
+                        "binding in '{owner_id}' references undeclared state key '{first_key}' on '{target}' in from='{from_str}'"
+                    ));
+                }
+            }
+            if let Some(to_str) = obj.get("to").and_then(Value::as_str)
+                && let Some((target, action)) = parse_binding_control_endpoint(to_str)
+                && is_canonical_entity(&target)
+            {
+                if !types.contains_key(&target) {
+                    let is_opt = opt_set.is_some_and(|s| s.contains(&target));
+                    if !is_opt {
+                        return Err(format!(
+                            "binding in '{owner_id}' references unknown entity '{target}' in to='{to_str}'"
+                        ));
+                    }
+                } else if let Some(declared) = control_keys.get(&target)
+                    && !declared.contains(&action)
+                {
+                    return Err(format!(
+                        "binding in '{owner_id}' references undeclared control action '{action}' on '{target}' in to='{to_str}'"
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1223,28 +1960,26 @@ pub fn load_embedded_entity_chunks(
         ));
     }
 
-    let rd = fs::read_dir(apps_root)
-        .map_err(|e| format!("[load_error] read apps root {}: {e}", apps_root.display()))?;
-    let mut dirs: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
+    if !apps_root.is_dir() {
+        return Err(format!(
+            "[load_error] read apps root {}: directory does not exist",
+            apps_root.display()
+        ));
+    }
 
-    let mut found: Option<(String, PathBuf, String, String)> = None;
-    for dir in dirs {
-        let Some(pkg_name) = dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if pkg_name == "shared" || pkg_name.starts_with('.') {
-            continue;
-        }
+    let mut found: Option<(String, PathBuf, String, String, Value, bool)> = None;
+    for (rel_slug, dir) in collect_package_dirs(apps_root) {
         let Some(pkg) = read_package(&dir) else {
             continue;
         };
         let Some(entities) = pkg.get("entities").and_then(Value::as_array) else {
             continue;
         };
+        let primary_id = primary_launch_entity(&pkg)
+            .and_then(|e| e.get("id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let sole = entities.len() == 1;
         for ent in entities {
             if ent.get("id").and_then(Value::as_str) == Some(entity_id) {
                 let target_type = ent
@@ -1257,7 +1992,15 @@ pub fn load_embedded_entity_chunks(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                found = Some((pkg_name.to_string(), dir.clone(), target_type, entry_rel));
+                let is_primary_or_sole = sole || primary_id.as_deref() == Some(entity_id);
+                found = Some((
+                    rel_slug,
+                    dir,
+                    target_type,
+                    entry_rel,
+                    ent.clone(),
+                    is_primary_or_sole,
+                ));
                 break;
             }
         }
@@ -1266,10 +2009,18 @@ pub fn load_embedded_entity_chunks(
         }
     }
 
-    let Some((pkg_name, pkg_dir, target_type, entry_rel)) = found else {
+    let Some((rel_slug, pkg_dir, target_type, entry_rel, ent_val, is_primary_or_sole)) = found
+    else {
         return Err(format!(
             "[not_found] entity '{entity_id}' is not installed"
         ));
+    };
+
+    let embedded_bindings = if service_channel {
+        None
+    } else {
+        resolve_entity_bindings_json(&pkg_dir, Some(&ent_val), is_primary_or_sole)
+            .map_err(|e| format!("[load_error] {e}"))?
     };
 
     if service_channel {
@@ -1297,12 +2048,31 @@ pub fn load_embedded_entity_chunks(
         ));
     }
 
+    // For a nested entity inside a cluster (e.g. `music/music-player-widget`), compile
+    // from the enclosing cluster root (`apps/music`) under `__pkg/music/<rel>` so both
+    // sibling imports (`../music-service/...`) and shared imports (`../../shared/...`)
+    // resolve identically whether nested or promoted to top-level `/apps/`.
+    let (compile_root, compile_slug, entry_from_root) = match rel_slug.split_once('/') {
+        Some((cluster, sub)) => (
+            apps_root.join(cluster),
+            cluster.to_string(),
+            format!("{sub}/{}", entry_rel.replace('\\', "/")),
+        ),
+        None => (
+            pkg_dir.clone(),
+            rel_slug.clone(),
+            entry_rel.replace('\\', "/"),
+        ),
+    };
+
     let ui_sets: Vec<SetDescription> = vec![crate::base_registry().into()];
     let mut chunks = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut bfs_seeds: Vec<(PathBuf, String, String)> = Vec::new();
 
-    // Bridge `/apps/shared/*` under `__pkg/shared/<stem>` so `../../shared/*` (from
-    // depth 1) and `../../../shared/*` (from depth 2) inside `__pkg/<pkg>/...` resolve
-    // to the exact same canonical shared modules.
+    // Bridge `/apps/shared/*` under `__pkg/shared/<stem>` so `../shared/*` (from
+    // depth 0 inside `__pkg/<pkg>/File.tsx`) and `../../shared/*` (from depth 1
+    // inside `__pkg/<cluster>/<sub-entity>/File.tsx`) resolve to canonical shared modules.
     let shared_dir = apps_root.join("shared");
     if shared_dir.is_dir() {
         let mut shared_files = Vec::new();
@@ -1315,28 +2085,54 @@ pub fn load_embedded_entity_chunks(
             } else {
                 compile_file_cached(&abs, &format!("../shared/{rel}"), &ui_sets)?
             };
+            seen_ids.insert(id.clone());
             chunks.push(Chunk::source(id, code));
         }
     }
 
-    // Compile all source files of the target package under isolated `__pkg/<pkg>/<stem>`.
+    // Compile all source files of the target package (or enclosing cluster) under
+    // isolated `__pkg/<compile_slug>/<stem>`.
     let mut pkg_files = Vec::new();
-    collect_source_files(&pkg_dir, &pkg_dir, &mut pkg_files);
+    collect_source_files(&compile_root, &compile_root, &mut pkg_files);
     for (abs, rel) in pkg_files {
-        let code = compile_file_cached(&abs, &format!("__pkg/{pkg_name}/{rel}"), &ui_sets)?;
+        let code = compile_file_cached(&abs, &format!("__pkg/{compile_slug}/{rel}"), &ui_sets)?;
         let stem = strip_script_ext(&rel);
-        chunks.push(Chunk::source(format!("__pkg/{pkg_name}/{stem}"), code));
+        let id = format!("__pkg/{compile_slug}/{stem}");
+        seen_ids.insert(id.clone());
+        bfs_seeds.push((abs, id.clone(), code.clone()));
+        chunks.push(Chunk::source(id, code));
     }
 
-    let entry_stem = strip_script_ext(&entry_rel.replace('\\', "/"));
+    // Also pull in any transitive external relative imports (e.g. a top-level widget
+    // importing a top-level `../foo-service/FooService`, or a nested widget importing
+    // an external `../../bar-service/BarService`).
+    collect_external_relative_chunks(
+        apps_root,
+        shared_dir.is_dir().then_some(shared_dir.as_path()),
+        bfs_seeds,
+        &mut seen_ids,
+        &ui_sets,
+        &mut chunks,
+    )?;
+
+    let entry_stem = strip_script_ext(&entry_from_root);
+    let bindings_prop = match embedded_bindings {
+        Some(ref rules) if !rules.is_empty() => format!(
+            ", bindings: {}",
+            serde_json::to_string(rules).unwrap_or_else(|_| "[]".to_string())
+        ),
+        _ => String::new(),
+    };
     let shim = format!(
-        "import * as __mod from \"../__pkg/{pkg_name}/{entry_stem}\";\n\
-         export const __ewokEntity = {{ id: {}, type: {}, pkg: {}, chunkPrefix: {} }};\n\
+        "import * as __mod from \"../__pkg/{compile_slug}/{entry_stem}\";\n\
+         export const __ewokEntity = {{ id: {}, type: {}, pkg: {}, chunkPrefix: {}{} }};\n\
          export default __mod;\n",
         serde_json::to_string(entity_id).unwrap_or_else(|_| "\"\"".to_string()),
         serde_json::to_string(&target_type).unwrap_or_else(|_| "\"widget\"".to_string()),
-        serde_json::to_string(&pkg_name).unwrap_or_else(|_| "\"\"".to_string()),
-        serde_json::to_string(&format!("__pkg/{pkg_name}/")).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::to_string(&rel_slug).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::to_string(&format!("__pkg/{compile_slug}/"))
+            .unwrap_or_else(|_| "\"\"".to_string()),
+        bindings_prop,
     );
     chunks.push(Chunk::source(chunk_id.to_string(), shim));
     Ok(chunks)
@@ -1557,7 +2353,7 @@ mod tests {
         let apps_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps");
         assert!(validate_entity_graph(&apps_root).is_ok());
 
-        // Allowed: app embeds widget
+        // Allowed: app embeds top-level standalone widget (`apps/weather-widget/`)
         let chunks = load_embedded_entity_chunks(
             &apps_root,
             "os.app.Hello",
@@ -1565,10 +2361,24 @@ mod tests {
             "ext/os.widget.Weather.js",
             true,
         )
-        .expect("app embedding widget must succeed");
+        .expect("app embedding top-level standalone widget must succeed");
         assert_eq!(chunks.last().unwrap().id, "ext/os.widget.Weather.js");
-        assert!(chunks.iter().any(|c| c.id == "__pkg/weather/widget/WeatherWidget"));
-        assert!(chunks.iter().any(|c| c.id == "__pkg/weather/service/weatherService"));
+        assert!(chunks.iter().any(|c| c.id == "__pkg/weather-widget/WeatherWidget"));
+        assert!(chunks.iter().any(|c| c.id == "__pkg/weather-widget/weather-service/WeatherService"));
+
+        // Allowed: app embeds nested cluster widget (`apps/music/music-player-widget/`)
+        // and resolves sibling `../music-service/MusicService` under `__pkg/music/...`
+        let nested_chunks = load_embedded_entity_chunks(
+            &apps_root,
+            "os.app.Hello",
+            "app",
+            "ext/os.widget.MusicPlayer.js",
+            true,
+        )
+        .expect("app embedding nested cluster widget must succeed");
+        assert_eq!(nested_chunks.last().unwrap().id, "ext/os.widget.MusicPlayer.js");
+        assert!(nested_chunks.iter().any(|c| c.id == "__pkg/music/music-player-widget/MusicPlayerWidget"));
+        assert!(nested_chunks.iter().any(|c| c.id == "__pkg/music/music-service/MusicService"));
 
         // Allowed: widget embeds widget (same-level)
         assert!(load_embedded_entity_chunks(
@@ -1648,5 +2458,277 @@ mod tests {
         .err()
         .expect("service cannot be embedded as UI");
         assert!(err.starts_with("[type_mismatch]"), "unexpected err: {err}");
+    }
+
+    #[cfg(feature = "tsx")]
+    #[test]
+    fn fractal_entities_work_inside_outside_and_hybrid_in_runtime_and_embed() {
+        let base = std::env::temp_dir().join(format!("nsh_fractal_rt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1) Inside cluster: `demo/demo-widget/` (standalone) imports sibling `../demo-service/DemoService` + `../../shared/util`
+        let c_in = base.join("inside");
+        fs::create_dir_all(c_in.join("shared")).unwrap();
+        fs::create_dir_all(c_in.join("demo/demo-service")).unwrap();
+        fs::create_dir_all(c_in.join("demo/demo-widget")).unwrap();
+        fs::create_dir_all(c_in.join("demo/demo-skill")).unwrap();
+        fs::write(c_in.join("shared/util.ts"), "export const TAG = \"ewok\";\n").unwrap();
+        fs::write(
+            c_in.join("demo/demo-service/package.json"),
+            r#"{"name":"@ewok/demo-service","version":"1.0.0","entities":[{"id":"os.service.Demo","type":"service","entry":"DemoService.ts"}]}"#,
+        ).unwrap();
+        fs::write(
+            c_in.join("demo/demo-service/DemoService.ts"),
+            "import { TAG } from \"../../shared/util\";\nexport const label = () => `${TAG}:inside`;\n",
+        ).unwrap();
+        fs::write(
+            c_in.join("demo/demo-widget/package.json"),
+            r#"{"name":"@ewok/demo-widget","version":"1.0.0","entities":[{"id":"os.widget.Demo","type":"widget","standalone":true,"entry":"DemoWidget.tsx","dependsOn":["os.service.Demo"]}]}"#,
+        ).unwrap();
+        fs::write(
+            c_in.join("demo/demo-widget/DemoWidget.tsx"),
+            "import { Text } from \"nsh\";\nimport { TAG } from \"../../shared/util\";\nimport { label } from \"../demo-service/DemoService\";\nexport function DemoWidget() { return <Text>{`${TAG}:${label()}`}</Text>; }\n",
+        ).unwrap();
+        fs::write(
+            c_in.join("demo/demo-skill/package.json"),
+            r#"{"name":"@ewok/demo-skill","version":"1.0.0","entities":[{"id":"os.skill.Demo","type":"skill","entry":"SKILL.md"}]}"#,
+        ).unwrap();
+        fs::write(c_in.join("demo/demo-skill/SKILL.md"), "# Demo\n").unwrap();
+        fs::write(
+            c_in.join("demo/package.json"),
+            r#"{"name":"@ewok/demo","version":"1.0.0","entities":[{"id":"os.app.Demo","type":"app","entry":"Demo.tsx","dependsOn":["os.widget.Demo","os.service.Demo"]}]}"#,
+        ).unwrap();
+        fs::write(
+            c_in.join("demo/Demo.tsx"),
+            "import { View } from \"nsh\";\nimport { DemoWidget } from \"./demo-widget/DemoWidget\";\nexport function Demo() { return <View><DemoWidget /></View>; }\n",
+        ).unwrap();
+
+        assert!(validate_entity_graph(&c_in).is_ok());
+        // Direct standalone launch of nested `demo/demo-widget` pulls sibling `../demo-service/DemoService` + `../../shared/util`
+        let loaded_w = load_app(c_in.join("demo/demo-widget").to_str().unwrap(), None)
+            .expect("nested standalone widget must load");
+        assert!(loaded_w.bundle.chunks.iter().any(|c| c.id == "../demo-service/DemoService"));
+        assert!(loaded_w.bundle.chunks.iter().any(|c| c.id == "../../shared/util"));
+        // Dynamic embed of nested widget & service
+        let emb_w = load_embedded_entity_chunks(&c_in, "os.app.Host", "app", "ext/os.widget.Demo.js", true)
+            .expect("embed nested widget");
+        assert!(emb_w.iter().any(|c| c.id == "__pkg/demo/demo-service/DemoService"));
+        let emb_s = load_embedded_entity_chunks(&c_in, "os.app.Host", "app", "ext/svc.os.service.Demo.js", true)
+            .expect("load nested service");
+        assert!(emb_s.iter().any(|c| c.id == "__pkg/demo/demo-service/DemoService"));
+
+        // 2) Outside standalone + Hybrid: `demo-service/` at top-level `/apps/demo-service/`,
+        //    `demo-widget/` at `/apps/demo/demo-widget/` (hybrid) AND `other-widget/` at `/apps/other-widget/` (fully outside)
+        let c_out = base.join("outside_hybrid");
+        fs::create_dir_all(c_out.join("shared")).unwrap();
+        fs::create_dir_all(c_out.join("demo-service")).unwrap();
+        fs::create_dir_all(c_out.join("demo/demo-widget")).unwrap();
+        fs::create_dir_all(c_out.join("other-widget")).unwrap();
+        fs::create_dir_all(c_out.join("demo-skill")).unwrap();
+        fs::write(c_out.join("shared/util.ts"), "export const TAG = \"ewok\";\n").unwrap();
+        fs::write(
+            c_out.join("demo-service/package.json"),
+            r#"{"name":"@ewok/demo-service","version":"1.0.0","entities":[{"id":"os.service.Demo","type":"service","entry":"DemoService.ts"}]}"#,
+        ).unwrap();
+        fs::write(
+            c_out.join("demo-service/DemoService.ts"),
+            "import { TAG } from \"../shared/util\";\nexport const label = () => `${TAG}:reused`;\n",
+        ).unwrap();
+        fs::write(
+            c_out.join("demo/demo-widget/package.json"),
+            r#"{"name":"@ewok/demo-widget","version":"1.0.0","entities":[{"id":"os.widget.Demo","type":"widget","standalone":true,"entry":"DemoWidget.tsx","dependsOn":["os.service.Demo"]}]}"#,
+        ).unwrap();
+        fs::write(
+            c_out.join("demo/demo-widget/DemoWidget.tsx"),
+            "import { Text } from \"nsh\";\nimport { TAG } from \"../../shared/util\";\nimport { label } from \"../../demo-service/DemoService\";\nexport function DemoWidget() { return <Text>{`${TAG}:${label()}`}</Text>; }\n",
+        ).unwrap();
+        fs::write(
+            c_out.join("demo/package.json"),
+            r#"{"name":"@ewok/demo","version":"1.0.0","entities":[{"id":"os.app.Demo","type":"app","entry":"Demo.tsx","dependsOn":["os.widget.Demo","os.service.Demo"]}]}"#,
+        ).unwrap();
+        fs::write(
+            c_out.join("demo/Demo.tsx"),
+            "import { View } from \"nsh\";\nimport { DemoWidget } from \"./demo-widget/DemoWidget\";\nexport function Demo() { return <View><DemoWidget /></View>; }\n",
+        ).unwrap();
+        fs::write(
+            c_out.join("other-widget/package.json"),
+            r#"{"name":"@ewok/other-widget","version":"1.0.0","entities":[{"id":"os.widget.Other","type":"widget","standalone":true,"entry":"OtherWidget.tsx","dependsOn":["os.service.Demo"]}]}"#,
+        ).unwrap();
+        fs::write(
+            c_out.join("other-widget/OtherWidget.tsx"),
+            "import { Text } from \"nsh\";\nimport { label } from \"../demo-service/DemoService\";\nexport function OtherWidget() { return <Text>{label()}</Text>; }\n",
+        ).unwrap();
+        fs::write(
+            c_out.join("demo-skill/package.json"),
+            r#"{"name":"@ewok/demo-skill","version":"1.0.0","entities":[{"id":"os.skill.Demo","type":"skill","entry":"SKILL.md"}]}"#,
+        ).unwrap();
+        fs::write(c_out.join("demo-skill/SKILL.md"), "# Demo Skill\n").unwrap();
+
+        assert!(validate_entity_graph(&c_out).is_ok());
+
+        // App `demo/` transitively pulls top-level `../demo-service/DemoService` via `./demo-widget/DemoWidget`
+        let loaded_app = load_app(c_out.join("demo").to_str().unwrap(), None)
+            .expect("hybrid cluster app must load");
+        assert!(loaded_app.bundle.chunks.iter().any(|c| c.id == "../demo-service/DemoService"));
+        assert!(loaded_app.bundle.chunks.iter().any(|c| c.id == "../shared/util"));
+
+        // Nested standalone widget `demo/demo-widget` pulls top-level `../../demo-service/DemoService` + `../../shared/util`
+        let loaded_hw = load_app(c_out.join("demo/demo-widget").to_str().unwrap(), None)
+            .expect("hybrid nested standalone widget must load");
+        assert!(loaded_hw.bundle.chunks.iter().any(|c| c.id == "../../demo-service/DemoService"));
+        assert!(loaded_hw.bundle.chunks.iter().any(|c| c.id == "../../shared/util"));
+
+        // Top-level standalone widget `other-widget` reuses top-level `../demo-service/DemoService`
+        let loaded_ow = load_app(c_out.join("other-widget").to_str().unwrap(), None)
+            .expect("standalone top-level widget must load");
+        assert!(loaded_ow.bundle.chunks.iter().any(|c| c.id == "../demo-service/DemoService"));
+
+        // Dynamic embed of BOTH hybrid nested widget AND top-level widget pulls `__pkg/demo-service/DemoService`
+        let emb_hw = load_embedded_entity_chunks(&c_out, "os.app.Host", "app", "ext/os.widget.Demo.js", true)
+            .expect("embed hybrid nested widget");
+        assert!(emb_hw.iter().any(|c| c.id == "__pkg/demo-service/DemoService"));
+        let emb_ow = load_embedded_entity_chunks(&c_out, "os.app.Host", "app", "ext/os.widget.Other.js", true)
+            .expect("embed top-level widget reusing top-level service");
+        assert!(emb_ow.iter().any(|c| c.id == "__pkg/demo-service/DemoService"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn binding_json_discovery_validation_and_injection() {
+        let base = std::env::temp_dir().join(format!(
+            "ewok_binding_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("shared")).unwrap();
+        fs::create_dir_all(base.join("src-widget")).unwrap();
+        fs::create_dir_all(base.join("dst-widget")).unwrap();
+        fs::create_dir_all(base.join("composite-widget")).unwrap();
+        fs::create_dir_all(base.join("host-app")).unwrap();
+
+        fs::write(base.join("shared/bindings.ts"), "export const READY = true;\n").unwrap();
+        fs::write(
+            base.join("src-widget/package.json"),
+            r#"{"name":"@ewok/src-widget","version":"1.0.0","entities":[{"id":"os.widget.Src","type":"widget","entry":"Src.tsx","stateParams":[{"key":"city","type":"string"}]}]}"#,
+        ).unwrap();
+        fs::write(
+            base.join("src-widget/Src.tsx"),
+            "import { Text } from \"nsh\";\nexport function Src() { return <Text>src</Text>; }\n",
+        ).unwrap();
+
+        fs::write(
+            base.join("dst-widget/package.json"),
+            r#"{"name":"@ewok/dst-widget","version":"1.0.0","entities":[{"id":"os.widget.Dst","type":"widget","entry":"Dst.tsx","controlParams":[{"key":"setCity"}]}]}"#,
+        ).unwrap();
+        fs::write(
+            base.join("dst-widget/Dst.tsx"),
+            "import { Text } from \"nsh\";\nexport function Dst() { return <Text>dst</Text>; }\n",
+        ).unwrap();
+
+        // Embedded composite widget using implicit `binding.json`
+        fs::write(
+            base.join("composite-widget/package.json"),
+            r#"{"name":"@ewok/composite-widget","version":"1.0.0","entities":[{"id":"os.widget.Composite","type":"widget","entry":"Composite.tsx","dependsOn":["os.widget.Src","os.widget.Dst"]}]}"#,
+        ).unwrap();
+        fs::write(
+            base.join("composite-widget/Composite.tsx"),
+            "import { View } from \"nsh\";\nexport function Composite() { return <View />; }\n",
+        ).unwrap();
+        fs::write(
+            base.join("composite-widget/binding.json"),
+            r#"{"version":1,"bindings":[{"id":"inner","from":"os.widget.Src.state.city","to":"os.widget.Dst.control.setCity","param":"city"}]}"#,
+        ).unwrap();
+
+        // Root host app using explicit `bindings` path in `package.json`
+        fs::write(
+            base.join("host-app/package.json"),
+            r#"{"name":"@ewok/host-app","version":"1.0.0","entities":[{"id":"os.app.Host","type":"app","entry":"Host.tsx","bindings":"custom.binding.json","dependsOn":["os.widget.Composite"]}]}"#,
+        ).unwrap();
+        fs::write(
+            base.join("host-app/Host.tsx"),
+            "import { View } from \"nsh\";\nexport function Host() { return <View />; }\n",
+        ).unwrap();
+        fs::write(
+            base.join("host-app/custom.binding.json"),
+            r#"[{"id":"outer","from":"panel.state.city","to":"self.control.onCity","param":"city"}]"#,
+        ).unwrap();
+
+        // 1) Valid graph & binding contracts pass
+        validate_entity_graph(&base).expect("valid binding.json files must pass");
+
+        // 2) Root app injects `bindings` + auto-imports `../shared/bindings`
+        let loaded = load_app(base.join("host-app").to_str().unwrap(), None)
+            .expect("host app with binding.json must load");
+        let meta_chunk = loaded
+            .bundle
+            .chunks
+            .iter()
+            .find(|c| c.id == "__ewok_root_meta")
+            .expect("root meta chunk");
+        let meta_src = format!("{:?}", meta_chunk.code);
+        assert!(meta_src.contains("bindings:"), "root meta must include bindings: {meta_src}");
+        assert!(
+            meta_src.contains("../shared/bindings"),
+            "root meta must auto-import ../shared/bindings: {meta_src}"
+        );
+
+        // 3) Embedded widget injects `bindings` into `__ewokEntity`
+        let emb = load_embedded_entity_chunks(
+            &base,
+            "os.app.Host",
+            "app",
+            "ext/os.widget.Composite.js",
+            true,
+        )
+        .expect("embedded composite widget must load");
+        let shim = emb
+            .iter()
+            .find(|c| c.id == "ext/os.widget.Composite.js")
+            .expect("embedded shim chunk");
+        let shim_src = format!("{:?}", shim.code);
+        assert!(
+            shim_src.contains("os.widget.Src.state.city"),
+            "embedded shim must include bindings from binding.json: {shim_src}"
+        );
+
+        // 4) Undeclared control action on canonical entity ID fails static validation
+        fs::write(
+            base.join("composite-widget/binding.json"),
+            r#"{"bindings":[{"from":"os.widget.Src.state.city","to":"os.widget.Dst.control.nonExistent"}]}"#,
+        ).unwrap();
+        let err = validate_entity_graph(&base).unwrap_err();
+        assert!(err.contains("undeclared control action"), "unexpected err: {err}");
+
+        // 5) Undeclared state key on canonical entity ID fails static validation
+        fs::write(
+            base.join("composite-widget/binding.json"),
+            r#"{"bindings":[{"from":"os.widget.Src.state.typoKey","to":"os.widget.Dst.control.setCity"}]}"#,
+        ).unwrap();
+        let err = validate_entity_graph(&base).unwrap_err();
+        assert!(err.contains("undeclared state key"), "unexpected err: {err}");
+
+        // 6) Ambiguous `binding.json` + `bindings.json` fails static validation
+        fs::write(
+            base.join("composite-widget/binding.json"),
+            r#"{"bindings":[{"from":"a.state.x","to":"b.control.y"}]}"#,
+        ).unwrap();
+        fs::write(
+            base.join("composite-widget/bindings.json"),
+            r#"{"bindings":[{"from":"a.state.x","to":"b.control.y"}]}"#,
+        ).unwrap();
+        let err = validate_entity_graph(&base).unwrap_err();
+        assert!(err.contains("ambiguous binding files"), "unexpected err: {err}");
+        let _ = fs::remove_file(base.join("composite-widget/bindings.json"));
+
+        // 7) Path traversal in explicit `bindings` fails static validation
+        fs::write(
+            base.join("host-app/package.json"),
+            r#"{"name":"@ewok/host-app","version":"1.0.0","entities":[{"id":"os.app.Host","type":"app","entry":"Host.tsx","bindings":"../escape.json"}]}"#,
+        ).unwrap();
+        let err = validate_entity_graph(&base).unwrap_err();
+        assert!(err.contains("unsafe bindings path"), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

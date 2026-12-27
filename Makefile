@@ -486,7 +486,7 @@ endif
 $(EWOK_OUT)/wland: scripts/build-raspix-wland.sh | $(EWOK_OUT)
 	EWOKOS_DIR="$(EWOKOS_DIR)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" EWOK_CC="$(EWOK_CC)" EWOK_LD="$(EWOK_LD)" ./scripts/build-raspix-wland.sh
 
-$(EWOK_OUT)/btd: scripts/build-raspix-btd.sh boards/raspi-zero2w/bt_firmware/SYN43430A1.hcd boards/raspi-zero2w/bt_firmware/SYN43430B0.hcd | $(EWOK_OUT)
+$(EWOK_OUT)/btd: scripts/build-raspix-btd.sh boards/raspi-zero2w/btd_sbc.h boards/raspi-zero2w/btd_sbc.c boards/raspi-zero2w/btd_a2dp.h boards/raspi-zero2w/btd_a2dp.c boards/raspi-zero2w/bt_firmware/SYN43430A1.hcd boards/raspi-zero2w/bt_firmware/SYN43430B0.hcd | $(EWOK_OUT)
 	EWOKOS_DIR="$(EWOKOS_DIR)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" EWOK_CC="$(EWOK_CC)" EWOK_LD="$(EWOK_LD)" ./scripts/build-raspix-btd.sh
 
 $(EWOK_OUT)/deskhold: $(call ewok_objs,sbin/deskhold) | $(EWOK_OUT)

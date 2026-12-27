@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/studio3d-skill",
+  "version": "1.0.0",
+  "description": "Control real-time 3D scene rendering, shading, lighting, camera orbit, and target FPS in Studio 3D.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Studio3d",
+      "type": "skill",
+      "name": "studio3d",
+      "entry": "SKILL.md",
+      "description": "Control real-time 3D scene rendering, shading, lighting, camera orbit, and target FPS in Studio 3D."
+    }
+  ]
+}

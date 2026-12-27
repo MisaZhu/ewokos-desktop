@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/prism-skill",
+  "version": "1.0.0",
+  "description": "Test Desk Protocol v1.2 backdrop blur, window transforms, Expose, live capture mirroring, click-through portals, and 3D subsurfaces.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Prism",
+      "type": "skill",
+      "name": "prism",
+      "entry": "SKILL.md",
+      "description": "Test Desk Protocol v1.2 backdrop blur, window transforms, Expose, live capture mirroring, click-through portals, and 3D subsurfaces."
+    }
+  ]
+}

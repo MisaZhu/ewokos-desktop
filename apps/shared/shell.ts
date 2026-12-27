@@ -6,14 +6,22 @@
 
 import { host, signal } from "nsh";
 import {
+  type AppVisibilityConfig,
+  DEFAULT_APP_VISIBILITY,
+  normalizeAppVisibility,
+} from "./appVisibility";
+import {
   DEFAULT_THEME_PREFS,
   fetchResolvedTheme,
   getResolvedTheme,
   GLASS_TINTS,
+  type GlassMode,
   type GlassStyle,
   type GlassTintId,
-  type ResolvedTheme,
+  registerResolvedTheme,
+  type ResolvedThemePayload,
   resolveTokens,
+  type StyleId,
   type ThemeTokens,
 } from "./theme";
 
@@ -52,7 +60,10 @@ export interface AppEntry {
   id: string;
   shortId: string;
   name: string;
-  role: "app" | "shell";
+  role: "app" | "shell" | "widget";
+  entityType?: "app" | "widget" | "service" | "skill";
+  package?: string;
+  version?: string;
   path: string;
   icon: string;
   category: string;
@@ -101,7 +112,10 @@ export interface InsetsInfo {
 
 export interface ShellPrefs {
   theme: string;
+  style: StyleId;
+  glassMode: GlassMode;
   accent: string;
+  arTint?: string;
   glassStyle: GlassStyle;
   glassRadius: number;
   glassTint: GlassTintId;
@@ -116,11 +130,15 @@ export interface ShellPrefs {
   wifiEnabled?: boolean;
   wifiNetwork?: string;
   bluetoothEnabled?: boolean;
+  appVisibility?: AppVisibilityConfig;
 }
 
 export const DEFAULT_SHELL_PREFS: ShellPrefs = {
   theme: DEFAULT_THEME_PREFS.theme,
+  style: DEFAULT_THEME_PREFS.style,
+  glassMode: DEFAULT_THEME_PREFS.glassMode,
   accent: DEFAULT_THEME_PREFS.accent,
+  arTint: DEFAULT_THEME_PREFS.arTint,
   glassStyle: DEFAULT_THEME_PREFS.glassStyle,
   glassRadius: DEFAULT_THEME_PREFS.glassRadius,
   glassTint: DEFAULT_THEME_PREFS.glassTint,
@@ -135,6 +153,7 @@ export const DEFAULT_SHELL_PREFS: ShellPrefs = {
   wifiEnabled: true,
   wifiNetwork: "EwokNet-5G",
   bluetoothEnabled: true,
+  appVisibility: DEFAULT_APP_VISIBILITY,
 };
 
 export const shellDisplay = signal<Display | null>(null);
@@ -151,16 +170,16 @@ export const shellInsets = signal<InsetsInfo>({
 });
 
 let cachedPrefsRef: ShellPrefs | null = null;
-let cachedResolvedRef: ResolvedTheme | null = null;
+let cachedResolvedRef: ResolvedThemePayload | undefined = undefined;
 let cachedTokens: ThemeTokens | null = null;
 
 export const shellTokens = (): ThemeTokens => {
   const p = shellPrefs();
-  const resolved = getResolvedTheme();
+  const resolved = getResolvedTheme(p.theme, p.style, p.glassMode);
   if (p !== cachedPrefsRef || resolved !== cachedResolvedRef || cachedTokens === null) {
     cachedPrefsRef = p;
     cachedResolvedRef = resolved;
-    cachedTokens = resolveTokens(p, resolved);
+    cachedTokens = resolveTokens(p);
   }
   return cachedTokens;
 };
@@ -169,12 +188,21 @@ function call<T>(name: string, data: unknown = {}): Promise<T> {
   return host.call(`ewok.${name}`, data) as Promise<T>;
 }
 
-export function mergeShellPrefs(raw: Partial<ShellPrefs> | null | undefined): ShellPrefs {
+export function mergeShellPrefs(
+  raw: (Partial<ShellPrefs> & { resolvedTheme?: unknown }) | null | undefined,
+): ShellPrefs {
   const cur = shellPrefs();
   if (!raw || typeof raw !== "object") return cur;
+  if (raw.resolvedTheme) {
+    registerResolvedTheme(raw.resolvedTheme);
+  }
   const next: ShellPrefs = {
     theme: typeof raw.theme === "string" && raw.theme ? raw.theme : cur.theme,
+    style: typeof raw.style === "string" ? raw.style.trim() : cur.style,
+    glassMode:
+      raw.glassMode === "light" || raw.glassMode === "dark" ? raw.glassMode : cur.glassMode,
     accent: typeof raw.accent === "string" && raw.accent ? raw.accent : cur.accent,
+    arTint: typeof raw.arTint === "string" && raw.arTint ? raw.arTint : cur.arTint,
     glassStyle:
       raw.glassStyle === "blur" ? "blur" : raw.glassStyle === "acrylic" ? "acrylic" : cur.glassStyle,
     glassRadius:
@@ -212,10 +240,20 @@ export function mergeShellPrefs(raw: Partial<ShellPrefs> | null | undefined): Sh
     wifiNetwork: typeof raw.wifiNetwork === "string" && raw.wifiNetwork ? raw.wifiNetwork : cur.wifiNetwork,
     bluetoothEnabled:
       typeof raw.bluetoothEnabled === "boolean" ? raw.bluetoothEnabled : cur.bluetoothEnabled,
+    appVisibility:
+      raw.appVisibility !== undefined
+        ? normalizeAppVisibility(raw.appVisibility)
+        : cur.appVisibility ?? DEFAULT_APP_VISIBILITY,
   };
   shellPrefs.set(next);
-  if (next.theme !== cur.theme || !getResolvedTheme()) {
-    void fetchResolvedTheme(next.theme);
+  if (
+    !raw.resolvedTheme &&
+    (next.theme !== cur.theme ||
+      next.style !== cur.style ||
+      next.glassMode !== cur.glassMode ||
+      !getResolvedTheme(next.theme, next.style, next.glassMode))
+  ) {
+    void fetchResolvedTheme(next.theme, next);
   }
   return next;
 }
@@ -283,7 +321,8 @@ export function connectShell(opts?: {
     }
     if (!bootstrapped) {
       bootstrapped = true;
-      void fetchResolvedTheme(shellPrefs().theme);
+      const p = shellPrefs();
+      void fetchResolvedTheme(p.theme, p);
       void refreshShellWindows();
       const ff =
         typeof opts?.formFactor === "function"
@@ -301,11 +340,16 @@ export function connectShell(opts?: {
     mergeShellPrefs(data as Partial<ShellPrefs>);
   });
   host.on("ewok.theme.changed", (data) => {
-    const raw = (data ?? {}) as { theme?: string };
+    const raw = (data ?? {}) as { theme?: string; style?: StyleId; glassMode?: GlassMode };
     if (typeof raw.theme === "string" && raw.theme) {
-      mergeShellPrefs({ theme: raw.theme });
+      mergeShellPrefs({
+        theme: raw.theme,
+        ...(raw.style ? { style: raw.style } : {}),
+        ...(raw.glassMode ? { glassMode: raw.glassMode } : {}),
+      });
     } else {
-      void fetchResolvedTheme(shellPrefs().theme);
+      const p = shellPrefs();
+      void fetchResolvedTheme(p.theme, p);
     }
   });
   host.on("ewok.insets.changed", (data) => {

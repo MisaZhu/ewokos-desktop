@@ -189,9 +189,9 @@ bool     ewok_verify_integrity(const uint8_t* data, size_t len, const char* inte
 
 /* ---- registry.c: local /apps/<pkg>/package.json discovery & graph validation -- */
 
-#define EWOK_MAX_ENTITIES   128
+#define EWOK_MAX_ENTITIES   512
 #define EWOK_MAX_DEPS       16
-#define EWOK_MAX_PACKAGES   64
+#define EWOK_MAX_PACKAGES   256
 
 typedef struct {
     char  id[96];
@@ -199,11 +199,12 @@ typedef struct {
     char  short_id[48];
     char  name[96];
     char  entry[128];
+    char  bindings[128];     /* optional explicit relative path, e.g. "binding.json" */
     char  description[256];
     char  pkg_name[96];
     char  pkg_version[32];
-    char  pkg_slug[64];      /* directory name under /apps/ */
-    char  pkg_dir[192];      /* /apps/<slug> */
+    char  pkg_slug[128];     /* "<dir>" or "<cluster>/<sub-entity>" under /apps/ */
+    char  pkg_dir[256];      /* /apps/<slug> */
     bool  standalone;
     bool  native_bin;
     char  depends_on[EWOK_MAX_DEPS][96];
@@ -215,8 +216,8 @@ typedef struct {
 typedef struct {
     char name[96];
     char version[32];
-    char slug[64];
-    char dir[192];
+    char slug[128];
+    char dir[256];
     char description[256];
     int  entity_count;
 } ewok_pkg_t;

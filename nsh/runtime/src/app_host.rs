@@ -86,7 +86,42 @@ fn bounds(x: i32, y: i32, w: i32, h: i32) -> Bounds<Points> {
     }
 }
 
-struct DirectoryAssets(PathBuf);
+struct DirectoryAssets {
+    primary: PathBuf,
+    extra_dirs: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl DirectoryAssets {
+    fn new(primary: PathBuf, extra_dirs: Arc<Mutex<Vec<PathBuf>>>) -> Self {
+        Self { primary, extra_dirs }
+    }
+}
+
+fn register_embedded_asset_dirs(
+    apps_root: &Path,
+    chunks: &[nsh_engine::Chunk],
+    extra_dirs: &Arc<Mutex<Vec<PathBuf>>>,
+) {
+    let Ok(mut guard) = extra_dirs.lock() else {
+        return;
+    };
+    for chunk in chunks {
+        let Some(rel) = chunk.id.strip_prefix("__pkg/") else {
+            continue;
+        };
+        let mut cur = apps_root.join(rel);
+        while let Some(parent) = cur.parent() {
+            if parent == apps_root || !parent.starts_with(apps_root) {
+                break;
+            }
+            let cand = parent.join("assets");
+            if cand.is_dir() && !guard.iter().any(|d| d == &cand) {
+                guard.push(cand);
+            }
+            cur = parent.to_path_buf();
+        }
+    }
+}
 
 impl nsh_engine::Assets for DirectoryAssets {
     fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
@@ -103,8 +138,19 @@ impl nsh_engine::Assets for DirectoryAssets {
             let path = Path::new("/apps").join(app_rel);
             return fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
         }
-        let path = self.0.join(relative);
-        fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+        let path = self.primary.join(relative);
+        if let Ok(bytes) = fs::read(&path) {
+            return Ok(bytes);
+        }
+        if let Ok(extras) = self.extra_dirs.lock() {
+            for dir in extras.iter() {
+                let cand = dir.join(relative);
+                if let Ok(bytes) = fs::read(&cand) {
+                    return Ok(bytes);
+                }
+            }
+        }
+        Err(format!("{}: not found", path.display()))
     }
 }
 
@@ -280,6 +326,8 @@ impl AppInstance {
         let host_id_for_chunks = loaded.app_id.clone();
         let host_type_for_chunks = loaded.entity_type.clone();
         let bridge_for_sink = chunk_bridge.clone();
+        let extra_asset_dirs: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let extra_assets_for_sink = extra_asset_dirs.clone();
 
         let sink = TreeSink::new(tree.clone(), wake.clone())
             .with_error_reporter(Arc::new(move |msg: &str| {
@@ -293,6 +341,13 @@ impl AppInstance {
                     chunk_id,
                     true,
                 );
+                if let Ok(chunks) = &res {
+                    register_embedded_asset_dirs(
+                        &apps_root_for_chunks,
+                        chunks,
+                        &extra_assets_for_sink,
+                    );
+                }
                 if let Ok(mut guard) = bridge_for_sink.lock() {
                     match res {
                         Ok(chunks) => {
@@ -324,7 +379,8 @@ impl AppInstance {
         nsh_services::register(&host, &services_tx, &wake);
 
         let assets_dir = loaded.root_dir.join("assets");
-        let assets: Option<Arc<dyn nsh_engine::Assets>> = Some(Arc::new(DirectoryAssets(assets_dir)));
+        let assets: Option<Arc<dyn nsh_engine::Assets>> =
+            Some(Arc::new(DirectoryAssets::new(assets_dir, extra_asset_dirs)));
 
         let data_dir = PathBuf::from(format!("/tmp/nsh-data/{}", loaded.app_id));
         let _ = fs::create_dir_all(&data_dir);
@@ -1421,26 +1477,9 @@ impl MultiAppRuntime {
             .get("theme")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("macos-dark")
+            .unwrap_or("macos")
             .to_string();
-        let init_rprefs = crate::theme_registry::ThemeResolvePrefs {
-            accent: init_settings
-                .get("accent")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            glass_style: init_settings
-                .get("glassStyle")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            glass_radius: init_settings
-                .get("glassRadius")
-                .and_then(Value::as_i64)
-                .map(|n| n as i32),
-            glass_tint: init_settings
-                .get("glassTint")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        };
+        let init_rprefs = crate::theme_registry::ThemeResolvePrefs::from_json_map(&init_settings);
         init_settings.insert(
             "resolvedTheme".to_string(),
             crate::theme_registry::resolve_theme(&active_tid, &init_rprefs),
@@ -3019,28 +3058,11 @@ impl MultiAppRuntime {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| self.desk.get_theme().map(|(_, _, _, n)| n))
-                .unwrap_or_else(|| "macos-dark".to_string());
+                .unwrap_or_else(|| "macos".to_string());
             if !tid.is_empty() {
                 let _ = fs::write("/tmp/desk-theme.txt", &tid);
             }
-            let rprefs = crate::theme_registry::ThemeResolvePrefs {
-                accent: cur
-                    .get("accent")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                glass_style: cur
-                    .get("glassStyle")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                glass_radius: cur
-                    .get("glassRadius")
-                    .and_then(Value::as_i64)
-                    .map(|n| n as i32),
-                glass_tint: cur
-                    .get("glassTint")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            };
+            let rprefs = crate::theme_registry::ThemeResolvePrefs::from_json_map(cur);
             cur.insert(
                 "resolvedTheme".to_string(),
                 crate::theme_registry::resolve_theme(&tid, &rprefs),
@@ -3175,25 +3197,8 @@ impl MultiAppRuntime {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .or_else(|| self.desk.get_theme().map(|(_, _, _, n)| n))
-                        .unwrap_or_else(|| "macos-dark".to_string());
-                    let rprefs = crate::theme_registry::ThemeResolvePrefs {
-                        accent: synced
-                            .get("accent")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        glass_style: synced
-                            .get("glassStyle")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        glass_radius: synced
-                            .get("glassRadius")
-                            .and_then(Value::as_i64)
-                            .map(|n| n as i32),
-                        glass_tint: synced
-                            .get("glassTint")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    };
+                        .unwrap_or_else(|| "macos".to_string());
+                    let rprefs = crate::theme_registry::ThemeResolvePrefs::from_json_map(&synced);
                     synced.insert(
                         "resolvedTheme".to_string(),
                         crate::theme_registry::resolve_theme(&theme_id, &rprefs),

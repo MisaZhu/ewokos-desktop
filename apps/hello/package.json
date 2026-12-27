@@ -2,63 +2,15 @@
   "name": "@ewok/hello",
   "version": "1.0.0",
   "description": "macOS HIG component showcase for EwokOS",
-  "files": [
-    "app/",
-    "widgets/",
-    "skill/",
-    "bundle.nshb"
-  ],
+  "license": "MIT",
   "entities": [
-    {
-      "id": "os.widget.HelloShowcase",
-      "type": "widget",
-      "name": "Hello HIG Showcase",
-      "entry": "widgets/showcase/HelloShowcaseWidget.tsx",
-      "description": "Embeddable interactive macOS HIG component showcase (tabs, buttons, inputs, activity log)",
-      "stateParams": [
-        {
-          "key": "tab",
-          "type": "string"
-        },
-        {
-          "key": "count",
-          "type": "number"
-        },
-        {
-          "key": "eventCount",
-          "type": "number"
-        }
-      ],
-      "controlParams": [
-        {
-          "key": "setTab",
-          "description": "Switch active workspace tab (general | controls | activity)"
-        },
-        {
-          "key": "increment",
-          "description": "Increment the interaction counter"
-        },
-        {
-          "key": "decrement",
-          "description": "Decrement the interaction counter"
-        },
-        {
-          "key": "reset",
-          "description": "Reset the interaction counter to 0"
-        },
-        {
-          "key": "addNote",
-          "description": "Append a note to the activity log"
-        }
-      ]
-    },
     {
       "id": "os.app.Hello",
       "type": "app",
       "shortId": "hello",
       "name": "Hello EwokOS",
       "role": "app",
-      "entry": "app/App.tsx",
+      "entry": "Hello.tsx",
       "icon": "hello",
       "category": "utilities",
       "formFactors": [
@@ -129,13 +81,6 @@
           "ewok.state.load"
         ]
       }
-    },
-    {
-      "id": "os.skill.Hello",
-      "type": "skill",
-      "name": "hello",
-      "entry": "skill/SKILL.md",
-      "description": "Inspect interactive NSH HIG UI controls, typography, and ScrollView hit-testing in Hello EwokOS."
     }
   ]
 }

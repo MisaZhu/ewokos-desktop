@@ -75,6 +75,31 @@ static void read_dep_array(const jval_t* obj, const char* key,
     }
 }
 
+static bool is_skip_subdir(const char* name) {
+    return name[0] == '.' ||
+           strcmp(name, "node_modules") == 0 ||
+           strcmp(name, "assets") == 0 ||
+           strcmp(name, "references") == 0 ||
+           strcmp(name, "scripts") == 0 ||
+           strcmp(name, "res") == 0;
+}
+
+static bool slug_in_subtree(const char* candidate, const char* target) {
+    if (strcmp(candidate, target) == 0) return true;
+    size_t n = strlen(target);
+    return strncmp(candidate, target, n) == 0 && candidate[n] == '/';
+}
+
+static void push_slug(char** slugs, int* nslugs, const char* slug) {
+    if (*nslugs >= EWOK_MAX_PACKAGES) return;
+    size_t slen = strlen(slug);
+    char* s = (char*)malloc(slen + 1);
+    if (s) {
+        memcpy(s, slug, slen + 1);
+        slugs[(*nslugs)++] = s;
+    }
+}
+
 bool ewok_registry_scan(ewok_registry_t* reg, const char* apps_root) {
     const char* root = (apps_root && apps_root[0]) ? apps_root : EWOK_APPS_DIR;
     DIR* d = opendir(root);
@@ -86,14 +111,28 @@ bool ewok_registry_scan(ewok_registry_t* reg, const char* apps_root) {
     while ((ent = readdir(d)) != NULL && nslugs < EWOK_MAX_PACKAGES) {
         if (ent->d_name[0] == '.') continue;
         if (strcmp(ent->d_name, "shared") == 0) continue;
-        char pkg_path[384];
-        snprintf(pkg_path, sizeof(pkg_path), "%s/%s/package.json", root, ent->d_name);
-        if (!ewok_file_exists(pkg_path)) continue;
-        size_t slen = strlen(ent->d_name);
-        char* s = (char*)malloc(slen + 1);
-        if (s) {
-            memcpy(s, ent->d_name, slen + 1);
-            slugs[nslugs++] = s;
+        char dir_path[384];
+        snprintf(dir_path, sizeof(dir_path), "%s/%s", root, ent->d_name);
+        char pkg_path[512];
+        snprintf(pkg_path, sizeof(pkg_path), "%s/package.json", dir_path);
+        if (ewok_file_exists(pkg_path)) {
+            push_slug(slugs, &nslugs, ent->d_name);
+        }
+        /* Fractal level 2: nested *-service/, *-widget/, *-skill/ inside a cluster */
+        DIR* sub = opendir(dir_path);
+        if (sub) {
+            struct dirent* sub_ent;
+            while ((sub_ent = readdir(sub)) != NULL && nslugs < EWOK_MAX_PACKAGES) {
+                if (is_skip_subdir(sub_ent->d_name)) continue;
+                snprintf(pkg_path, sizeof(pkg_path), "%s/%s/package.json",
+                         dir_path, sub_ent->d_name);
+                if (!ewok_file_exists(pkg_path)) continue;
+                char rel_slug[128];
+                snprintf(rel_slug, sizeof(rel_slug), "%s/%s",
+                         ent->d_name, sub_ent->d_name);
+                push_slug(slugs, &nslugs, rel_slug);
+            }
+            closedir(sub);
         }
     }
     closedir(d);
@@ -141,6 +180,9 @@ bool ewok_registry_scan(ewok_registry_t* reg, const char* apps_root) {
             copy_str(e->short_id, sizeof(e->short_id), jval_str(eo, "shortId", ""));
             copy_str(e->name, sizeof(e->name), jval_str(eo, "name", eid));
             copy_str(e->entry, sizeof(e->entry), jval_str(eo, "entry", ""));
+            const char* bpath = jval_str(eo, "bindings", "");
+            if (!bpath[0]) bpath = jval_str(eo, "binding", "");
+            copy_str(e->bindings, sizeof(e->bindings), bpath);
             copy_str(e->description, sizeof(e->description), jval_str(eo, "description", pkg_desc));
             copy_str(e->pkg_name, sizeof(e->pkg_name), pkg_name);
             copy_str(e->pkg_version, sizeof(e->pkg_version), pkg_ver);
@@ -291,6 +333,106 @@ static bool dfs_check(const ewok_registry_t* reg, int idx, int* color,
     return true;
 }
 
+static bool safe_rel_pkg_path(const char* rel) {
+    if (!rel || !rel[0] || rel[0] == '/') return false;
+    if (strchr(rel, '\\') != NULL) return false;
+    const char* p = rel;
+    while (*p) {
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) return false;
+        const char* slash = strchr(p, '/');
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return true;
+}
+
+static bool valid_state_endpoint(const char* s) {
+    if (!s || !s[0]) return false;
+    for (const char* c = s; *c; c++) {
+        if (*c == ' ' || *c == '\t' || *c == '\n' || *c == '\r') return false;
+    }
+    const char* dot = strstr(s, ".state.");
+    size_t slen = strlen(s);
+    if (!dot) {
+        if (slen <= 6 || strcmp(s + slen - 6, ".state") != 0) return false;
+        dot = s + slen - 6;
+    } else if (!dot[7]) {
+        return false;
+    }
+    if (dot == s) return false;
+    if (s[0] == '.' || dot[-1] == '.') return false;
+    if (strstr(s, "..") != NULL) return false;
+    if (s[slen - 1] == '.') return false;
+    return true;
+}
+
+static bool valid_control_endpoint(const char* s) {
+    if (!s || !s[0]) return false;
+    for (const char* c = s; *c; c++) {
+        if (*c == ' ' || *c == '\t' || *c == '\n' || *c == '\r') return false;
+    }
+    const char* mid = strstr(s, ".control.");
+    if (!mid || mid == s) return false;
+    const char* act = mid + 9;
+    if (!act[0] || strchr(act, '.') != NULL) return false;
+    if (s[0] == '.' || mid[-1] == '.' || strstr(s, "..") != NULL) return false;
+    return true;
+}
+
+static bool validate_binding_file(const char* full_path, const char* owner_label,
+                                  char* err, size_t err_cap) {
+    char* raw = ewok_read_file(full_path, NULL);
+    if (!raw) {
+        snprintf(err, err_cap, "cannot read bindings file '%s' for '%s'", full_path, owner_label);
+        return false;
+    }
+    jval_t* doc = jval_parse(raw);
+    free(raw);
+    if (!doc) {
+        snprintf(err, err_cap, "invalid JSON in bindings file '%s'", full_path);
+        return false;
+    }
+    const jval_t* arr = NULL;
+    if (doc->type == JVAL_ARRAY) {
+        arr = doc;
+    } else if (doc->type == JVAL_OBJECT) {
+        const jval_t* b = jval_get(doc, "bindings");
+        if (b && b->type == JVAL_ARRAY) arr = b;
+    }
+    if (!arr) {
+        snprintf(err, err_cap,
+                 "bindings file '%s' must be an array or object with \"bindings\": [...]",
+                 full_path);
+        jval_free(doc);
+        return false;
+    }
+    int n = jval_arr_len(arr);
+    for (int i = 0; i < n; i++) {
+        const jval_t* r = jval_arr_get(arr, i);
+        if (!r || r->type != JVAL_OBJECT) {
+            snprintf(err, err_cap, "bindings file '%s': rule[%d] must be an object", full_path, i);
+            jval_free(doc);
+            return false;
+        }
+        const char* from = jval_str(r, "from", "");
+        const char* to = jval_str(r, "to", "");
+        if (!valid_state_endpoint(from)) {
+            snprintf(err, err_cap, "bindings file '%s': rule[%d].from '%s' is invalid",
+                     full_path, i, from);
+            jval_free(doc);
+            return false;
+        }
+        if (!valid_control_endpoint(to)) {
+            snprintf(err, err_cap, "bindings file '%s': rule[%d].to '%s' is invalid",
+                     full_path, i, to);
+            jval_free(doc);
+            return false;
+        }
+    }
+    jval_free(doc);
+    return true;
+}
+
 bool ewok_registry_validate_graph(const ewok_registry_t* reg,
                                   char* err, size_t err_cap) {
     if (!reg || reg->count == 0) return true;
@@ -306,7 +448,42 @@ bool ewok_registry_validate_graph(const ewok_registry_t* reg,
         }
     }
     free(color);
-    return ok;
+    if (!ok) return false;
+
+    /* Validate explicit entity.bindings files and implicit binding.json / bindings.json */
+    for (int i = 0; i < reg->count; i++) {
+        const ewok_entity_t* e = &reg->items[i];
+        if (!e->pkg_dir[0] || !e->bindings[0]) continue;
+        if (!safe_rel_pkg_path(e->bindings)) {
+            snprintf(err, err_cap, "entity '%s' has unsafe bindings path '%s'", e->id, e->bindings);
+            return false;
+        }
+        char full[384];
+        snprintf(full, sizeof(full), "%s/%s", e->pkg_dir, e->bindings);
+        if (!ewok_file_exists(full)) {
+            snprintf(err, err_cap, "entity '%s' missing bindings file '%s'", e->id, full);
+            return false;
+        }
+        if (!validate_binding_file(full, e->id, err, err_cap)) return false;
+    }
+    for (int i = 0; i < reg->pkg_count; i++) {
+        const ewok_pkg_t* p = &reg->pkgs[i];
+        if (!p->dir[0]) continue;
+        char b1[320], b2[320];
+        snprintf(b1, sizeof(b1), "%s/binding.json", p->dir);
+        snprintf(b2, sizeof(b2), "%s/bindings.json", p->dir);
+        bool has1 = ewok_file_exists(b1);
+        bool has2 = ewok_file_exists(b2);
+        if (has1 && has2) {
+            snprintf(err, err_cap,
+                     "package '%s' has both binding.json and bindings.json; keep one",
+                     p->slug);
+            return false;
+        }
+        if (has1 && !validate_binding_file(b1, p->slug, err, err_cap)) return false;
+        if (has2 && !validate_binding_file(b2, p->slug, err, err_cap)) return false;
+    }
+    return true;
 }
 
 bool ewok_registry_check_reverse_deps(const ewok_registry_t* reg,
@@ -314,10 +491,10 @@ bool ewok_registry_check_reverse_deps(const ewok_registry_t* reg,
                                       char* err, size_t err_cap) {
     for (int i = 0; i < reg->count; i++) {
         const ewok_entity_t* e = &reg->items[i];
-        if (strcmp(e->pkg_slug, pkg_slug) == 0) continue;
+        if (slug_in_subtree(e->pkg_slug, pkg_slug)) continue;
         for (int j = 0; j < e->ndepends; j++) {
             int dep_idx = find_entity_idx(reg, e->depends_on[j]);
-            if (dep_idx >= 0 && strcmp(reg->items[dep_idx].pkg_slug, pkg_slug) == 0) {
+            if (dep_idx >= 0 && slug_in_subtree(reg->items[dep_idx].pkg_slug, pkg_slug)) {
                 snprintf(err, err_cap,
                          "package '%s' is required by '%s' (in package '%s'); pass --force to override",
                          pkg_slug, e->id, e->pkg_slug);

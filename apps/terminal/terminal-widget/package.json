@@ -1,0 +1,45 @@
+{
+  "name": "@ewok/terminal-widget",
+  "version": "1.0.0",
+  "description": "Native VT100/ANSI multi-tab terminal & PTY session service for EwokOS",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.Terminal",
+      "type": "widget",
+      "name": "Terminal Widget",
+      "entry": "TerminalWidget.tsx",
+      "dependsOn": [
+        "os.service.Terminal"
+      ],
+      "stateParams": [
+        {
+          "key": "activeTabId",
+          "type": "number"
+        },
+        {
+          "key": "tabCount",
+          "type": "number"
+        },
+        {
+          "key": "fontSize",
+          "type": "number"
+        }
+      ],
+      "controlParams": [
+        {
+          "key": "newTab",
+          "description": "Open a new terminal tab"
+        },
+        {
+          "key": "closeTab",
+          "description": "Close a terminal tab"
+        },
+        {
+          "key": "clear",
+          "description": "Clear active terminal screen"
+        }
+      ]
+    }
+  ]
+}

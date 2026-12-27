@@ -834,63 +834,78 @@ static uint32_t special_key_to_hid(uint8_t key) {
     }
 }
 
-static uint8_t shifted_char(uint8_t c, bool shift, bool caps) {
-    if (c >= 'a' && c <= 'z')
-        return (shift ^ caps) ? (uint8_t)(c - 'a' + 'A') : c;
-    if (!shift)
-        return c;
-    switch (c) {
-    case '1': return '!'; case '2': return '@'; case '3': return '#';
-    case '4': return '$'; case '5': return '%'; case '6': return '^';
-    case '7': return '&'; case '8': return '*'; case '9': return '(';
-    case '0': return ')'; case '-': return '_'; case '=': return '+';
-    case '[': return '{'; case ']': return '}'; case '\\': return '|';
-    case ';': return ':'; case '\'': return '"'; case '`': return '~';
-    case ',': return '<'; case '.': return '>'; case '/': return '?';
-    default: return c;
+static uint8_t hid_to_ascii(uint32_t hid, bool shift, bool caps) {
+    if (hid >= DESK_KEY_A && hid <= DESK_KEY_Z) {
+        char base = (char)('a' + (hid - DESK_KEY_A));
+        return (uint8_t)((shift ^ caps) ? (base - 'a' + 'A') : base);
+    }
+    if (hid >= DESK_KEY_1 && hid <= DESK_KEY_9) {
+        static const char unsh[9] = "123456789";
+        static const char sh[9]   = "!@#$%^&*(";
+        return (uint8_t)(shift ? sh[hid - DESK_KEY_1] : unsh[hid - DESK_KEY_1]);
+    }
+    switch (hid) {
+    case DESK_KEY_0:          return (uint8_t)(shift ? ')' : '0');
+    case DESK_KEY_SPACE:      return ' ';
+    case DESK_KEY_MINUS:      return (uint8_t)(shift ? '_' : '-');
+    case DESK_KEY_EQUAL:      return (uint8_t)(shift ? '+' : '=');
+    case DESK_KEY_LEFTBRACE:  return (uint8_t)(shift ? '{' : '[');
+    case DESK_KEY_RIGHTBRACE: return (uint8_t)(shift ? '}' : ']');
+    case DESK_KEY_BACKSLASH:  return (uint8_t)(shift ? '|' : '\\');
+    case 0x32:                return (uint8_t)(shift ? '~' : '#');
+    case DESK_KEY_SEMICOLON:  return (uint8_t)(shift ? ':' : ';');
+    case DESK_KEY_APOSTROPHE: return (uint8_t)(shift ? '"' : '\'');
+    case DESK_KEY_GRAVE:      return (uint8_t)(shift ? '~' : '`');
+    case DESK_KEY_COMMA:      return (uint8_t)(shift ? '<' : ',');
+    case DESK_KEY_DOT:        return (uint8_t)(shift ? '>' : '.');
+    case DESK_KEY_SLASH:      return (uint8_t)(shift ? '?' : '/');
+    case DESK_KEY_KP_SLASH:   return '/';
+    case DESK_KEY_KP_STAR:    return '*';
+    case DESK_KEY_KP_MINUS:   return '-';
+    case DESK_KEY_KP_PLUS:    return '+';
+    case DESK_KEY_KP_1:       return '1';
+    case DESK_KEY_KP_2:       return '2';
+    case DESK_KEY_KP_3:       return '3';
+    case DESK_KEY_KP_4:       return '4';
+    case DESK_KEY_KP_5:       return '5';
+    case DESK_KEY_KP_6:       return '6';
+    case DESK_KEY_KP_7:       return '7';
+    case DESK_KEY_KP_8:       return '8';
+    case DESK_KEY_KP_9:       return '9';
+    case DESK_KEY_KP_0:       return '0';
+    case DESK_KEY_KP_DOT:     return '.';
+    default:                  return 0;
     }
 }
 
-static void handle_key_event(const keyb_evt_t* ke) {
-    uint8_t key = ke->key;
-    bool pressed = (ke->state == KEYB_STATE_PRESS);
-    uint32_t hid = 0;
-    uint32_t modbit = 0;
-    bool is_special = false;
+/* Independent left/right modifier bitmap (bits 0..7 = HID 0xE0..0xE7) so
+ * releasing Left Shift while Right Shift is held keeps DESK_MOD_SHIFT set. */
+static uint8_t g_mod_keys = 0;
 
-    if (key == KEY_LSHIFT) { modbit = DESK_MOD_SHIFT; hid = DESK_KEY_LEFTSHIFT; }
-    else if (key == KEY_RSHIFT) { modbit = DESK_MOD_SHIFT; hid = DESK_KEY_RIGHTSHIFT; }
-    else if (key == KEY_CTRL) { modbit = DESK_MOD_CTRL; hid = DESK_KEY_LEFTCTRL; }
-    else if (key == 0x12) { modbit = DESK_MOD_ALT; hid = DESK_KEY_LEFTALT; }
-    else if (key == 0x7D) { modbit = DESK_MOD_META; hid = DESK_KEY_LEFTMETA; }
-    else if (key == 0x7E) { modbit = DESK_MOD_META; hid = DESK_KEY_RIGHTMETA; }
-    else if (key == 0x14) {
-        if (pressed) g_mods ^= DESK_MOD_CAPS;
-        hid = DESK_KEY_CAPSLOCK;
-        is_special = true;
-    }
-
-    if (modbit != 0) {
-        if (pressed) g_mods |= modbit;
-        else g_mods &= ~modbit;
-    } else if (hid == 0) {
-        hid = special_key_to_hid(key);
-        if (hid != 0) {
-            is_special = true;
-        } else if (key >= 32 && key < 127) {
-            hid = ascii_to_hid(key);
-        } else if (key == KEY_ENTER || key == '\n' || key == KEY_ESC ||
-                   key == KEY_BACKSPACE || key == 0x08 || key == KEY_TAB) {
-            hid = ascii_to_hid(key);
-            is_special = true;
-        }
-    }
+static void handle_hid_key_event(uint32_t hid, bool pressed, bool repeat) {
     if (hid == 0)
         return;
 
-    /* Physical key arrival from /dev/keyb*: mark external hardware keyboard as
-     * actively in use so the Shell can auto-dismiss the on-screen soft keyboard
-     * (matching iPadOS / Android / Windows Tablet Mode). */
+    bool is_mod = false;
+    if (hid >= DESK_KEY_LEFTCTRL && hid <= DESK_KEY_RIGHTMETA) {
+        uint8_t bit = (uint8_t)(1u << (hid - DESK_KEY_LEFTCTRL));
+        if (pressed) g_mod_keys |= bit;
+        else g_mod_keys &= (uint8_t)~bit;
+        uint32_t m = g_mods & DESK_MOD_CAPS;
+        if (g_mod_keys & 0x11u) m |= DESK_MOD_CTRL;
+        if (g_mod_keys & 0x22u) m |= DESK_MOD_SHIFT;
+        if (g_mod_keys & 0x44u) m |= DESK_MOD_ALT;
+        if (g_mod_keys & 0x88u) m |= DESK_MOD_META;
+        g_mods = m;
+        is_mod = true;
+    } else if (hid == DESK_KEY_CAPSLOCK) {
+        if (pressed && !repeat)
+            g_mods ^= DESK_MOD_CAPS;
+    }
+
+    /* Physical key arrival from /dev/hid*, /dev/bt0, or /dev/keyb*: mark
+     * external hardware keyboard as actively in use so the Shell can
+     * auto-dismiss the on-screen soft keyboard. */
     if (pressed && !g_hw_keyboard_active) {
         g_hw_keyboard_active = true;
         ime_push_text_input_state();
@@ -920,20 +935,15 @@ static void handle_key_event(const keyb_evt_t* ke) {
         return;
 
     uint8_t ch = 0;
-    if (modbit == 0 && !is_special &&
-            (g_mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META)) == 0) {
-        if (key >= 33 && key < 127) {
-            ch = shifted_char(key, (g_mods & DESK_MOD_SHIFT) != 0,
-                    (g_mods & DESK_MOD_CAPS) != 0);
-        } else if (key == KEY_SPACE) {
-            ch = ' ';
-        }
+    if (!is_mod && (g_mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META)) == 0) {
+        ch = hid_to_ascii(hid, (g_mods & DESK_MOD_SHIFT) != 0,
+                (g_mods & DESK_MOD_CAPS) != 0);
     }
 
     /* v1.3 active IME capture: route non-modifier, non-shortcut physical keys
      * to the IME/Shell connection before the focused window sees them. Secure
      * password fields always bypass IME capture (matches macOS/Windows). */
-    if (g_ime_active && modbit == 0 &&
+    if (g_ime_active && !is_mod &&
             g_ime_purpose != DESK_INPUT_PURPOSE_PASSWORD &&
             (g_mods & (DESK_MOD_CTRL | DESK_MOD_ALT | DESK_MOD_META)) == 0) {
         conn_t* ime = find_ime_conn();
@@ -956,7 +966,7 @@ static void handle_key_event(const keyb_evt_t* ke) {
     ev.win_id = f->id;
     ev.keycode = hid;
     ev.modifiers = g_mods;
-    ev.repeat = 0;
+    ev.repeat = repeat ? 1u : 0u;
     conn_push_event(f->conn, pressed ? DESK_EVT_KEY_PRESS : DESK_EVT_KEY_RELEASE,
             &ev, sizeof(ev), DESK_EVT_FLAG_PHYSICAL);
 
@@ -969,6 +979,31 @@ static void handle_key_event(const keyb_evt_t* ke) {
         conn_push_event(f->conn, DESK_EVT_TEXT_INPUT, &te, sizeof(te),
                 DESK_EVT_FLAG_PHYSICAL);
     }
+}
+
+static void handle_key_event(const keyb_evt_t* ke, bool repeat) {
+    uint8_t key = ke->key;
+    bool pressed = (ke->state == KEYB_STATE_PRESS);
+    uint32_t hid = 0;
+
+    if (key == KEY_LSHIFT) hid = DESK_KEY_LEFTSHIFT;
+    else if (key == KEY_RSHIFT) hid = DESK_KEY_RIGHTSHIFT;
+    else if (key == KEY_CTRL) hid = DESK_KEY_LEFTCTRL;
+    else if (key == 0x12) hid = DESK_KEY_LEFTALT;
+    else if (key == 0x7D) hid = DESK_KEY_LEFTMETA;
+    else if (key == 0x7E) hid = DESK_KEY_RIGHTMETA;
+    else if (key == 0x14) hid = DESK_KEY_CAPSLOCK;
+    else {
+        hid = special_key_to_hid(key);
+        if (hid == 0 && (key >= 32 && key < 127))
+            hid = ascii_to_hid(key);
+        else if (hid == 0 && (key == KEY_ENTER || key == '\n' || key == KEY_ESC ||
+                              key == KEY_BACKSPACE || key == 0x08 || key == KEY_TAB))
+            hid = ascii_to_hid(key);
+    }
+    if (hid == 0)
+        return;
+    handle_hid_key_event(hid, pressed, repeat);
 }
 
 /* ---- input: multi-touch & gestures (v1.3 phased) --------------------------- */
@@ -1477,10 +1512,13 @@ enum {
     KBD_SM_RELEASE
 };
 
-/* Per-device key diffing state machine (mirrors libkeyb/keyb.c without its
- * process-global `_key_state[]`, so `/dev/keyb0` USB and `/dev/keyb1` BT
- * keyboards can be polled concurrently without cancelling each other's keys). */
-static int kbd_dev_read(int fd, kbd_slot_state_t* slots, keyb_evt_t* evts, uint8_t num) {
+#define KBD_REPEAT_DELAY_MS  350u
+#define KBD_REPEAT_RATE_MS    45u
+
+/* Legacy /dev/keyb* snapshot-diff fallback (used on QEMU virtio-keybd where
+ * raw HID hubs /dev/hid0 and /dev/bt0 are not present). */
+static int kbd_dev_read(int fd, kbd_slot_state_t* slots, keyb_evt_t* evts,
+        bool* repeats, uint8_t num) {
     char raw[KEYB_EVT_MAX] = { 0 };
     int rd = (int)read(fd, raw, KEYB_EVT_MAX);
     if (rd < 0)
@@ -1505,8 +1543,6 @@ static int kbd_dev_read(int fd, kbd_slot_state_t* slots, keyb_evt_t* evts, uint8
                 }
             }
             if (ks == NULL) {
-                /* All 6 diff slots are busy (more than 6 keys held at once);
-                   this key has no slot and is dropped. */
                 slog("deskd: KBD slot-full drop key=0x%02x rd=%d\n", key, rd);
             }
         }
@@ -1523,6 +1559,7 @@ static int kbd_dev_read(int fd, kbd_slot_state_t* slots, keyb_evt_t* evts, uint8
         if (ks->state == KEYB_STATE_RELEASE) {
             evts[n].key = ks->key;
             evts[n].state = KEYB_STATE_RELEASE;
+            repeats[n] = false;
             ks->key = 0;
             ks->sm = KBD_SM_RELEASE;
             n++;
@@ -1532,21 +1569,27 @@ static int kbd_dev_read(int fd, kbd_slot_state_t* slots, keyb_evt_t* evts, uint8
             case KBD_SM_IDLE:
                 evts[n].key = ks->key;
                 evts[n].state = KEYB_STATE_PRESS;
+                repeats[n] = false;
                 ks->sm = KBD_SM_HOLD;
                 ks->timer = now_ms;
                 n++;
                 break;
             case KBD_SM_HOLD:
-                if (now_ms - ks->timer > 150u) {
+                if (now_ms - ks->timer >= KBD_REPEAT_DELAY_MS) {
                     ks->timer = now_ms;
                     ks->sm = KBD_SM_REPEAT;
+                    evts[n].key = ks->key;
+                    evts[n].state = KEYB_STATE_PRESS;
+                    repeats[n] = true;
+                    n++;
                 }
                 break;
             case KBD_SM_REPEAT:
-                if (now_ms - ks->timer > 50u) {
+                if (now_ms - ks->timer >= KBD_REPEAT_RATE_MS) {
                     ks->timer = now_ms;
                     evts[n].key = ks->key;
                     evts[n].state = KEYB_STATE_PRESS;
+                    repeats[n] = true;
                     n++;
                 }
                 break;
@@ -1560,42 +1603,205 @@ static int kbd_dev_read(int fd, kbd_slot_state_t* slots, keyb_evt_t* evts, uint8
 }
 
 /*
- * Keyboard events flow reader -> queue -> consumer.
+ * Standard event-driven HID keyboard subscriber for /dev/hid0 (USB) and
+ * /dev/bt0 (Bluetooth btd). Both daemons expose a private 32-deep lossless
+ * FIFO per subscriber fd (libhid report_id = 2) delivering standard 8-byte
+ * USB HID boot keyboard reports [mod_bitmap, reserved, k0..k5].
  *
- * The READER thread owns the /dev/keyb* fds and diffs them with the same
- * cadence xim_none uses under xserverd: it never takes g_lock, so the
- * compositor can never delay a key read. The old single-thread design read
- * keys and delivered them under g_lock in the same loop, so every busy
- * compositor frame (a terminal redrawing after each keystroke, e.g.) stalled
- * the reads: with /dev/keyb0's live-snapshot protocol a keystroke that
- * elapsed entirely during such a stall was gone before the next read --
- * whole letters lost under fast typing. Splitting the lock-free reader from
- * the g_lock consumer removes that coupling; the consumer drains the queue
- * at its own pace.
+ * Subscribing directly eliminates the lossy live-snapshot squashing of
+ * hid_keybd (which dropped fast taps, deduplicated double-letters, and
+ * collapsed modifiers into ASCII) and delivers exact chronological PRESS /
+ * RELEASE / REPEAT events with < 1ms poll() wakeup latency.
  */
-#define KBD_EVT_QUEUE_MAX 64
+#define HID_KBD_REPORT_SIZE  8
+#define HID_KBD_QUEUE_DEPTH  32
+#define HID_KBD_DRAIN_BYTES  (HID_KBD_QUEUE_DEPTH * HID_KBD_REPORT_SIZE)
+#define HID_KBD_MAX_KEYS     6
+#define HID_KBD_NUM_HUBS     2   /* 0 = /dev/hid0 (USB), 1 = /dev/bt0 (BT) */
+
 typedef struct {
-    keyb_evt_t evt;
-    uint8_t dev;   /* /dev/keybN index the event came from */
+    const char* path;
+    int      fd;
+    uint8_t  prev_mod;
+    uint8_t  prev_keys[HID_KBD_MAX_KEYS];
+    uint8_t  prev_count;
+    uint8_t  repeat_key;
+    uint64_t repeat_next_ms;
+} hid_kbd_state_t;
+
+static int hid_kbd_subscribe(const char* path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    proto_t in;
+    PF->init(&in)->addi(&in, 2); /* HID_REPORT_ID_KEYBOARD = 2 */
+    int rc = vfs_fcntl(fd, 0, &in, NULL);
+    PF->clear(&in);
+    if (rc != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool hid_key_is_repeatable(uint8_t code) {
+    if (code < DESK_KEY_A || code >= DESK_KEY_LEFTCTRL)
+        return false;
+    if (code == DESK_KEY_CAPSLOCK || code == DESK_KEY_NUMLOCK ||
+        code == DESK_KEY_SCROLLLOCK || code == DESK_KEY_SYSRQ ||
+        code == DESK_KEY_PAUSE)
+        return false;
+    return true;
+}
+
+/*
+ * Keyboard events flow reader -> ring queue -> condvar-woken consumer.
+ * The READER thread never takes g_lock so compositor frames never stall input.
+ */
+#define KBD_EVT_QUEUE_MAX 256
+typedef struct {
+    bool       is_hid;
+    bool       pressed;
+    bool       repeat;
+    uint32_t   hid;
+    keyb_evt_t legacy;
 } kbd_queued_evt_t;
+
 typedef struct {
     kbd_queued_evt_t evts[KBD_EVT_QUEUE_MAX];
-    int count;
-    bool open_changed;   /* reader detected a change in the open fd set */
-    bool any_open;       /* reader's latest fd-set state */
+    int  head;
+    int  tail;
+    int  count;
+    bool open_changed;
+    bool any_open;
 } kbd_reader_state_t;
+
 static kbd_reader_state_t _kbd_rd;
 static pthread_mutex_t _kbd_q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  _kbd_q_cond = PTHREAD_COND_INITIALIZER;
+
+static void kbd_queue_push_locked(const kbd_queued_evt_t* ev) {
+    if (_kbd_rd.count >= KBD_EVT_QUEUE_MAX) {
+        slog("deskd: KBD queue full, dropped oldest\n");
+        _kbd_rd.head = (_kbd_rd.head + 1) % KBD_EVT_QUEUE_MAX;
+        _kbd_rd.count--;
+    }
+    _kbd_rd.evts[_kbd_rd.tail] = *ev;
+    _kbd_rd.tail = (_kbd_rd.tail + 1) % KBD_EVT_QUEUE_MAX;
+    _kbd_rd.count++;
+}
+
+static bool hid_kbd_process_report(hid_kbd_state_t* hs, const uint8_t rep[HID_KBD_REPORT_SIZE],
+        uint64_t now_ms) {
+    /* USB HID Spec 8.3: ErrorRollOver (0x01) / POSTFail (0x02) / ErrorUndefined (0x03)
+     * in key slots means the report is a phantom overflow frame — preserve state. */
+    if (rep[2] >= 0x01u && rep[2] <= 0x03u)
+        return false;
+
+    uint8_t cur_mod = rep[0];
+    uint8_t cur_keys[HID_KBD_MAX_KEYS];
+    uint8_t cur_count = 0;
+    for (int i = 2; i < HID_KBD_REPORT_SIZE; i++) {
+        uint8_t k = rep[i];
+        if (k < DESK_KEY_A) continue;
+        bool dup = false;
+        for (int j = 0; j < cur_count; j++) {
+            if (cur_keys[j] == k) { dup = true; break; }
+        }
+        if (!dup && cur_count < HID_KBD_MAX_KEYS)
+            cur_keys[cur_count++] = k;
+    }
+
+    kbd_queued_evt_t batch[24];
+    int nb = 0;
+
+    /* 1. Modifier bit transitions (0xE0..0xE7) */
+    uint8_t mod_diff = cur_mod ^ hs->prev_mod;
+    if (mod_diff != 0) {
+        for (int b = 0; b < 8 && nb < 24; b++) {
+            if ((mod_diff & (1u << b)) == 0) continue;
+            batch[nb].is_hid  = true;
+            batch[nb].hid     = DESK_KEY_LEFTCTRL + (uint32_t)b;
+            batch[nb].pressed = (cur_mod & (1u << b)) != 0;
+            batch[nb].repeat  = false;
+            nb++;
+        }
+    }
+
+    /* 2. Released keys (in prev_keys, absent from cur_keys) */
+    for (int i = 0; i < hs->prev_count && nb < 24; i++) {
+        uint8_t pk = hs->prev_keys[i];
+        bool still_down = false;
+        for (int j = 0; j < cur_count; j++) {
+            if (cur_keys[j] == pk) { still_down = true; break; }
+        }
+        if (!still_down) {
+            batch[nb].is_hid  = true;
+            batch[nb].hid     = pk;
+            batch[nb].pressed = false;
+            batch[nb].repeat  = false;
+            nb++;
+            if (hs->repeat_key == pk)
+                hs->repeat_key = 0;
+        }
+    }
+
+    /* 3. Pressed keys (in cur_keys, absent from prev_keys) */
+    for (int i = 0; i < cur_count && nb < 24; i++) {
+        uint8_t ck = cur_keys[i];
+        bool was_down = false;
+        for (int j = 0; j < hs->prev_count; j++) {
+            if (hs->prev_keys[j] == ck) { was_down = true; break; }
+        }
+        if (!was_down) {
+            batch[nb].is_hid  = true;
+            batch[nb].hid     = ck;
+            batch[nb].pressed = true;
+            batch[nb].repeat  = false;
+            nb++;
+            if (hid_key_is_repeatable(ck)) {
+                hs->repeat_key = ck;
+                hs->repeat_next_ms = now_ms + KBD_REPEAT_DELAY_MS;
+            }
+        }
+    }
+
+    hs->prev_mod = cur_mod;
+    hs->prev_count = cur_count;
+    if (cur_count > 0)
+        memcpy(hs->prev_keys, cur_keys, cur_count);
+
+    if (nb > 0) {
+        pthread_mutex_lock(&_kbd_q_lock);
+        for (int i = 0; i < nb; i++)
+            kbd_queue_push_locked(&batch[i]);
+        pthread_cond_signal(&_kbd_q_cond);
+        pthread_mutex_unlock(&_kbd_q_lock);
+        return true;
+    }
+    return false;
+}
+
+static void hid_kbd_release_all(hid_kbd_state_t* hs) {
+    uint8_t zero[HID_KBD_REPORT_SIZE];
+    memset(zero, 0, sizeof(zero));
+    hid_kbd_process_report(hs, zero, kernel_tic_ms(0));
+    hs->repeat_key = 0;
+}
 
 static void* kbd_reader_thread(void* arg) {
     (void)arg;
+    hid_kbd_state_t hid_hubs[HID_KBD_NUM_HUBS];
+    memset(hid_hubs, 0, sizeof(hid_hubs));
+    hid_hubs[0].path = "/dev/hid0"; hid_hubs[0].fd = -1;
+    hid_hubs[1].path = "/dev/bt0";  hid_hubs[1].fd = -1;
+
     int fds[4] = { -1, -1, -1, -1 };
     kbd_slot_state_t dev_slots[4][KEYB_EVT_MAX];
     memset(dev_slots, 0, sizeof(dev_slots));
-    /* local held tracking, only for pacing the read loop */
-    bool held[4][256];
-    memset(held, 0, sizeof(held));
-    int n_held = 0;
+    bool legacy_held[4][256];
+    memset(legacy_held, 0, sizeof(legacy_held));
+    int n_legacy_held = 0;
     uint64_t last_probe_ms = 0;
     uint32_t idle_loops = 0;
 
@@ -1604,31 +1810,118 @@ static void* kbd_reader_thread(void* arg) {
         if (last_probe_ms == 0 || (now_ms - last_probe_ms) >= 4000u) {
             last_probe_ms = now_ms;
             bool any_open = false;
+
+            /* Prefer direct lossless HID FIFO subscriptions (/dev/hid0 USB, /dev/bt0 BT). */
+            for (int h = 0; h < HID_KBD_NUM_HUBS; h++) {
+                if (hid_hubs[h].fd < 0) {
+                    hid_hubs[h].fd = hid_kbd_subscribe(hid_hubs[h].path);
+                    if (hid_hubs[h].fd >= 0) {
+                        slog("deskd: subscribed native HID keyboard stream %s (fd=%d)\n",
+                                hid_hubs[h].path, hid_hubs[h].fd);
+                        /* Close corresponding legacy /dev/keybN bridge so keys never double-fire. */
+                        if (fds[h] >= 0) {
+                            close(fds[h]);
+                            fds[h] = -1;
+                            memset(dev_slots[h], 0, sizeof(dev_slots[h]));
+                            for (int k = 0; k < 256; k++) {
+                                if (legacy_held[h][k]) {
+                                    legacy_held[h][k] = false;
+                                    n_legacy_held--;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (hid_hubs[h].fd >= 0)
+                    any_open = true;
+            }
+
+            /* Legacy /dev/keyb* fallback (QEMU virtio-keybd or boards without /dev/hid0). */
             for (int i = 0; i < 4; i++) {
+                if (i < HID_KBD_NUM_HUBS && hid_hubs[i].fd >= 0)
+                    continue;
                 if (fds[i] >= 0) {
                     any_open = true;
                     continue;
                 }
                 char path[32];
                 snprintf(path, sizeof(path), "/dev/keyb%d", i);
-                /* Non-blocking: release is inferred from a read that finds the
-                 * key gone. A blocking read parks there instead, delaying
-                 * release until the next press. */
                 fds[i] = open(path, O_RDONLY | O_NONBLOCK);
                 if (fds[i] >= 0)
                     any_open = true;
             }
+
             pthread_mutex_lock(&_kbd_q_lock);
             if (any_open != _kbd_rd.any_open) {
                 _kbd_rd.any_open = any_open;
                 _kbd_rd.open_changed = true;
+                pthread_cond_signal(&_kbd_q_cond);
             }
             pthread_mutex_unlock(&_kbd_q_lock);
         }
 
         bool got = false;
-        struct pollfd pfds[4];
+        struct pollfd pfds[HID_KBD_NUM_HUBS + 4];
         nfds_t npfds = 0;
+        now_ms = kernel_tic_ms(0);
+
+        /* 1. Drain all queued native HID keyboard reports in exact FIFO order. */
+        for (int h = 0; h < HID_KBD_NUM_HUBS; h++) {
+            if (hid_hubs[h].fd < 0) continue;
+            uint8_t buf[HID_KBD_DRAIN_BYTES];
+            for (;;) {
+                int res = (int)read(hid_hubs[h].fd, buf, sizeof(buf));
+                if (res >= HID_KBD_REPORT_SIZE) {
+                    now_ms = kernel_tic_ms(0);
+                    for (int off = 0; off + HID_KBD_REPORT_SIZE <= res; off += HID_KBD_REPORT_SIZE) {
+                        if (hid_kbd_process_report(&hid_hubs[h], buf + off, now_ms)) {
+                            got = true;
+                            idle_loops = 0;
+                        }
+                    }
+                    if (res < (int)sizeof(buf))
+                        break;
+                    continue;
+                }
+                if (res < 0 && errno != EAGAIN && errno != EINTR) {
+                    slog("deskd: native HID stream %s lost (errno=%d), reconnecting\n",
+                            hid_hubs[h].path, errno);
+                    hid_kbd_release_all(&hid_hubs[h]);
+                    close(hid_hubs[h].fd);
+                    hid_hubs[h].fd = -1;
+                }
+                break;
+            }
+
+            /* Fire macOS-style key repeat on the most recently pressed repeatable key. */
+            if (hid_hubs[h].fd >= 0 && hid_hubs[h].repeat_key != 0) {
+                now_ms = kernel_tic_ms(0);
+                if (now_ms >= hid_hubs[h].repeat_next_ms) {
+                    hid_hubs[h].repeat_next_ms = now_ms + KBD_REPEAT_RATE_MS;
+                    kbd_queued_evt_t rev;
+                    memset(&rev, 0, sizeof(rev));
+                    rev.is_hid  = true;
+                    rev.hid     = hid_hubs[h].repeat_key;
+                    rev.pressed = true;
+                    rev.repeat  = true;
+                    pthread_mutex_lock(&_kbd_q_lock);
+                    kbd_queue_push_locked(&rev);
+                    pthread_cond_signal(&_kbd_q_cond);
+                    pthread_mutex_unlock(&_kbd_q_lock);
+                    got = true;
+                    idle_loops = 0;
+                }
+            }
+
+            if (hid_hubs[h].fd >= 0) {
+                pfds[npfds].fd = hid_hubs[h].fd;
+                pfds[npfds].events = POLLIN;
+                pfds[npfds].revents = 0;
+                npfds++;
+            }
+        }
+
+        /* 2. Drain legacy /dev/keyb* snapshot devices (QEMU fallback). */
         for (int i = 0; i < 4; i++) {
             if (fds[i] < 0) continue;
             pfds[npfds].fd = fds[i];
@@ -1637,49 +1930,58 @@ static void* kbd_reader_thread(void* arg) {
             npfds++;
 
             keyb_evt_t evs[KEYB_EVT_MAX];
-            int n = kbd_dev_read(fds[i], dev_slots[i], evs, KEYB_EVT_MAX);
+            bool reps[KEYB_EVT_MAX];
+            int n = kbd_dev_read(fds[i], dev_slots[i], evs, reps, KEYB_EVT_MAX);
             if (n <= 0)
                 continue;
             got = true;
             idle_loops = 0;
             pthread_mutex_lock(&_kbd_q_lock);
             for (int k = 0; k < n; k++) {
-                if (_kbd_rd.count >= KBD_EVT_QUEUE_MAX) {
-                    /* consumer is KBD_EVT_QUEUE_MAX events behind: keep the
-                       newest, drop the oldest */
-                    slog("deskd: KBD queue full, dropped oldest\n");
-                    memmove(_kbd_rd.evts, _kbd_rd.evts + 1,
-                            (KBD_EVT_QUEUE_MAX - 1) * sizeof(kbd_queued_evt_t));
-                    _kbd_rd.count = KBD_EVT_QUEUE_MAX - 1;
-                }
-                _kbd_rd.evts[_kbd_rd.count].evt = evs[k];
-                _kbd_rd.evts[_kbd_rd.count].dev = (uint8_t)i;
-                _kbd_rd.count++;
+                kbd_queued_evt_t qev;
+                memset(&qev, 0, sizeof(qev));
+                qev.is_hid = false;
+                qev.repeat = reps[k];
+                qev.legacy = evs[k];
+                kbd_queue_push_locked(&qev);
             }
+            pthread_cond_signal(&_kbd_q_cond);
             pthread_mutex_unlock(&_kbd_q_lock);
             for (int k = 0; k < n; k++) {
                 bool down = (evs[k].state == KEYB_STATE_PRESS);
-                if (held[i][evs[k].key] != down) {
-                    held[i][evs[k].key] = down;
-                    n_held += down ? 1 : -1;
+                if (legacy_held[i][evs[k].key] != down) {
+                    legacy_held[i][evs[k].key] = down;
+                    n_legacy_held += down ? 1 : -1;
                 }
             }
         }
 
         if (!got) {
-            if (n_held == 0 && npfds > 0) {
-                /* Nothing down on any keyboard: park on the fds until a
-                   press or the 100ms probe tick. */
-                if (poll(pfds, npfds, 100) < 0)
-                    usleep(16000u);
-            } else if (npfds == 0) {
-                usleep(16000u);
-            } else {
-                /* Keys held: the snapshot stays readable, so poll() would
-                   return immediately forever; pace with sleeps instead. */
+            if (n_legacy_held > 0) {
+                /* Legacy snapshot device has held keys: poll() stays sticky,
+                 * so pace gently until release. */
                 if (idle_loops < 300u) idle_loops++;
                 uint32_t slp = (idle_loops < 125u) ? 2000u : 16000u;
                 usleep(slp);
+            } else if (npfds > 0) {
+                /* Pure event-driven wait! Compute exact timeout until next
+                 * key-repeat deadline so poll() wakes in < 1ms on any HID
+                 * press/release AND fires repeats accurately on time. */
+                int timeout_ms = 100;
+                now_ms = kernel_tic_ms(0);
+                for (int h = 0; h < HID_KBD_NUM_HUBS; h++) {
+                    if (hid_hubs[h].fd >= 0 && hid_hubs[h].repeat_key != 0) {
+                        int rem = (hid_hubs[h].repeat_next_ms > now_ms)
+                                ? (int)(hid_hubs[h].repeat_next_ms - now_ms)
+                                : 1;
+                        if (rem < 1) rem = 1;
+                        if (rem < timeout_ms) timeout_ms = rem;
+                    }
+                }
+                if (poll(pfds, npfds, timeout_ms) < 0)
+                    usleep(16000u);
+            } else {
+                usleep(16000u);
             }
         }
     }
@@ -1692,24 +1994,20 @@ void* kbd_thread(void* arg) {
     if (pthread_create(&rd, NULL, kbd_reader_thread, NULL) == 0)
         pthread_detach(rd);
 
-    bool held[4][256];
-    memset(held, 0, sizeof(held));
-    int n_held = 0;
-    uint32_t idle_loops = 0;
-
     for (;;) {
-        /* drain whatever the lock-free reader has queued */
         kbd_queued_evt_t batch[KBD_EVT_QUEUE_MAX];
         int n = 0;
         bool open_changed = false;
         bool any_open = true;
+
         pthread_mutex_lock(&_kbd_q_lock);
+        while (_kbd_rd.count == 0 && !_kbd_rd.open_changed) {
+            pthread_cond_wait(&_kbd_q_cond, &_kbd_q_lock);
+        }
         while (_kbd_rd.count > 0 && n < (int)KBD_EVT_QUEUE_MAX) {
-            batch[n] = _kbd_rd.evts[0];
-            memmove(_kbd_rd.evts, _kbd_rd.evts + 1,
-                    (size_t)(_kbd_rd.count - 1) * sizeof(kbd_queued_evt_t));
+            batch[n++] = _kbd_rd.evts[_kbd_rd.head];
+            _kbd_rd.head = (_kbd_rd.head + 1) % KBD_EVT_QUEUE_MAX;
             _kbd_rd.count--;
-            n++;
         }
         if (_kbd_rd.open_changed) {
             open_changed = true;
@@ -1730,37 +2028,17 @@ void* kbd_thread(void* arg) {
         }
 
         if (n > 0) {
-            idle_loops = 0;
             pthread_mutex_lock(&g_lock);
             if (g_power_state == DESK_POWER_OFF)
                 set_display_power(DESK_POWER_ON, 1);
-            for (int k = 0; k < n; k++)
-                handle_key_event(&batch[k].evt);
-            pthread_mutex_unlock(&g_lock);
             for (int k = 0; k < n; k++) {
-                bool down = (batch[k].evt.state == KEYB_STATE_PRESS);
-                uint8_t dev = batch[k].dev;
-                if (held[dev][batch[k].evt.key] != down) {
-                    held[dev][batch[k].evt.key] = down;
-                    n_held += down ? 1 : -1;
+                if (batch[k].is_hid) {
+                    handle_hid_key_event(batch[k].hid, batch[k].pressed, batch[k].repeat);
+                } else {
+                    handle_key_event(&batch[k].legacy, batch[k].repeat);
                 }
             }
-            continue;   /* keep draining while there is work */
-        }
-
-        if (n_held == 0) {
-            /* No keys down: the reader owns the fds, so poll the local
-               queue on a short cadence instead of blocking on the nodes. */
-            if (g_power_state == DESK_POWER_OFF)
-                usleep(50000u);
-            else
-                usleep(10000u);
-        } else if (g_power_state == DESK_POWER_OFF) {
-            usleep(50000u);
-        } else {
-            if (idle_loops < 300u) idle_loops++;
-            uint32_t slp = (idle_loops < 125u) ? 2000u : 16000u;
-            usleep(slp);
+            pthread_mutex_unlock(&g_lock);
         }
     }
     return NULL;

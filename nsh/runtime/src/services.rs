@@ -194,15 +194,18 @@ pub fn dispatch_service(
             }
         }
         "settings.broadcast" => {
-            // Push theme/accent/scheme directly to deskd via Desk Protocol v1.3 RPC.
+            // Push theme/style/accent/scheme directly to deskd via Desk Protocol v1.3 RPC.
             let theme_name = args
                 .get("theme")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
+            let style_touched = args.get("style").is_some()
+                || args.get("glassMode").is_some()
+                || args.get("arTint").is_some();
             let mut tflags = 0u32;
             let mut scheme = 0u32;
             let mut accent = 0u32;
-            if theme_name.is_some() {
+            if theme_name.is_some() || style_touched {
                 tflags |= 1 << 0; // DESK_THEME_FLAG_NAME
             }
             if let Some(cs) = args.get("colorScheme").and_then(Value::as_str) {
@@ -228,13 +231,39 @@ pub fn dispatch_service(
                         merged.insert(k.clone(), v.clone());
                     }
                 }
-                if let Ok(settings_json) = serde_json::to_string(&Value::Object(merged)) {
+                let effective_theme = theme_name
+                    .map(str::to_string)
+                    .or_else(|| {
+                        merged
+                            .get("theme")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| desk.get_theme().map(|(_, _, _, n)| n))
+                    .unwrap_or_else(|| "macos".to_string());
+                if let Ok(settings_json) = serde_json::to_string(&Value::Object(merged.clone())) {
                     let _ = std::fs::write("/tmp/desk-settings.json", settings_json);
                 }
-                if let Some(nm) = theme_name {
-                    let _ = std::fs::write("/tmp/desk-theme.txt", nm);
+                if !effective_theme.is_empty() {
+                    let _ = std::fs::write("/tmp/desk-theme.txt", &effective_theme);
                 }
-                let _ = desk.set_theme(tflags, scheme, accent, theme_name);
+                let _ = desk.set_theme(tflags, scheme, accent, Some(effective_theme.as_str()));
+                let mut out_payload = args.clone();
+                if let Some(obj) = out_payload.as_object_mut() {
+                    let rprefs = crate::theme_registry::ThemeResolvePrefs::from_json_map(&merged);
+                    obj.insert(
+                        "resolvedTheme".to_string(),
+                        crate::theme_registry::resolve_theme(&effective_theme, &rprefs),
+                    );
+                }
+                return ServiceOutcome {
+                    reply: Ok(json!({ "ok": true })),
+                    action: Some(RuntimeAction::BroadcastEvent {
+                        name: "ewok.settings.changed".to_string(),
+                        payload: out_payload,
+                    }),
+                };
             } else {
                 // Forward atomically to `--shell` without writing /tmp/desk-settings.json
                 // concurrently from unprivileged app processes (prevents ramfsd races).
@@ -251,13 +280,6 @@ pub fn dispatch_service(
                         }),
                     }),
                 };
-            }
-            ServiceOutcome {
-                reply: Ok(json!({ "ok": true })),
-                action: Some(RuntimeAction::BroadcastEvent {
-                    name: "ewok.settings.changed".to_string(),
-                    payload: args.clone(),
-                }),
             }
         }
         "theme.get" => {
@@ -284,10 +306,13 @@ pub fn dispatch_service(
                 .get("theme")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
+            let style_touched = args.get("style").is_some()
+                || args.get("glassMode").is_some()
+                || args.get("arTint").is_some();
             let mut tflags = 0u32;
             let mut scheme = 0u32;
             let mut accent = 0u32;
-            if theme_name.is_some() {
+            if theme_name.is_some() || style_touched {
                 tflags |= 1 << 0;
             }
             if let Some(cs) = args.get("colorScheme").and_then(Value::as_str) {
@@ -310,6 +335,7 @@ pub fn dispatch_service(
                             "scheme": scheme,
                             "accent": accent,
                             "theme": theme_name.unwrap_or(""),
+                            "broadcast": args,
                         }),
                     }),
                 };
@@ -335,22 +361,11 @@ pub fn dispatch_service(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| desk.get_theme().map(|(_, _, _, n)| n))
-                .unwrap_or_else(|| "macos-dark".to_string());
-            let prefs = crate::theme_registry::ThemeResolvePrefs {
-                accent: args.get("accent").and_then(Value::as_str).map(str::to_string),
-                glass_style: args
-                    .get("glassStyle")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                glass_radius: args
-                    .get("glassRadius")
-                    .and_then(Value::as_i64)
-                    .map(|n| n as i32),
-                glass_tint: args
-                    .get("glassTint")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            };
+                .unwrap_or_else(|| "macos".to_string());
+            let prefs = args
+                .as_object()
+                .map(crate::theme_registry::ThemeResolvePrefs::from_json_map)
+                .unwrap_or_default();
             ServiceOutcome {
                 reply: Ok(crate::theme_registry::resolve_theme(&theme_id, &prefs)),
                 action: None,
@@ -882,10 +897,23 @@ pub fn dispatch_service(
             reply: Ok(svc_audio_info()),
             action: None,
         },
-        "audio.setVolume" => ServiceOutcome {
-            reply: Ok(svc_audio_set_volume(args)),
-            action: None,
-        },
+        "audio.setVolume" => {
+            let reply = svc_audio_set_volume(args);
+            let action = if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                reply.get("volume").and_then(Value::as_i64).map(|v| {
+                    RuntimeAction::BroadcastEvent {
+                        name: "ewok.audio.changed".to_string(),
+                        payload: json!({ "volume": v }),
+                    }
+                })
+            } else {
+                None
+            };
+            ServiceOutcome {
+                reply: Ok(reply),
+                action,
+            }
+        }
         "gpu.info" => ServiceOutcome {
             reply: Ok(svc_gpu_info(desk)),
             action: None,
@@ -1526,14 +1554,21 @@ fn svc_wm_hibernated_or(
     }
 }
 
-fn is_safe_fs_read_path(path: &str) -> bool {
+fn is_safe_fs_list_path(path: &str) -> bool {
     if path.is_empty() || !path.starts_with('/') || path.contains('\0') {
         return false;
     }
     if path.split('/').any(|seg| seg == "..") {
         return false;
     }
-    // Block reading/listing raw character/block devices under /dev to prevent
+    true
+}
+
+fn is_safe_fs_read_path(path: &str) -> bool {
+    if !is_safe_fs_list_path(path) {
+        return false;
+    }
+    // Block reading raw character/block devices under /dev to prevent
     // input/compositor snooping or blocking the single-threaded runtime.
     if path == "/dev" || path.starts_with("/dev/") {
         return false;
@@ -1543,7 +1578,7 @@ fn is_safe_fs_read_path(path: &str) -> bool {
 
 fn svc_fs_list(args: &Value) -> Value {
     let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
-    if !is_safe_fs_read_path(path) {
+    if !is_safe_fs_list_path(path) {
         return json!({ "ok": false, "path": path, "error": "path not permitted" });
     }
     match vfs_list(path) {
@@ -1859,21 +1894,36 @@ fn svc_audio_info() -> Value {
     let mixer_present = crate::desk_ffi::dev_exists("/dev/audio");
     let hw_present = crate::desk_ffi::dev_exists("/dev/sound0");
     let (volume, active_streams) = crate::desk_ffi::audio_query().unwrap_or((-1, 0));
+    let a2dp = query_bt_a2dp_state();
+    let format = if a2dp.active {
+        format!(
+            "Bluetooth A2DP · {} (SBC {} kbps · {} Hz)",
+            if a2dp.name.is_empty() { "Audio Sink" } else { &a2dp.name },
+            a2dp.kbps,
+            a2dp.rate
+        )
+    } else {
+        "48 kHz · 16-bit S16LE · Stereo".to_string()
+    };
     json!({
         "ok": true,
-        "available": mixer_present || hw_present,
+        "available": mixer_present || hw_present || a2dp.active,
         "mixerAvailable": mixer_present,
         "hwAvailable": hw_present,
+        "btAudioActive": a2dp.active,
+        "btAudioStreaming": a2dp.streaming,
+        "btAudioName": a2dp.name,
+        "btAudioKbps": a2dp.kbps,
         "mixerDev": "/dev/audio",
-        "hwDev": "/dev/sound0",
+        "hwDev": if a2dp.active { "/dev/bt0" } else { "/dev/sound0" },
         "volume": if volume >= 0 { volume } else { 100 },
         "volumeKnown": volume >= 0,
         "activeStreams": active_streams.max(0),
         "maxStreams": 16,
-        "sampleRate": 48000,
+        "sampleRate": if a2dp.active && a2dp.rate > 0 { a2dp.rate } else { 48000 },
         "channels": 2,
         "bitDepth": 16,
-        "format": "48 kHz · 16-bit S16LE · Stereo",
+        "format": format,
     })
 }
 
@@ -3119,6 +3169,41 @@ fn is_valid_bt_addr(addr: &str) -> bool {
     true
 }
 
+#[derive(Default)]
+struct BtA2dpSummary {
+    active: bool,
+    streaming: bool,
+    addr: String,
+    name: String,
+    rate: i64,
+    bitpool: i64,
+    kbps: i64,
+    baud: i64,
+}
+
+fn query_bt_a2dp_state() -> BtA2dpSummary {
+    let mut s = BtA2dpSummary::default();
+    if !crate::desk_ffi::dev_exists("/dev/bt0") {
+        return s;
+    }
+    let raw = crate::desk_ffi::dev_cmd("/dev/bt0", "a2dp_state").unwrap_or_default();
+    s.active = parse_bt_kv_i64(&raw, "active=").unwrap_or(0) != 0;
+    s.streaming = parse_bt_kv_i64(&raw, "streaming=").unwrap_or(0) != 0;
+    s.rate = parse_bt_kv_i64(&raw, "rate=").unwrap_or(0);
+    s.bitpool = parse_bt_kv_i64(&raw, "bitpool=").unwrap_or(0);
+    s.kbps = parse_bt_kv_i64(&raw, "kbps=").unwrap_or(0);
+    s.baud = parse_bt_kv_i64(&raw, "baud=").unwrap_or(0);
+    if let Some(pos) = raw.find("addr=") {
+        if let Some(tok) = raw[pos + 5..].split_whitespace().next() {
+            s.addr = tok.to_string();
+        }
+    }
+    if let Some(pos) = raw.find("name=") {
+        s.name = raw[pos + 5..].trim().to_string();
+    }
+    s
+}
+
 fn svc_bt_state() -> Value {
     if !crate::desk_ffi::dev_exists("/dev/bt0") {
         return json!({
@@ -3129,6 +3214,8 @@ fn svc_bt_state() -> Value {
             "scanning": false,
             "deviceCount": 0,
             "pending": 0,
+            "a2dpActive": false,
+            "a2dpStreaming": false,
             "reason": "No Bluetooth adapter (/dev/bt0 not mounted)",
         });
     }
@@ -3141,6 +3228,11 @@ fn svc_bt_state() -> Value {
     let le_supported = parse_bt_kv_i64(&raw, "le_supported=").unwrap_or(0) != 0;
     let le_state = parse_bt_kv_i64(&raw, "le_state=").unwrap_or(0);
     let hogp_sub = parse_bt_kv_i64(&raw, "hogp_sub=").unwrap_or(0) != 0;
+    let a2dp = if powered && ready {
+        query_bt_a2dp_state()
+    } else {
+        BtA2dpSummary::default()
+    };
     json!({
         "ok": true,
         "available": true,
@@ -3152,6 +3244,14 @@ fn svc_bt_state() -> Value {
         "leSupported": le_supported,
         "leState": le_state,
         "hogpSub": hogp_sub,
+        "a2dpActive": a2dp.active,
+        "a2dpStreaming": a2dp.streaming,
+        "a2dpAddr": a2dp.addr,
+        "a2dpName": a2dp.name,
+        "a2dpRate": a2dp.rate,
+        "a2dpBitpool": a2dp.bitpool,
+        "a2dpKbps": a2dp.kbps,
+        "a2dpBaud": a2dp.baud,
         "raw": raw.trim(),
     })
 }
@@ -3160,9 +3260,25 @@ fn svc_bt_devices() -> Value {
     if !crate::desk_ffi::dev_exists("/dev/bt0") {
         return json!({ "ok": true, "available": false, "devices": [] });
     }
-    let raw = crate::desk_ffi::dev_cmd("/dev/bt0", "devices").unwrap_or_default();
-    let mut devices = Vec::new();
-    for line in raw.lines() {
+    let raw_live = crate::desk_ffi::dev_cmd("/dev/bt0", "devices").unwrap_or_default();
+    let raw_known = crate::desk_ffi::dev_cmd("/dev/bt0", "known").unwrap_or_default();
+
+    #[derive(Clone)]
+    struct BtDevRow {
+        addr: String,
+        name: String,
+        cod: u32,
+        rssi: i64,
+        connected: bool,
+        paired: bool,
+        le: bool,
+        appearance: i64,
+        present: bool,
+    }
+
+    let mut by_addr: std::collections::HashMap<String, BtDevRow> = std::collections::HashMap::new();
+
+    for line in raw_live.lines() {
         let Some(pos) = line.find("device ") else {
             continue;
         };
@@ -3183,18 +3299,118 @@ fn svc_bt_devices() -> Value {
             .find("name=")
             .map(|i| line[i + 5..].trim())
             .filter(|s| !s.is_empty() && *s != "-")
-            .unwrap_or(addr);
-        devices.push(json!({
-            "addr": addr,
-            "name": name,
-            "cod": cod,
-            "rssi": rssi,
-            "connected": connected,
-            "paired": paired,
-            "le": le,
-            "appearance": appearance,
-        }));
+            .unwrap_or(addr)
+            .to_string();
+        by_addr.insert(
+            addr.to_ascii_uppercase(),
+            BtDevRow {
+                addr: addr.to_string(),
+                name,
+                cod,
+                rssi,
+                connected,
+                paired,
+                le,
+                appearance,
+                present: true,
+            },
+        );
     }
+
+    // Merge persistently paired devices from `known` so "My Devices" matches macOS
+    // even when a bonded keyboard/mouse is currently asleep or out of range.
+    for line in raw_known.lines() {
+        let Some(pos) = line.find("known ") else {
+            continue;
+        };
+        let after = &line[pos + 6..];
+        let Some(addr) = after.split_whitespace().next() else {
+            continue;
+        };
+        if !is_valid_bt_addr(addr) {
+            continue;
+        }
+        let paired = parse_bt_kv_i64(line, "paired=").unwrap_or(0) != 0;
+        let has_key = parse_bt_kv_i64(line, "key=").unwrap_or(0) != 0;
+        if !paired && !has_key {
+            continue;
+        }
+        let known_name = line
+            .find("name=")
+            .map(|i| line[i + 5..].trim())
+            .filter(|s| !s.is_empty() && *s != "-")
+            .unwrap_or(addr)
+            .to_string();
+        let key = addr.to_ascii_uppercase();
+        if let Some(existing) = by_addr.get_mut(&key) {
+            existing.paired = true;
+            if existing.name.eq_ignore_ascii_case(&existing.addr) && !known_name.eq_ignore_ascii_case(addr) {
+                existing.name = known_name;
+            }
+        } else {
+            by_addr.insert(
+                key,
+                BtDevRow {
+                    addr: addr.to_string(),
+                    name: known_name,
+                    cod: 0,
+                    rssi: 0,
+                    connected: false,
+                    paired: true,
+                    le: false,
+                    appearance: 0,
+                    present: false,
+                },
+            );
+        }
+    }
+
+    let mut rows: Vec<BtDevRow> = by_addr.into_values().collect();
+    rows.sort_by(|a, b| {
+        let rank = |d: &BtDevRow| -> u8 {
+            if d.connected {
+                0
+            } else if d.paired && d.present {
+                1
+            } else if d.paired {
+                2
+            } else if !d.name.eq_ignore_ascii_case(&d.addr) {
+                3
+            } else {
+                4
+            }
+        };
+        let eff_rssi = |d: &BtDevRow| -> i64 {
+            if d.rssi == 0 || d.rssi == 127 {
+                -128
+            } else {
+                d.rssi
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| eff_rssi(b).cmp(&eff_rssi(a)))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    let devices: Vec<Value> = rows
+        .into_iter()
+        .map(|d| {
+            let has_name = !d.name.is_empty() && !d.name.eq_ignore_ascii_case(&d.addr);
+            json!({
+                "addr": d.addr,
+                "name": d.name,
+                "hasName": has_name,
+                "cod": d.cod,
+                "rssi": d.rssi,
+                "connected": d.connected,
+                "paired": d.paired,
+                "le": d.le,
+                "appearance": d.appearance,
+                "present": d.present,
+            })
+        })
+        .collect();
     json!({ "ok": true, "available": true, "devices": devices })
 }
 
@@ -3205,8 +3421,16 @@ fn svc_bt_cmd(args: &Value) -> Value {
     let op = args.get("op").and_then(Value::as_str).unwrap_or("").trim();
     let addr = args.get("addr").and_then(Value::as_str).unwrap_or("").trim();
     let cmd = match op {
-        "open" | "close" | "scan" | "stop" => op.to_string(),
-        "connect" | "pair" | "disconnect" | "unpair" | "forget" => {
+        "open" | "close" | "stop" | "a2dp_close" => op.to_string(),
+        "scan" => {
+            let secs = args
+                .get("seconds")
+                .and_then(Value::as_i64)
+                .unwrap_or(30)
+                .clamp(5, 60);
+            format!("scan {secs}")
+        }
+        "connect" | "pair" | "disconnect" | "unpair" | "forget" | "name" | "a2dp_open" => {
             if !is_valid_bt_addr(addr) {
                 return json!({ "ok": false, "available": true, "error": "invalid bluetooth address" });
             }
@@ -3215,7 +3439,17 @@ fn svc_bt_cmd(args: &Value) -> Value {
         _ => return json!({ "ok": false, "available": true, "error": "unsupported bt op" }),
     };
     match crate::desk_ffi::dev_cmd("/dev/bt0", &cmd) {
-        Ok(reply) => json!({ "ok": true, "available": true, "reply": reply.trim() }),
+        Ok(reply) => {
+            let trimmed = reply.trim();
+            if trimmed.starts_with("scan_busy") {
+                return json!({ "ok": true, "available": true, "alreadyScanning": true, "reply": trimmed });
+            }
+            let first = trimmed.split_whitespace().next().unwrap_or("");
+            if first.ends_with("_fail") || first.ends_with("_busy") {
+                return json!({ "ok": false, "available": true, "error": trimmed, "reply": trimmed });
+            }
+            json!({ "ok": true, "available": true, "reply": trimmed })
+        }
         Err(rc) => json!({ "ok": false, "available": true, "error": format!("bt cmd failed rc={rc}") }),
     }
 }
@@ -3226,6 +3460,12 @@ mod tests {
 
     #[test]
     fn fs_read_path_guard_blocks_traversal_and_dev_nodes() {
+        assert!(is_safe_fs_list_path("/"));
+        assert!(is_safe_fs_list_path("/dev"));
+        assert!(is_safe_fs_list_path("/etc/desk/settings.json"));
+        assert!(!is_safe_fs_list_path(""));
+        assert!(!is_safe_fs_list_path("relative/path"));
+        assert!(!is_safe_fs_list_path("/dev/../etc/passwd"));
         assert!(is_safe_fs_read_path("/"));
         assert!(is_safe_fs_read_path("/etc/desk/settings.json"));
         assert!(is_safe_fs_read_path("/usr/media/audio"));

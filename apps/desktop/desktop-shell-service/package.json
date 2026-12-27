@@ -1,0 +1,19 @@
+{
+  "name": "@ewok/desktop-shell-service",
+  "version": "0.1.0",
+  "description": "EwokOS desktop shell (menu bar, dock, wallpaper, control center, start menu)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.DesktopShell",
+      "type": "service",
+      "name": "Desktop Shell Service",
+      "entry": "DesktopShellService.ts",
+      "capabilities": {
+        "host": [
+          "ewok.*"
+        ]
+      }
+    }
+  ]
+}

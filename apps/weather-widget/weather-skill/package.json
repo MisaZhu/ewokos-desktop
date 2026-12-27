@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/weather-skill",
+  "version": "1.0.0",
+  "description": "Display and switch EwokOS desktop weather scenes and conditions.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Weather",
+      "type": "skill",
+      "name": "weather",
+      "entry": "SKILL.md",
+      "description": "Display and switch EwokOS desktop weather scenes and conditions."
+    }
+  ]
+}

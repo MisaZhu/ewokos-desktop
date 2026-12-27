@@ -99,11 +99,18 @@ void xbridge_handle_desk_event(xbridge_t* b, const desk_event_t* ev) {
             break;
 
         w->conf = *c;
-        /* Keep workspace origin synchronized with deskd so mouse coords align. */
+        /* Keep workspace origin & max state synchronized with deskd. */
         w->xinfo->wsr.x = c->x;
         w->xinfo->wsr.y = c->y;
         w->xinfo->winr.x = c->x;
         w->xinfo->winr.y = c->y;
+        if (c->state == DESK_WIN_STATE_MAXIMIZED) {
+            w->xinfo->state = XWIN_STATE_MAX;
+            w->last_state = XWIN_STATE_MAX;
+        } else if (c->state == DESK_WIN_STATE_NORMAL && w->last_state == XWIN_STATE_MAX) {
+            w->xinfo->state = XWIN_STATE_NORMAL;
+            w->last_state = XWIN_STATE_NORMAL;
+        }
 
         if (c->width > 0 && c->height > 0) {
             int32_t cw = (int32_t)c->width;

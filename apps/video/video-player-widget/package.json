@@ -1,0 +1,65 @@
+{
+  "name": "@ewok/video-player-widget",
+  "version": "1.0.0",
+  "description": "High-frame-rate Subsurface video player for EwokOS",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.VideoPlayer",
+      "type": "widget",
+      "name": "Video Player Widget",
+      "entry": "VideoPlayerWidget.tsx",
+      "dependsOn": [
+        "os.service.Video"
+      ],
+      "stateParams": [
+        {
+          "key": "playing",
+          "type": "boolean"
+        },
+        {
+          "key": "currentIdx",
+          "type": "number"
+        },
+        {
+          "key": "muted",
+          "type": "boolean"
+        },
+        {
+          "key": "volume",
+          "type": "number"
+        },
+        {
+          "key": "positionMs",
+          "type": "number"
+        },
+        {
+          "key": "durationMs",
+          "type": "number"
+        },
+        {
+          "key": "fps",
+          "type": "number"
+        }
+      ],
+      "controlParams": [
+        {
+          "key": "togglePlay",
+          "description": "Play or pause video"
+        },
+        {
+          "key": "nextClip",
+          "description": "Next clip"
+        },
+        {
+          "key": "prevClip",
+          "description": "Previous clip"
+        },
+        {
+          "key": "toggleMute",
+          "description": "Mute or unmute"
+        }
+      ]
+    }
+  ]
+}

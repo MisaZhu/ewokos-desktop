@@ -1,0 +1,17 @@
+{
+  "name": "@ewok/app-feed-hud-widget",
+  "version": "0.1.0",
+  "description": "EwokOS touch-first mobile shell",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.AppFeedHud",
+      "type": "widget",
+      "name": "Vertical App Switcher HUD",
+      "entry": "AppFeedHudWidget.tsx",
+      "dependsOn": [
+        "os.service.MobileAppFeed"
+      ]
+    }
+  ]
+}

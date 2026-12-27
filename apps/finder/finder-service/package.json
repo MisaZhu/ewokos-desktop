@@ -1,0 +1,42 @@
+{
+  "name": "@ewok/finder-service",
+  "version": "1.0.0",
+  "description": "Headless VFS directory listing, file reading, package.json bundle detection, and app launching",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Finder",
+      "type": "service",
+      "name": "Finder Filesystem Service",
+      "entry": "FinderService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless VFS directory listing, file reading, package.json bundle detection, and app launching",
+      "capabilities": {
+        "host": [
+          "ewok.fs.list",
+          "ewok.fs.read",
+          "ewok.sys.launch"
+        ]
+      },
+      "actions": [
+        {
+          "key": "listDir",
+          "description": "List files and directories at a VFS path"
+        },
+        {
+          "key": "readFile",
+          "description": "Read text/binary file preview up to max bytes"
+        },
+        {
+          "key": "probePackage",
+          "description": "Detect EwokOS package.json or native ELF app bundle"
+        },
+        {
+          "key": "launch",
+          "description": "Launch an EwokOS package or native executable"
+        }
+      ]
+    }
+  ]
+}

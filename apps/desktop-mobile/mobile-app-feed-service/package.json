@@ -1,0 +1,17 @@
+{
+  "name": "@ewok/mobile-app-feed-service",
+  "version": "0.1.0",
+  "description": "Douyin-style vertical full-screen app switcher state machine and 1:1 compositor transform orchestrator",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.MobileAppFeed",
+      "type": "service",
+      "name": "Mobile Vertical App Feed Service",
+      "entry": "MobileAppFeedService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Douyin-style vertical full-screen app switcher state machine and 1:1 compositor transform orchestrator"
+    }
+  ]
+}

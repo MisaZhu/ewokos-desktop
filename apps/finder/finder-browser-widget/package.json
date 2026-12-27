@@ -1,0 +1,38 @@
+{
+  "name": "@ewok/finder-browser-widget",
+  "version": "1.0.0",
+  "description": "File manager, previewer, and EwokOS package launcher",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.FinderBrowser",
+      "type": "widget",
+      "name": "Finder Browser Widget",
+      "entry": "FinderBrowserWidget.tsx",
+      "dependsOn": [
+        "os.service.Finder"
+      ],
+      "queryParams": [
+        {
+          "key": "path",
+          "type": "string",
+          "description": "Initial directory path"
+        }
+      ],
+      "stateParams": [
+        {
+          "key": "cwd",
+          "type": "string"
+        },
+        {
+          "key": "selected",
+          "type": "string"
+        },
+        {
+          "key": "itemCount",
+          "type": "number"
+        }
+      ]
+    }
+  ]
+}

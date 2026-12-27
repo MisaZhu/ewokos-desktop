@@ -190,35 +190,54 @@ EwokOS 将应用能力严格划分为 **4 种封闭实体类型**：
 
 ---
 
-## 3. 目录结构约定（单实体与多实体完全统一）
+## 3. 分形目录结构约定（Route A 自相似规范）
 
-包根目录只需放 `package.json`，文件按实际实体数量自然组织：
+EwokOS 采用 **分形实体目录结构（Fractal Entity Layout）**：
+- 目录命名直接通过后缀区分实体类型：**`<name>/`（App）、`<name>-widget/`（Widget）、`<name>-service/`（Service）、`<name>-skill/`（Skill）**，**不再套一层多余的 `app/`、`widgets/`、`service/`、`skill/` 外壳目录**。
+- 每个实体目录自带 `package.json` + 自身源码/文档，**放在 `/apps/` 顶层独立存在，与嵌套在某个 App / Widget 簇目录里面，内部结构完全自相似**：
+  - 某个 App 可以**完全没有任何** `service`、`widget`、`skill`，只有 `package.json` + `App.tsx`；
+  - 某个 `xx-service/`、`xx-widget/`、`xx-skill/` 可以单独放在 `/apps/` 顶层被全局复用，也可以直接放进某个 App 簇 `/apps/<app>/` 内聚打包；
+  - 系统扫描器（`nsh/runtime`、`nsh-precompile`、`ewok` CLI）统一发现 **1 级 `/apps/<slug>/package.json`** 与 **2 级 `/apps/<cluster>/<sub-entity>/package.json`**，在注册表中全部拍平为平等的一等公民实体。
 
-### 3.1 完整多实体产品包（推荐）
+### 3.1 独立纯应用（无任何附属实体）
 ```text
-apps/<pkg>/
-  package.json                 # 唯一包清单（声明全部 app / widget / service / skill）
-  bundle.nshb                  # 构建期生成的 QuickJS 字节码包（部署时自动产出）
-  shared/                      # 包内私有类型、常量、工具函数（可选）
-  assets/                      # 包内静态图片/资源，通过 asset:/<file> 访问（可选）
-  app/
-    App.tsx                    # os.app.<Name> 入口（窗口壳 + 状态持久化 + 组装 Widget）
-  service/
-    <name>Service.ts           # os.service.<Name>（无 UI 状态/业务/宿主 RPC 封装）
-  widgets/
-    <widgetName>/
-      <WidgetName>Widget.tsx   # os.widget.<WidgetName>（可嵌入 UI 组件）
-  skill/
-    SKILL.md                   # os.skill.<Name>（Agent 技能说明文档）
+apps/notes/
+  package.json                 # 仅声明 os.app.Notes (entry: "Notes.tsx")
+  Notes.tsx                    # 应用主窗口（标准大驼峰：<Name>.tsx）
+  bundle.nshb                  # 构建期生成的 QuickJS 字节码包
 ```
 
-### 3.2 单实体精简包（纯 Skill / 纯 Service / 纯 Widget / 纯 App）
-只有单一实体时，无需空壳子目录，直接平放即可，但依然使用完全一致的 `package.json` + `entities[]`：
+### 3.2 应用簇（App 内聚组合子实体）
+```text
+apps/music/
+  package.json                 # 声明 os.app.Music (entry: "Music.tsx")
+  Music.tsx                    # 窗口壳 + 状态持久化 + 组合子实体
+  bundle.nshb                  # 构建期生成的 QuickJS 字节码包
+  assets/                      # 包内静态图片/资源（可选）
+  music-service/
+    package.json               # 声明 os.service.Music (entry: "MusicService.ts")
+    MusicService.ts            # 无 UI 状态/业务/宿主 RPC 封装（标准大驼峰：<Name>Service.ts）
+  music-player-widget/
+    package.json               # 声明 os.widget.MusicPlayer (entry: "MusicPlayerWidget.tsx")
+    MusicPlayerWidget.tsx      # 可嵌入 UI 组件（标准大驼峰：<Name>Widget.tsx）
+  music-skill/
+    package.json               # 声明 os.skill.Music (entry: "SKILL.md")
+    SKILL.md                   # Agent 技能说明文档
+```
 
-- **纯 Skill 包**：`package.json` + `SKILL.md`
-- **纯 Service 包**：`package.json` + `service.ts`（或 `index.ts`）
-- **纯 Widget 包**：`package.json` + `widget/WeatherWidget.tsx`（如有配套状态服务与技能文档，可加 `service/` 与 `skill/`）
-- **纯 App 包**：`package.json` + `app/App.tsx`
+### 3.3 顶层独立非 App 实体（纯 Widget / 纯 Service / 纯 Skill）
+```text
+apps/weather-widget/           # 独立桌面小组件（同样支持分形内嵌配套 service & skill）
+  package.json                 # os.widget.Weather (standalone: true, entry: "WeatherWidget.tsx")
+  WeatherWidget.tsx
+  weather-service/             # package.json + WeatherService.ts
+  weather-skill/               # package.json + SKILL.md
+
+apps/ewokos-skill/             # 顶层独立 Skill
+  package.json                 # os.skill.EwokOS (entry: "SKILL.md")
+  SKILL.md
+  references/
+```
 
 ---
 
@@ -228,9 +247,9 @@ apps/<pkg>/
 系统公共库位于 `/apps/shared/`（`theme.ts`、`shell.ts`、`icons.ts`、`responsive.ts`、`state.ts`、`wallpapers.ts`、`AppIcon.tsx`、`ime.tsx`、`keyboard.tsx`、`entity.ts`）。
 
 所有源码文件统一使用**真实的相对文件系统路径**导入共享库：
-- 位于包根目录（如 `apps/foo/App.tsx`）：`import { ... } from "../shared/theme";`
-- 位于 1 级子目录（如 `apps/music/app/App.tsx`、`apps/music/service/musicService.ts`）：`import { ... } from "../../shared/theme";`
-- 位于 2 级子目录（如 `apps/music/widgets/player/MusicPlayerWidget.tsx`）：`import { ... } from "../../../shared/theme";`
+- 位于顶层实体根（如 `apps/music/Music.tsx`、`apps/weather-widget/WeatherWidget.tsx`）：`import { ... } from "../shared/theme";`
+- 位于 2 级内嵌子实体（如 `apps/music/music-service/MusicService.ts`、`apps/music/music-player-widget/MusicPlayerWidget.tsx`）：`import { ... } from "../../shared/theme";`
+- 同一簇内的同级引用（如 `music-player-widget/MusicPlayerWidget.tsx` 导入 `../music-service/MusicService`）与顶层独立存放时的相对路径**完全一致**。
 
 **为什么必须这样写？**
 1. 在宿主机 IDE / TypeScript / `nsh_bundler::bundle` 测试中，相对路径直接命中磁盘上的 `apps/shared/*.ts`，零临时目录拷贝、零 alias 魔术配置；
@@ -324,6 +343,32 @@ const ctrl = useEntityControl({
 4. **CLI 与 Host Service 入口**：
    - CLI：`/bin/nsh --instances [entityId]`、`/bin/nsh --state <instanceId|entityId>`、`/bin/nsh --control <target> <action> [json] [--target-widget <w>] [--expected-revision <n>]`
    - Host Service（供 Shell / Agent App 调用）：`ewok.entity.instances`、`ewok.entity.state`、`ewok.entity.control`。
+
+### 5.7 无 UI 作用域化实体绑定（`binding.json` + `useEntityBindings`）
+
+任何 App 或复合 Widget 均可在不依赖 `Layout` 容器的前提下，以**严格递归作用域隔离**（“父实例只绑定 `self` 与直属 `children[]`”，多实例同屏零串台）的方式声明组件间自动联动：
+
+- **声明式文件 `binding.json`**（推荐默认，放在对应 App/Widget 目录，支持 `binding.json` / `bindings.json` 自动发现，或在 `package.json` 实体项中显式指定 `"bindings": "binding.json"`）：
+  ```json
+  {
+    "version": 1,
+    "bindings": [
+      {
+        "id": "city-sync",
+        "from": "weather.state.city",
+        "to": "clock.control.setCity",
+        "param": "city",
+        "when": { "truthy": true },
+        "syncInitial": true
+      }
+    ]
+  }
+  ```
+  - 支持 `map`（多字段映射，含 `"$value"` 与 `"$state.<path>"`）、`params`（静态附加参数）、`when`（`defined`/`truthy`/`eq`/`neq`/`in`）、`debounceMs`、`throttleMs`、`fanOut`。
+  - `nsh` JIT、构建期 `nsh-precompile`（`bundle.nshb`）及 `ewok pkg verify` 全链路自动校验并注入，挂载时零样板代码自动生效、卸载时自动销毁。
+- **编程式 Hook `useEntityBindings`**（`apps/shared/bindings.ts`）：
+  - 与 `binding.json` 共享同一套无 UI 引擎，额外支持 `filter`、`transform`（返回 `BINDING_SKIP` 跳过分发）、`pause()` / `resume()` / `syncNow()` / `getStats()` / `dispose()`。
+  - 内置微任务合批、值去重、按目标实例隔离的因果路径防环（支持 `A <-> B` 双向往返联动与多跳环路抑制）及深度/单波次熔断保护。
 
 ---
 

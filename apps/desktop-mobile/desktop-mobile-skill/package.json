@@ -1,0 +1,14 @@
+{
+  "name": "@ewok/desktop-mobile-skill",
+  "version": "0.1.0",
+  "description": "EwokOS touch-first mobile shell",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.DesktopMobile",
+      "type": "skill",
+      "name": "Desktop Mobile Skill",
+      "entry": "SKILL.md"
+    }
+  ]
+}

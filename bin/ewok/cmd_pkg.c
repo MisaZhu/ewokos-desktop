@@ -19,6 +19,7 @@
 #include "jdom.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,7 +107,7 @@ static bool save_default_registry(const char* new_url) {
 typedef struct {
     char name[96];
     char version[32];
-    char slug[64];
+    char slug[128];
     char registry[256];
     char resolved[384];
     char integrity[128];
@@ -152,9 +153,26 @@ static void lock_remove(lockfile_t* lf, const char* slug) {
     }
 }
 
+static bool slug_matches_subtree(const char* candidate, const char* target) {
+    if (strcmp(candidate, target) == 0) return true;
+    size_t n = strlen(target);
+    return strncmp(candidate, target, n) == 0 && candidate[n] == '/';
+}
+
 static const lock_entry_t* lock_find_by_slug(const lockfile_t* lf, const char* slug) {
     for (int i = 0; i < lf->count; i++) {
         if (strcmp(lf->items[i].slug, slug) == 0) return &lf->items[i];
+    }
+    /* Fractal nested entity (e.g. "notes/notes-skill") inherits its enclosing cluster lock entry */
+    const char* slash = strchr(slug, '/');
+    if (slash && (size_t)(slash - slug) < 128) {
+        char parent[128];
+        size_t n = (size_t)(slash - slug);
+        memcpy(parent, slug, n);
+        parent[n] = '\0';
+        for (int i = 0; i < lf->count; i++) {
+            if (strcmp(lf->items[i].slug, parent) == 0) return &lf->items[i];
+        }
     }
     return NULL;
 }
@@ -296,7 +314,7 @@ static jval_t* fetch_packument(const ewok_ctx_t* ctx, const char* raw_name,
         return NULL;
     }
 
-    /* If unscoped short name got 404, retry as @ewok/<name> */
+    /* If unscoped short name got 404, retry as @ewok/<name>, then entity/shortId resolver */
     if (resp.status == 404 && pkg_name[0] != '@' && strchr(pkg_name, '/') == NULL) {
         ewok_http_resp_free(&resp);
         char scoped[160];
@@ -307,6 +325,42 @@ static jval_t* fetch_packument(const ewok_ctx_t* ctx, const char* raw_name,
             snprintf(err, err_cap, "registry request failed (%s): %s", url, resp.error);
             ewok_http_resp_free(&resp);
             return NULL;
+        }
+        if (resp.status == 404) {
+            ewok_http_resp_free(&resp);
+            ewok_url_encode_component(raw_name, enc, sizeof(enc));
+            snprintf(url, sizeof(url), "%s/-/v1/entity/%s", resolved_reg, enc);
+            ewok_http_resp_t er;
+            if (ewok_http_get(url, ctx->timeout_ms > 0 ? ctx->timeout_ms : 6000, &er)) {
+                if (er.status == 200 && er.body) {
+                    jval_t* edoc = jval_parse((const char*)er.body);
+                    const char* mapped = edoc ? jval_str(edoc, "package", NULL) : NULL;
+                    if (mapped && mapped[0]) {
+                        ewok_url_encode_component(mapped, enc, sizeof(enc));
+                        snprintf(url, sizeof(url), "%s/%s", resolved_reg, enc);
+                        ewok_http_resp_free(&er);
+                        jval_free(edoc);
+                        if (!ewok_http_get(url, ctx->timeout_ms > 0 ? ctx->timeout_ms : 8000, &resp)) {
+                            snprintf(err, err_cap, "registry request failed (%s): %s", url, resp.error);
+                            ewok_http_resp_free(&resp);
+                            return NULL;
+                        }
+                    } else {
+                        jval_free(edoc);
+                        ewok_http_resp_free(&er);
+                        memset(&resp, 0, sizeof(resp));
+                        resp.status = 404;
+                    }
+                } else {
+                    ewok_http_resp_free(&er);
+                    memset(&resp, 0, sizeof(resp));
+                    resp.status = 404;
+                }
+            } else {
+                ewok_http_resp_free(&er);
+                memset(&resp, 0, sizeof(resp));
+                resp.status = 404;
+            }
         }
     }
 
@@ -342,7 +396,7 @@ static void close_windows_for_pkg(const ewok_registry_t* reg, const char* slug) 
     desk_conn_t* dc = desk_connect(NULL);
 #endif
     for (int i = 0; i < reg->count; i++) {
-        if (strcmp(reg->items[i].pkg_slug, slug) != 0) continue;
+        if (!slug_matches_subtree(reg->items[i].pkg_slug, slug)) continue;
         int cnt = 0;
         char* json = ewok_ctrl_list_instances_json(NULL, reg->items[i].id, NULL, &cnt);
         if (cnt > 0 && json) {
@@ -556,72 +610,153 @@ static int install_one_recursive(const ewok_ctx_t* ctx, const char* spec,
         return EWOK_EXIT_RUNTIME;
     }
 
-    char slug[64];
+    char slug[128];
     derive_pkg_slug(pkg_name, slug, sizeof(slug));
 
-    /* Collect entity dependsOn so we can install missing dependencies first */
+    /* Collect root + nested fractal manifests (`stage_dir/package.json` and
+     * `stage_dir/<sub-entity>/package.json`) so entry checks and internal `dependsOn`
+     * resolution work seamlessly across fractal clusters. */
+    jval_t* staged_docs[64];
+    char    staged_dirs[64][320];
+    int     ndocs = 0;
+    staged_docs[ndocs] = manifest;
+    snprintf(staged_dirs[ndocs], sizeof(staged_dirs[ndocs]), "%s", stage_dir);
+    ndocs++;
+
+    DIR* sd = opendir(stage_dir);
+    if (sd) {
+        struct dirent* de;
+        while ((de = readdir(sd)) != NULL && ndocs < 64) {
+            if (de->d_name[0] == '.') continue;
+            if (strcmp(de->d_name, "node_modules") == 0 ||
+                strcmp(de->d_name, "assets") == 0 ||
+                strcmp(de->d_name, "references") == 0 ||
+                strcmp(de->d_name, "scripts") == 0 ||
+                strcmp(de->d_name, "res") == 0) continue;
+            char sub_dir[320], sub_pj[384];
+            snprintf(sub_dir, sizeof(sub_dir), "%s/%s", stage_dir, de->d_name);
+            snprintf(sub_pj, sizeof(sub_pj), "%s/package.json", sub_dir);
+            if (!ewok_file_exists(sub_pj)) continue;
+            jval_t* sub_doc = jval_parse_file(sub_pj);
+            if (!sub_doc || sub_doc->type != JVAL_OBJECT) {
+                jval_free(sub_doc);
+                closedir(sd);
+                for (int d = 0; d < ndocs; d++) jval_free(staged_docs[d]);
+                (void)ewok_rm_rf(stage_dir);
+                snprintf(err_code, err_code_cap, "invalid_package");
+                snprintf(err_msg, err_msg_cap, "invalid nested package.json in '%s'", de->d_name);
+                return EWOK_EXIT_RUNTIME;
+            }
+            staged_docs[ndocs] = sub_doc;
+            snprintf(staged_dirs[ndocs], sizeof(staged_dirs[ndocs]), "%s", sub_dir);
+            ndocs++;
+        }
+        closedir(sd);
+    }
+
+    /* Gather all entity IDs provided anywhere within this staged package cluster */
+    char self_ids[128][96];
+    char self_types[128][16];
+    int  nself = 0;
+    for (int d = 0; d < ndocs; d++) {
+        const jval_t* ents = jval_get(staged_docs[d], "entities");
+        int ne_doc = jval_arr_len(ents);
+        for (int i = 0; i < ne_doc && nself < 128; i++) {
+            const jval_t* eo = jval_arr_get(ents, i);
+            const char* eid = jval_str(eo, "id", "");
+            const char* etype = jval_str(eo, "type", "");
+            if (eid[0]) {
+                snprintf(self_ids[nself], sizeof(self_ids[nself]), "%s", eid);
+                snprintf(self_types[nself], sizeof(self_types[nself]), "%s", etype);
+                nself++;
+            }
+        }
+    }
+
+    /* Collect entity dependsOn so we can install missing external dependencies first */
     char missing_deps[EWOK_MAX_DEPS][96];
     int nmissing = 0;
+    int total_entities = nself;
 
     ewok_registry_t cur_reg;
     ewok_registry_init(&cur_reg);
     ewok_registry_scan(&cur_reg, NULL);
 
-    const jval_t* ents = jval_get(manifest, "entities");
-    int ne = jval_arr_len(ents);
-    for (int i = 0; i < ne; i++) {
-        const jval_t* eo = jval_arr_get(ents, i);
-        const char* etype = jval_str(eo, "type", "");
-        const char* eid = jval_str(eo, "id", "");
-        const char* entry = jval_str(eo, "entry", "");
-        if (entry[0]) {
-            char ep[384];
-            snprintf(ep, sizeof(ep), "%s/%s", stage_dir, entry);
-            if (!ewok_file_exists(ep)) {
-                (void)ewok_rm_rf(stage_dir);
-                snprintf(err_code, err_code_cap, "invalid_package");
-                snprintf(err_msg, err_msg_cap,
-                         "entity '%s' entry file '%s' missing in package", eid, entry);
-                ewok_registry_free(&cur_reg);
-                jval_free(manifest);
-                return EWOK_EXIT_RUNTIME;
+    for (int d = 0; d < ndocs; d++) {
+        const jval_t* ents = jval_get(staged_docs[d], "entities");
+        int ne_doc = jval_arr_len(ents);
+        for (int i = 0; i < ne_doc; i++) {
+            const jval_t* eo = jval_arr_get(ents, i);
+            const char* etype = jval_str(eo, "type", "");
+            const char* eid = jval_str(eo, "id", "");
+            const char* entry = jval_str(eo, "entry", "");
+            if (entry[0]) {
+                char ep[448];
+                snprintf(ep, sizeof(ep), "%s/%s", staged_dirs[d], entry);
+                if (!ewok_file_exists(ep)) {
+                    for (int k = 0; k < ndocs; k++) jval_free(staged_docs[k]);
+                    (void)ewok_rm_rf(stage_dir);
+                    snprintf(err_code, err_code_cap, "invalid_package");
+                    snprintf(err_msg, err_msg_cap,
+                             "entity '%s' entry file '%s' missing in package", eid, entry);
+                    ewok_registry_free(&cur_reg);
+                    return EWOK_EXIT_RUNTIME;
+                }
             }
-        }
-        /* Check dependsOn (and optionalDependsOn when --with-optional) */
-        for (int phase = 0; phase < (ctx->with_optional ? 2 : 1); phase++) {
-            const jval_t* darr = jval_get(eo, phase == 0 ? "dependsOn" : "optionalDependsOn");
-            int nd = jval_arr_len(darr);
-            for (int j = 0; j < nd; j++) {
-                const jval_t* di = jval_arr_get(darr, j);
-                if (!di || di->type != JVAL_STR || !di->sval[0]) continue;
-                const ewok_entity_t* existing = ewok_registry_find(&cur_reg, di->sval, NULL);
-                if (existing) {
-                    if (strcmp(etype, "widget") == 0 && strcmp(existing->type, "app") == 0) {
-                        (void)ewok_rm_rf(stage_dir);
-                        snprintf(err_code, err_code_cap, "forbidden_dependency");
-                        snprintf(err_msg, err_msg_cap,
-                                 "widget '%s' cannot depend on app '%s'", eid, existing->id);
-                        ewok_registry_free(&cur_reg);
-                        jval_free(manifest);
-                        return EWOK_EXIT_RUNTIME;
+            /* Check dependsOn (and optionalDependsOn when --with-optional) */
+            for (int phase = 0; phase < (ctx->with_optional ? 2 : 1); phase++) {
+                const jval_t* darr = jval_get(eo, phase == 0 ? "dependsOn" : "optionalDependsOn");
+                int nd = jval_arr_len(darr);
+                for (int j = 0; j < nd; j++) {
+                    const jval_t* di = jval_arr_get(darr, j);
+                    if (!di || di->type != JVAL_STR || !di->sval[0]) continue;
+
+                    /* Check if provided inside this same staged fractal cluster */
+                    bool in_self = false;
+                    for (int k = 0; k < nself; k++) {
+                        if (strcmp(self_ids[k], di->sval) == 0) {
+                            if (strcmp(etype, "widget") == 0 && strcmp(self_types[k], "app") == 0) {
+                                for (int m = 0; m < ndocs; m++) jval_free(staged_docs[m]);
+                                (void)ewok_rm_rf(stage_dir);
+                                snprintf(err_code, err_code_cap, "forbidden_dependency");
+                                snprintf(err_msg, err_msg_cap,
+                                         "widget '%s' cannot depend on app '%s'", eid, self_ids[k]);
+                                ewok_registry_free(&cur_reg);
+                                return EWOK_EXIT_RUNTIME;
+                            }
+                            in_self = true;
+                            break;
+                        }
                     }
-                    continue;
-                }
-                /* Not installed locally: check if provided within this same package */
-                bool in_self = false;
-                for (int k = 0; k < ne; k++) {
-                    if (strcmp(jval_str(jval_arr_get(ents, k), "id", ""), di->sval) == 0) {
-                        in_self = true;
-                        break;
+                    if (in_self) continue;
+
+                    const ewok_entity_t* existing = ewok_registry_find(&cur_reg, di->sval, NULL);
+                    if (existing) {
+                        if (strcmp(etype, "widget") == 0 && strcmp(existing->type, "app") == 0) {
+                            for (int m = 0; m < ndocs; m++) jval_free(staged_docs[m]);
+                            (void)ewok_rm_rf(stage_dir);
+                            snprintf(err_code, err_code_cap, "forbidden_dependency");
+                            snprintf(err_msg, err_msg_cap,
+                                     "widget '%s' cannot depend on app '%s'", eid, existing->id);
+                            ewok_registry_free(&cur_reg);
+                            return EWOK_EXIT_RUNTIME;
+                        }
+                        continue;
                     }
-                }
-                if (!in_self && nmissing < EWOK_MAX_DEPS) {
-                    snprintf(missing_deps[nmissing++], 96, "%s", di->sval);
+                    bool dup = false;
+                    for (int m = 0; m < nmissing; m++) {
+                        if (strcmp(missing_deps[m], di->sval) == 0) { dup = true; break; }
+                    }
+                    if (!dup && nmissing < EWOK_MAX_DEPS) {
+                        snprintf(missing_deps[nmissing++], 96, "%s", di->sval);
+                    }
                 }
             }
         }
     }
     ewok_registry_free(&cur_reg);
+    /* Free nested sub-manifests now (keep root `manifest` for name/ver strings until return) */
+    for (int d = 1; d < ndocs; d++) jval_free(staged_docs[d]);
 
     /* Recursively install missing entity dependencies before promoting this package */
     if (!from_local) {
@@ -713,7 +848,7 @@ static int install_one_recursive(const ewok_ctx_t* ctx, const char* spec,
     jbuf_json_kv_str(installed_arr, "slug", slug, true);
     jbuf_json_kv_str(installed_arr, "dir", final_dir, true);
     jbuf_json_kv_str(installed_arr, "integrity", integrity, true);
-    jbuf_json_kv_int(installed_arr, "entities", ne, true);
+    jbuf_json_kv_int(installed_arr, "entities", total_entities, true);
     jbuf_putc(installed_arr, '}');
     (*installed_count)++;
 
@@ -1047,6 +1182,7 @@ int cmd_pkg_update(const ewok_ctx_t* ctx) {
         }
     } else {
         for (int i = 0; i < reg.pkg_count && ntargets < EWOK_MAX_PACKAGES; i++) {
+            if (strchr(reg.pkgs[i].slug, '/') != NULL) continue;
             if (!is_builtin_pkg(&lf, reg.pkgs[i].slug)) {
                 targets[ntargets++] = reg.pkgs[i].name;
             }
@@ -1152,7 +1288,7 @@ int cmd_pkg_uninstall(const ewok_ctx_t* ctx) {
     close_windows_for_pkg(&reg, pk->slug);
     ewok_sleep_ms(150);
 
-    char pkg_name[96], pkg_ver[32], pkg_slug[64], pkg_dir[192];
+    char pkg_name[96], pkg_ver[32], pkg_slug[128], pkg_dir[256];
     snprintf(pkg_name, sizeof(pkg_name), "%s", pk->name);
     snprintf(pkg_ver, sizeof(pkg_ver), "%s", pk->version);
     snprintf(pkg_slug, sizeof(pkg_slug), "%s", pk->slug);
@@ -1205,6 +1341,7 @@ int cmd_pkg_outdated(const ewok_ctx_t* ctx) {
 
     for (int i = 0; i < reg.pkg_count; i++) {
         const ewok_pkg_t* p = &reg.pkgs[i];
+        if (strchr(p->slug, '/') != NULL) continue;
         char reg_url[256], ferr[256] = {0};
         jval_t* pack = fetch_packument(ctx, p->name, reg_url, sizeof(reg_url),
                                        ferr, sizeof(ferr));
@@ -1304,7 +1441,13 @@ int cmd_pkg_verify(const ewok_ctx_t* ctx) {
     } else {
         fprintf(stderr, "Verification failed (%d issue(s), %d missing entries):\n",
                 nissues, missing_entries);
-        if (!graph_ok) fprintf(stderr, "  - %s\n", gerr);
+        jval_t* iarr = jval_parse(issues.data);
+        int ni = jval_arr_len(iarr);
+        for (int i = 0; i < ni; i++) {
+            const jval_t* it = jval_arr_get(iarr, i);
+            if (it && it->type == JVAL_STR) fprintf(stderr, "  - %s\n", it->sval);
+        }
+        jval_free(iarr);
     }
     jbuf_free(&jb);
     jbuf_free(&issues);

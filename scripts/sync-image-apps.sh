@@ -136,9 +136,12 @@ for app in $APPS; do
         emit_write "$f" "/apps/$app/$rel"
         SYNC_COUNT=$((SYNC_COUNT + 1))
     done
-    if [ -f "$NSHB_TMP/$app/bundle.nshb" ]; then
-        emit_write "$NSHB_TMP/$app/bundle.nshb" "/apps/$app/bundle.nshb"
-        SYNC_COUNT=$((SYNC_COUNT + 1))
+    if [ -d "$NSHB_TMP/$app" ]; then
+        for b in $(find "$NSHB_TMP/$app" -type f -name 'bundle.nshb' | sort); do
+            rel="${b#$NSHB_TMP/$app/}"
+            emit_write "$b" "/apps/$app/$rel"
+            SYNC_COUNT=$((SYNC_COUNT + 1))
+        done
     fi
     if [ -d "apps/$app/assets" ]; then
         for f in $(find "apps/$app/assets" -type f | sort); do

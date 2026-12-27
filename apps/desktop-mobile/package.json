@@ -1,72 +1,22 @@
 {
   "name": "@ewok/desktop-mobile",
   "version": "0.1.0",
-  "private": true,
   "description": "EwokOS touch-first mobile shell",
-  "files": [
-    "app/",
-    "service/",
-    "widgets/",
-    "skill/",
-    "bundle.nshb"
-  ],
+  "license": "MIT",
   "entities": [
-    {
-      "id": "os.service.MobileAppFeed",
-      "type": "service",
-      "name": "Mobile Vertical App Feed Service",
-      "entry": "service/appFeedController.ts",
-      "runtime": "hosted",
-      "singleton": true,
-      "description": "Douyin-style vertical full-screen app switcher state machine and 1:1 compositor transform orchestrator"
-    },
-    {
-      "id": "os.widget.StatusBar",
-      "type": "widget",
-      "name": "Mobile Status Bar",
-      "entry": "widgets/StatusBar.tsx"
-    },
-    {
-      "id": "os.widget.HomeScreen",
-      "type": "widget",
-      "name": "Home Screen",
-      "entry": "widgets/HomeScreen.tsx"
-    },
-    {
-      "id": "os.widget.ControlShade",
-      "type": "widget",
-      "name": "Control Shade",
-      "entry": "widgets/ControlShade.tsx"
-    },
-    {
-      "id": "os.widget.RecentsOverlay",
-      "type": "widget",
-      "name": "Recents Overlay",
-      "entry": "widgets/RecentsOverlay.tsx"
-    },
-    {
-      "id": "os.widget.AssistiveButton",
-      "type": "widget",
-      "name": "Assistive Button",
-      "entry": "widgets/AssistiveButton.tsx"
-    },
-    {
-      "id": "os.widget.AppFeedHud",
-      "type": "widget",
-      "name": "Vertical App Switcher HUD",
-      "entry": "widgets/AppFeedHud.tsx",
-      "dependsOn": ["os.service.MobileAppFeed"]
-    },
     {
       "id": "os.app.DesktopMobile",
       "type": "app",
       "shortId": "desktop-mobile",
       "name": "EwokOS Mobile",
       "role": "shell",
-      "entry": "app/App.tsx",
+      "entry": "DesktopMobile.tsx",
       "icon": "ewok",
       "category": "system",
-      "formFactors": ["mobile", "tablet"],
+      "formFactors": [
+        "mobile",
+        "tablet"
+      ],
       "orientation": "any",
       "launchMode": "singleInstance",
       "window": {
@@ -75,16 +25,18 @@
       "capabilities": {
         "windows": {
           "overlay": true,
-          "levels": ["normal", "floating", "aboveDock", "desktopIcon", "screenSaver"]
+          "levels": [
+            "normal",
+            "floating",
+            "aboveDock",
+            "desktopIcon",
+            "screenSaver"
+          ]
         },
-        "host": ["ewok.*"]
+        "host": [
+          "ewok.*"
+        ]
       }
-    },
-    {
-      "id": "os.skill.DesktopMobile",
-      "type": "skill",
-      "name": "Desktop Mobile Skill",
-      "entry": "skill/SKILL.md"
     }
   ]
 }

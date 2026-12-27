@@ -1,0 +1,17 @@
+{
+  "name": "@ewok/prism-studio-widget",
+  "version": "1.0.0",
+  "description": "Desk Protocol v1.2 Spatial Compositor Studio for EwokOS",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.PrismStudio",
+      "type": "widget",
+      "name": "Prism Spatial Studio Widget",
+      "entry": "PrismStudioWidget.tsx",
+      "dependsOn": [
+        "os.service.Prism"
+      ]
+    }
+  ]
+}

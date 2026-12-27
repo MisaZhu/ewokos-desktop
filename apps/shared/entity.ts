@@ -17,7 +17,10 @@ export interface EntityRecord {
   name: string;
   description: string;
   shortId?: string;
-  role?: "app" | "shell";
+  role?: "app" | "shell" | "widget";
+  icon?: string;
+  accent?: string;
+  category?: string;
   standalone?: boolean;
   runtime?: "hosted" | "isolated";
   singleton?: boolean;

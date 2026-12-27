@@ -374,6 +374,8 @@ static int rebuild_win_surface(xbridge_t* b, xbridge_win_t* w) {
         w->resize_sent_ms = 0;
         w->mapped = false;
         w->last_style = xi->style;
+        w->last_state = (conf.state == DESK_WIN_STATE_MAXIMIZED)
+                ? XWIN_STATE_MAX : XWIN_STATE_NORMAL;
         w->last_alpha = xi->alpha;
         snprintf(w->last_title, sizeof(w->last_title), "%s", xi->title);
     } else {
@@ -444,11 +446,12 @@ static int handle_update_info(xbridge_t* b, int32_t fd, int32_t from_pid, proto_
         __sync_synchronize();
     }
 
-    if (xi->state == XWIN_STATE_MAX) {
+    if (xi->state == XWIN_STATE_MAX && w->desk_win_id <= 0 &&
+            (xi->wsr.w <= 16 || xi->wsr.h <= 16)) {
         xi->wsr.x = b->desktop_rect.x;
-        xi->wsr.y = b->desktop_rect.y + 32;
+        xi->wsr.y = b->desktop_rect.y;
         xi->wsr.w = b->desktop_rect.w;
-        xi->wsr.h = b->desktop_rect.h - 32;
+        xi->wsr.h = b->desktop_rect.h;
     }
 
     bool size_changed = !w->surf.used ||
@@ -477,7 +480,9 @@ static int handle_update_info(xbridge_t* b, int32_t fd, int32_t from_pid, proto_
             desk_win_set_flags(b->conn, w->desk_win_id, wf);
             w->last_style = xi->style;
         }
-        if (xi->wsr.x != w->conf.x || xi->wsr.y != w->conf.y) {
+        if (xi->state != XWIN_STATE_MAX &&
+                w->conf.state != DESK_WIN_STATE_MAXIMIZED &&
+                (xi->wsr.x != w->conf.x || xi->wsr.y != w->conf.y)) {
             if (desk_win_set_geometry(b->conn, w->desk_win_id,
                     xi->wsr.x, xi->wsr.y, xi->wsr.w, xi->wsr.h) == DESK_OK) {
                 w->conf.x = xi->wsr.x;
@@ -485,6 +490,20 @@ static int handle_update_info(xbridge_t* b, int32_t fd, int32_t from_pid, proto_
             }
         }
         xi->winr = xi->wsr;
+    }
+
+    /* Delegate XWIN_STATE_MAX / XWIN_STATE_NORMAL to deskd so maximized X apps
+     * honor HiDPI titlebars and top/bottom shell struts (e.g. Win11 Taskbar). */
+    if (w->desk_win_id > 0 && xi->state != w->last_state) {
+        if (xi->state == XWIN_STATE_MAX) {
+            if (desk_win_set_state(b->conn, w->desk_win_id, DESK_WIN_STATE_MAXIMIZED) == DESK_OK)
+                w->last_state = XWIN_STATE_MAX;
+        } else if (xi->state == XWIN_STATE_NORMAL && w->last_state == XWIN_STATE_MAX) {
+            if (desk_win_set_state(b->conn, w->desk_win_id, DESK_WIN_STATE_NORMAL) == DESK_OK)
+                w->last_state = XWIN_STATE_NORMAL;
+        } else {
+            w->last_state = xi->state;
+        }
     }
 
     /* Map / unmap window according to xinfo->visible. */

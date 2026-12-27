@@ -1,0 +1,17 @@
+{
+  "name": "@ewok/settings-keyboard-widget",
+  "version": "1.0.0",
+  "description": "System Settings for EwokOS (themes, wallpaper, display, connectivity, keyboard/IME, shell mode)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.SettingsKeyboard",
+      "type": "widget",
+      "name": "Keyboard & IME Pane",
+      "entry": "SettingsKeyboardWidget.tsx",
+      "dependsOn": [
+        "os.service.Settings"
+      ]
+    }
+  ]
+}

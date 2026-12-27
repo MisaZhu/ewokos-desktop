@@ -1634,6 +1634,7 @@ void ewok_dui_blit_argb(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_
         int32_t is0 = dst_x0, is1 = dst_x1;
         dui_rrect_inner_span(py, s_rclip_x, s_rclip_y, s_rclip_w, s_rclip_h, s_rclip_r, 1, &is0, &is1);
         if (is0 < dst_x0) is0 = dst_x0;
+        if (is0 > dst_x1) is0 = dst_x1;
         if (is1 > dst_x1) is1 = dst_x1;
         if (is1 < is0) is1 = is0;
 

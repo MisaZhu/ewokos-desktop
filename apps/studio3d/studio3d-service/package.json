@@ -1,0 +1,60 @@
+{
+  "name": "@ewok/studio3d-service",
+  "version": "1.0.0",
+  "description": "Headless desk-3d subsurface renderer controller (scene, shading, lighting, camera orbit, zoom, fps)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Studio3d",
+      "type": "service",
+      "name": "Studio 3D Service",
+      "entry": "Studio3dService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless desk-3d subsurface renderer controller (scene, shading, lighting, camera orbit, zoom, fps)",
+      "capabilities": {
+        "host": [
+          "ewok.gpu.info",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      },
+      "actions": [
+        {
+          "key": "setScene",
+          "description": "Switch 3D scene (0..3)"
+        },
+        {
+          "key": "setShade",
+          "description": "Switch shading mode (0..3)"
+        },
+        {
+          "key": "setLight",
+          "description": "Switch lighting preset (0..2)"
+        },
+        {
+          "key": "orbit",
+          "description": "Orbit camera by (dyaw, dpitch)"
+        },
+        {
+          "key": "adjustZoom",
+          "description": "Adjust camera zoom delta"
+        },
+        {
+          "key": "toggleSpin",
+          "description": "Toggle auto-rotation"
+        },
+        {
+          "key": "cycleRefresh",
+          "description": "Cycle target refresh rate (60 / 120 / MAX)"
+        },
+        {
+          "key": "reset",
+          "description": "Reset camera transform"
+        }
+      ]
+    }
+  ]
+}

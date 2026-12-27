@@ -1,0 +1,14 @@
+{
+  "name": "@ewok/desktop-surface-widget",
+  "version": "0.1.0",
+  "description": "EwokOS desktop shell (menu bar, dock, wallpaper, control center, start menu)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.DesktopSurface",
+      "type": "widget",
+      "name": "Desktop Surface",
+      "entry": "DesktopSurfaceWidget.tsx"
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "name": "@ewok/studio3d-viewport-widget",
+  "version": "1.0.0",
+  "description": "Real-time GPU Subsurface 3D showcase studio for EwokOS",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.Studio3dViewport",
+      "type": "widget",
+      "name": "Studio 3D Viewport",
+      "entry": "Studio3dViewportWidget.tsx",
+      "dependsOn": [
+        "os.service.Studio3d"
+      ],
+      "stateParams": [
+        {
+          "key": "scene",
+          "type": "number"
+        },
+        {
+          "key": "shade",
+          "type": "number"
+        },
+        {
+          "key": "light",
+          "type": "number"
+        },
+        {
+          "key": "fps",
+          "type": "number"
+        },
+        {
+          "key": "triangles",
+          "type": "number"
+        }
+      ],
+      "controlParams": [
+        {
+          "key": "setScene",
+          "description": "Select 3D mesh scene"
+        },
+        {
+          "key": "setShade",
+          "description": "Select shading mode"
+        },
+        {
+          "key": "toggleSpin",
+          "description": "Toggle auto-rotation"
+        }
+      ]
+    }
+  ]
+}

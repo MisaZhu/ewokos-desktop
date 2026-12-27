@@ -25,7 +25,7 @@ No EwokOS kernel or upstream SDK source changes are required: `desktop` integrat
 - **Decoupled Desktop Shell:** `deskd` has zero knowledge of docks, menu bars, or wallpapers. The desktop environment (`apps/desktop`) is an ordinary [NSH](https://nsh.dev/) app using `desktop`, `panel`, and `popup` window roles.
 - **Single-Process Multi-App `/bin/nsh`:** All [NSH](https://nsh.dev/) applications share one resident AArch64 ELF binary, one `/dev/desk` connection, and one TrueType font engine. Multi-file `.tsx`/`.ts` apps compile natively on-device via pure-Rust `oxc` (cached under `/tmp/nsh-cache/`) and paint directly into `deskd` shared-memory surfaces via `libdui`.
 - **Desk Protocol v1.0:** Freestanding C11 wire protocol supporting display shapes, damage-tracked surfaces, double-buffered zero-copy swapchains, Subsurface composition for 60–120 fps native video/audio/3D engines, and hardware `/dev/g2d` acceleration.
-- **Live System-Wide Theming:** Shipped with `macos-dark`, `macos-light`, `apple-light`, `midnight-ocean`, and `emerald-noir` themes plus custom accent colors. Switching themes in **System Settings** hot-reloads `deskd` window chrome (titlebars, borders, shadows) and broadcasts live updates to the MenuBar, Dock, and every open application window.
+- **Live System-Wide Theming:** Two-tier architecture separating **Themes** (`macos`, `win11`, plus user-installed custom themes in `/etc/desk/user-themes/`) from 4 universal **Styles** (`dark`, `light`, `glass` with dark/light toggle, and `ar` monochrome HUD) plus custom accent colors. Switching themes or styles in **System Settings** hot-reloads `deskd` window chrome (titlebars, borders, shadows) and broadcasts live updates to the MenuBar, Dock/Taskbar, and every open application window.
 - **Zero-Copy Legacy `/dev/x` Bridge:** `xdeskd` exposes `desk_surface_t.shm_id` directly as `ws_g_shm_id`, allowing unmodified EwokOS X applications to run natively on `deskd`.
 
 ---
@@ -220,8 +220,8 @@ All runtime configuration lives under `etc/` (with static fonts, logos, wallpape
 | `etc/init0.rd` | `/etc/desk/init0.rd` (and `/etc/init0.rd` when `DESK_TAKEOVER_INIT=1`) | EwokOS boot sequence (`audiod`, `deskd`, `xdeskd`, `/sbin/deskvncd`, `/sbin/deskhold`) |
 | `etc/display.json` | `/etc/desk/display.json` (and `/etc/display.json` when `DESK_TAKEOVER_INIT=1`) | Display resolution (`2752×2064` iPad Pro 13" landscape) and display shape (`RECT` / `ROUND` / `ROUNDED_RECT`) |
 | `etc/desk.json` | `/etc/desk.json` | Compositor (`deskd`) configuration |
-| `etc/desk/theme.json` | `/etc/desk/theme.json` | Active system theme selector (e.g. `macos-dark`, persisted across boots) |
-| `etc/desk/themes/*.json` | `/etc/desk/themes/*.json` | Theme token definitions (`macos-dark`, `macos-light`, `apple-light`, `midnight-ocean`, `emerald-noir`, `pixel-retro`) |
+| `etc/desk/theme.json` | `/etc/desk/theme.json` | Active system theme & style selector (e.g. `{"theme":"macos","style":"dark"}`, persisted across boots) |
+| `etc/desk/themes/*.json` | `/etc/desk/themes/*.json` | Built-in v3 theme packs (`macos.json`, `win11.json`), each supporting all 4 styles (`dark`, `light`, `glass`, `ar`) |
 | `etc/desk/shell.json` | `/etc/desk/shell.json` | Pinned Dock apps, MenuBar preferences, and wallpaper selection |
 | `etc/desk/fonts.json` | `/etc/desk/fonts.json` | System TrueType font families and role bindings |
 

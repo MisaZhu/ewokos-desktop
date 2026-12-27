@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/music-skill",
+  "version": "1.0.0",
+  "description": "Browse local audio tracks and control playback, volume, seeking, and visualizer modes in Music.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Music",
+      "type": "skill",
+      "name": "music",
+      "entry": "SKILL.md",
+      "description": "Browse local audio tracks and control playback, volume, seeking, and visualizer modes in Music."
+    }
+  ]
+}

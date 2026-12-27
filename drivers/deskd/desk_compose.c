@@ -172,7 +172,10 @@ void win_extent(const win_t* w, desk_rect_t* r) {
         return;
     }
     if (!is_decorated(w)) {
-        if (w->type == DESK_WIN_TYPE_NORMAL && win_effective_corner(w) > 0) {
+        bool undecorated_shadow = (win_effective_corner(w) > 0 &&
+                (w->type == DESK_WIN_TYPE_NORMAL ||
+                 (w->type == DESK_WIN_TYPE_PANEL && w->backdrop_style != DESK_BACKDROP_NONE)));
+        if (undecorated_shadow) {
             int32_t blur = g_th.shadow_blur > 0 ? g_th.shadow_blur : 0;
             int32_t dy = g_th.shadow_dy;
             r->x = w->x - blur;
@@ -965,6 +968,7 @@ static void draw_window_frame(win_t* w) {
                 int32_t s0, s1;
                 dui_rrect_inner_span(y, ox, oy, ow, oh, r, 1, &s0, &s1);
                 if (s0 < bx0) s0 = bx0;
+                if (s0 > bx1) s0 = bx1;
                 if (s1 > bx1) s1 = bx1;
                 if (s1 < s0) s1 = s0;
                 for (int32_t x = bx0; x < s0; x++) {
@@ -1069,7 +1073,7 @@ static void blit_1to1_strip(int32_t y0, int32_t y1, void* arg) {
             int32_t s0, s1;
             dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
                     rr_radius, 1, &s0, &s1);
-            in0 = i_max(0, s0 - x0);
+            in0 = i_min(n, i_max(0, s0 - x0));
             in1 = i_min(n, s1 - x0);
             if (in1 < in0) in1 = in0;
         }
@@ -1180,7 +1184,7 @@ static void blit_scaled_strip(int32_t y_begin, int32_t y_end, void* ctx) {
             int32_t s0, s1;
             dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
                     rr_radius, 1, &s0, &s1);
-            in0 = i_max(0, s0 - x0);
+            in0 = i_min(n, i_max(0, s0 - x0));
             in1 = i_min(n, s1 - x0);
             if (in1 < in0) in1 = in0;
         }
@@ -1340,7 +1344,7 @@ static void nv12_blit_strip(int32_t y_begin, int32_t y_end, void* arg) {
             int32_t s0, s1;
             dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
                     rr_radius, 1, &s0, &s1);
-            in0 = i_max(0, s0 - x0);
+            in0 = i_min(n, i_max(0, s0 - x0));
             in1 = i_min(n, s1 - x0);
             if (in1 < in0) in1 = in0;
         }
@@ -2002,6 +2006,7 @@ void win_capture_title_snap(win_t* w) {
         int32_t s0, s1;
         dui_rrect_inner_span(y, 0, 0, ow, oh, WIN_RADIUS, 1, &s0, &s1);
         if (s0 < 0) s0 = 0;
+        if (s0 > ow) s0 = ow;
         if (s1 > ow) s1 = ow;
         if (s1 < s0) s1 = s0;
         uint32_t* dst = buf + (uint32_t)y * (uint32_t)ow;
@@ -2129,7 +2134,7 @@ static void blit_title_snap_scaled(const win_t* w, int32_t dx, int32_t dy,
             int32_t s0, s1;
             dui_rrect_inner_span(yy, clip_rr->x, clip_rr->y, clip_rr->w, clip_rr->h,
                     rr_radius, 1, &s0, &s1);
-            in0 = i_max(0, s0 - x0);
+            in0 = i_min(n, i_max(0, s0 - x0));
             in1 = i_min(n, s1 - x0);
             if (in1 < in0) in1 = in0;
         }
@@ -2812,7 +2817,8 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
                 bd.x = w->x; bd.y = w->y; bd.w = w->w; bd.h = w->h;
             }
             apply_win_backdrop(order, i, &bd, cr);
-            if (!is_decorated(w) && cr > 0 && w->type == DESK_WIN_TYPE_NORMAL) {
+            if (!is_decorated(w) && cr > 0 &&
+                    (w->type == DESK_WIN_TYPE_NORMAL || w->type == DESK_WIN_TYPE_PANEL)) {
                 int32_t sh_blur = 0, sh_dy = 0;
                 uint32_t sh_col = 0;
                 win_shadow_params(w, &sh_blur, &sh_dy, &sh_col);

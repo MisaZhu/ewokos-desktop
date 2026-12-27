@@ -1,0 +1,17 @@
+{
+  "name": "@ewok/settings-appearance-widget",
+  "version": "1.0.0",
+  "description": "System Settings for EwokOS (themes, wallpaper, display, connectivity, keyboard/IME, shell mode)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.SettingsAppearance",
+      "type": "widget",
+      "name": "Appearance, Wallpaper & Dock Panes",
+      "entry": "SettingsAppearanceWidget.tsx",
+      "dependsOn": [
+        "os.service.Settings"
+      ]
+    }
+  ]
+}

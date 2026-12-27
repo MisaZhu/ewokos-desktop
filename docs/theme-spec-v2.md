@@ -28,17 +28,12 @@ EwokOS unifies compositor window chrome (`deskd` / `libdui`), the desktop shell 
 ### Default Built-in Themes (Independent First-Class Packs)
 All built-in themes live in `/etc/desk/themes/` (`deploy/themes/`):
 
-| Theme ID | Display Name | Style | Window Chrome | Dock Layout |
+| Theme ID | Display Name | Window Chrome | Dock / Taskbar | Supported Styles |
 |---|---|---|---|---|
-| `macos-dark` | Dark (Graphite) | Dark | Left · Traffic Lights · Center title | Floating Pill · Dot |
-| `apple-light` | Light (Silver) | Light | Left · Traffic Lights · Center title | Floating Pill · Dot |
-| `midnight-ocean` | Midnight (Sapphire) | Dark | Left · Traffic Lights · Center title | Floating Pill · Dot |
-| `emerald-noir` | Emerald (Forest) | Dark | Left · Traffic Lights · Center title | Floating Pill · Dot |
-| `prism-glass` | Glass (Acrylic Blur) | Dark + Backdrop | Left · Traffic Lights · Center title | Floating Pill · Dot |
-| `ar-green` | AR Pixel (Green HUD) | Monochrome HUD | Left · Mono Traffic Lights | Floating Pill · Dot |
-| `windows-11-dark` | Windows 11 (Fluent Dark) | Dark (v2 `pt`) | Right · Caption (`─ □ ×`) · Left title | Full Taskbar · Pill Bar |
+| `macos` | macOS (Aqua · Dock) | Left · Traffic Lights · Center title | Transparent MenuBar · Floating Pill · Dot | `dark`, `light`, `glass` (dark/light), `ar` |
+| `win11` | Windows 11 (Fluent · Taskbar) | Right · Caption (`─ □ ×`) · Left title | Full-Width Taskbar (Start + Tray) · Pill Bar | `dark`, `light`, `glass` (dark/light), `ar` |
 
-*(Note: `macos-light` is a hidden base preset inherited by `apple-light` via `"hidden": true`.)*
+> **Decoupled Theme-Owned Styles**: Styles are **not** a closed system list. A theme declares every style it implements under `"styles": { "<id>": { ... } }` (supporting either flat `--token` maps or structured `{ "label", "sub", "order", "tokens": { ... } }` descriptors; an optional `<id>-light` key adds a Light/Dark toggle via `hasLightMode: true`). Unimplemented styles are never synthesized or displayed in Settings, and future styles work end-to-end as soon as a theme declares them.
 
 ---
 
@@ -69,7 +64,7 @@ A v2 Theme Pack can be authored minimally (using `seed` + `chrome` + `shell`) or
   "author": "User",
   "version": "1.0.0",
   "order": 1000,
-  "extends": "macos-dark",
+  "extends": "macos",
   "seed": {
     "colorScheme": "dark",
     "surface": "#1A1B26",

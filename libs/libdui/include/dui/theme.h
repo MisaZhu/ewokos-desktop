@@ -28,8 +28,13 @@ extern "C" {
 bool     dui_theme_is_valid_id(const char* id);
 
 /* Load /etc/desk/themes/<theme_name>.json (or user-themes/<theme_name>.json)
- * with its extends chain. Atomic: on failure, the previously loaded theme is
- * preserved untouched and false is returned. A name of NULL/"" reloads defaults. */
+ * with its extends chain and explicit style ("dark", "light", "glass",
+ * "glass-light", "ar"; NULL/"" reads active style from settings/theme.json).
+ * Atomic: on failure, the previously loaded theme is preserved untouched. */
+bool     dui_theme_load_styled(const char* theme_name, const char* style_name);
+
+/* Load /etc/desk/themes/<theme_name>.json using the currently active style.
+ * A name of NULL/"" reloads compiled-in defaults. */
 bool     dui_theme_load(const char* theme_name);
 
 /* Load the active theme named by /etc/desk/theme.json, else defaults. */
@@ -40,10 +45,11 @@ void     dui_theme_load_default(void);
 void     dui_theme_load_active(void);
 
 /* Unified semantic application theme palette — mirrors apps/shared/theme.ts
- * 1:1 so native C apps and NSH apps render identically across all 5 desktop
- * themes, custom accent colors, and Prism Glass frosted backdrops. */
+ * 1:1 so native C apps and NSH apps render identically across all desktop
+ * themes (macos, win11, custom) and core styles (dark, light, glass, ar). */
 typedef struct {
     char     name[48];
+    char     style[24];
     bool     is_light;
     bool     is_glass;
     int32_t  win_radius;
@@ -121,8 +127,11 @@ const char* dui_theme_str(const char* token, const char* fallback);
 /* True when the token exists (compiled-in default or loaded theme). */
 bool     dui_theme_has(const char* token);
 
-/* Name of the active theme ("macos-light" for built-in defaults). */
+/* Name of the active theme ("macos" for built-in defaults). */
 const char* dui_theme_name(void);
+
+/* Active style key ("dark", "light", "glass", "glass-light", or "ar"). */
+const char* dui_theme_style(void);
 
 #ifdef __cplusplus
 }

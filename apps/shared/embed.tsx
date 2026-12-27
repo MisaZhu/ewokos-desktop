@@ -12,6 +12,12 @@
 
 import { cleanup, mount, signal, Text, untracked, View } from "nsh";
 import {
+  attachEntityBindings,
+  type BindingHandle,
+  type EntityBindingRule,
+  normalizeBindingRules,
+} from "./bindings";
+import {
   currentControlInstanceId,
   registerEmbeddedInstance,
   runWithControlInstance,
@@ -81,6 +87,7 @@ interface LoadedEntityRecord {
   type: EmbedEntityType;
   pkg: string;
   chunkPrefix: string;
+  bindings: EntityBindingRule[];
   component: (props: { params: EmbedParams }) => unknown;
 }
 
@@ -357,6 +364,7 @@ function loadEntityRecord(entityId: string): Promise<LoadedEntityRecord> {
       type?: EmbedEntityType;
       pkg?: string;
       chunkPrefix?: string;
+      bindings?: unknown;
     };
     const targetMod = (
       ns.default && typeof ns.default === "object" ? ns.default : ns
@@ -370,6 +378,7 @@ function loadEntityRecord(entityId: string): Promise<LoadedEntityRecord> {
       type: meta.type === "app" ? "app" : "widget",
       pkg: meta.pkg || "",
       chunkPrefix: meta.chunkPrefix || "",
+      bindings: normalizeBindingRules(meta.bindings),
       component: comp,
     };
   })();
@@ -510,10 +519,13 @@ function EmbedHost(props: EmbedProps & { expectedType: EmbedEntityType }) {
 
   let disposed = false;
   let releaseChunk: (() => void) | null = null;
+  let bindingHandle: BindingHandle | null = null;
   let mountedInstanceId: string | null = null;
   let attemptSeq = 0;
 
   const releaseMounted = () => {
+    bindingHandle?.dispose();
+    bindingHandle = null;
     releaseChunk?.();
     releaseChunk = null;
     if (mountedInstanceId) {
@@ -586,6 +598,9 @@ function EmbedHost(props: EmbedProps & { expectedType: EmbedEntityType }) {
           hostInstanceId: ctx.hostInstanceId,
         });
         mountedInstanceId = childInstId;
+        if (rec.bindings.length > 0) {
+          bindingHandle = attachEntityBindings(childInstId, rec.bindings);
+        }
         releaseChunk = retainMountedChunk(rec.chunkPrefix, rec.id, rec.type, childInstId);
         loaded.set(rec);
       })

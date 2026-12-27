@@ -1,0 +1,14 @@
+{
+  "name": "@ewok/assistive-button-widget",
+  "version": "0.1.0",
+  "description": "EwokOS touch-first mobile shell",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.AssistiveButton",
+      "type": "widget",
+      "name": "Assistive Button",
+      "entry": "AssistiveButtonWidget.tsx"
+    }
+  ]
+}

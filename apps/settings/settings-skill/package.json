@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/settings-skill",
+  "version": "1.0.0",
+  "description": "Configure EwokOS themes, wallpapers, dock/taskbar style, display resolution, Wi-Fi, Bluetooth, keyboard IME, and desktop/mobile shell switching.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Settings",
+      "type": "skill",
+      "name": "settings",
+      "entry": "SKILL.md",
+      "description": "Configure EwokOS themes, wallpapers, dock/taskbar style, display resolution, Wi-Fi, Bluetooth, keyboard IME, and desktop/mobile shell switching."
+    }
+  ]
+}

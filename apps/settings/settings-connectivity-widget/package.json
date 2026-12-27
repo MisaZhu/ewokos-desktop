@@ -1,0 +1,17 @@
+{
+  "name": "@ewok/settings-connectivity-widget",
+  "version": "1.0.0",
+  "description": "System Settings for EwokOS (themes, wallpaper, display, connectivity, keyboard/IME, shell mode)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.SettingsConnectivity",
+      "type": "widget",
+      "name": "Wi-Fi, Bluetooth & About Panes",
+      "entry": "SettingsConnectivityWidget.tsx",
+      "dependsOn": [
+        "os.service.Settings"
+      ]
+    }
+  ]
+}

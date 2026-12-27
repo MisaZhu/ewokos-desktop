@@ -82,4 +82,4 @@ The Rust workspace lives in the root `Cargo.toml` (`members = ["nsh/platform", "
 
 - **Add an NSH package:** Create `apps/<name>/package.json` with its `app`/`widget`/`service`/`skill` entities (see `docs/app-development-spec.md`), then run `make deploy-apps`.
 - **Add an `ewok.*` host service:** Register its name in `nsh/platform/src/services.rs` and implement its handler in `nsh/runtime/src/services.rs`.
-- **Add a system theme:** Drop a JSON file extending `macos-dark` or `macos-light` in `deploy/themes/<name>.json`, then run `make deploy-apps`.
+- **Add a system theme:** Drop a Theme Pack v3 JSON file extending `macos` or `win11` in `etc/desk/themes/<name>.json` (or install into `/etc/desk/user-themes/`), then run `make deploy-apps`.

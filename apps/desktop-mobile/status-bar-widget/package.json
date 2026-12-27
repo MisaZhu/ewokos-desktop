@@ -1,0 +1,14 @@
+{
+  "name": "@ewok/status-bar-widget",
+  "version": "0.1.0",
+  "description": "EwokOS touch-first mobile shell",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.StatusBar",
+      "type": "widget",
+      "name": "Mobile Status Bar",
+      "entry": "StatusBarWidget.tsx"
+    }
+  ]
+}

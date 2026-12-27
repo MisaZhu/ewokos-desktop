@@ -1,0 +1,51 @@
+{
+  "name": "@ewok/hello-showcase-widget",
+  "version": "1.0.0",
+  "description": "Embeddable interactive macOS HIG component showcase (tabs, buttons, inputs, activity log)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.HelloShowcase",
+      "type": "widget",
+      "name": "Hello HIG Showcase",
+      "entry": "HelloShowcaseWidget.tsx",
+      "description": "Embeddable interactive macOS HIG component showcase (tabs, buttons, inputs, activity log)",
+      "stateParams": [
+        {
+          "key": "tab",
+          "type": "string"
+        },
+        {
+          "key": "count",
+          "type": "number"
+        },
+        {
+          "key": "eventCount",
+          "type": "number"
+        }
+      ],
+      "controlParams": [
+        {
+          "key": "setTab",
+          "description": "Switch active workspace tab (general | controls | activity)"
+        },
+        {
+          "key": "increment",
+          "description": "Increment the interaction counter"
+        },
+        {
+          "key": "decrement",
+          "description": "Decrement the interaction counter"
+        },
+        {
+          "key": "reset",
+          "description": "Reset the interaction counter to 0"
+        },
+        {
+          "key": "addNote",
+          "description": "Append a note to the activity log"
+        }
+      ]
+    }
+  ]
+}

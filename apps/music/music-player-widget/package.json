@@ -1,0 +1,61 @@
+{
+  "name": "@ewok/music-player-widget",
+  "version": "1.0.0",
+  "description": "Music player & real-time audio visualizer for EwokOS",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.MusicPlayer",
+      "type": "widget",
+      "name": "Music Player Widget",
+      "entry": "MusicPlayerWidget.tsx",
+      "dependsOn": [
+        "os.service.Music"
+      ],
+      "stateParams": [
+        {
+          "key": "playing",
+          "type": "boolean"
+        },
+        {
+          "key": "currentIdx",
+          "type": "number"
+        },
+        {
+          "key": "visMode",
+          "type": "number"
+        },
+        {
+          "key": "volume",
+          "type": "number"
+        },
+        {
+          "key": "positionMs",
+          "type": "number"
+        },
+        {
+          "key": "durationMs",
+          "type": "number"
+        }
+      ],
+      "controlParams": [
+        {
+          "key": "togglePlay",
+          "description": "Play or pause audio"
+        },
+        {
+          "key": "nextTrack",
+          "description": "Next track"
+        },
+        {
+          "key": "prevTrack",
+          "description": "Previous track"
+        },
+        {
+          "key": "setMode",
+          "description": "Select visualizer mode"
+        }
+      ]
+    }
+  ]
+}

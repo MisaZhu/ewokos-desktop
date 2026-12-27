@@ -91,6 +91,38 @@ interface InstanceNode {
   ) => unknown | Promise<unknown>;
 }
 
+export type ControlTreeEventType =
+  | "mounted"
+  | "controlReady"
+  | "stateChanged"
+  | "controlCleared"
+  | "unmounted";
+
+export interface ControlTreeEvent {
+  type: ControlTreeEventType;
+  instanceId: string;
+  hostInstanceId?: string;
+  entityId: string;
+  region?: string;
+  revision: number;
+}
+
+export type ControlTreeListener = (ev: ControlTreeEvent) => void;
+
+export interface InstanceSnapshot {
+  instanceId: string;
+  entityId: string;
+  type: ControlEntityType;
+  region?: string;
+  hostInstanceId?: string;
+  children: string[];
+  revision: number;
+  hasControl: boolean;
+  hasState: boolean;
+  state: Record<string, unknown>;
+  controlParams: ControlParamSpec[];
+}
+
 interface ControlRuntimeState {
   nextSeq: number;
   rootInstanceId: string | null;
@@ -98,10 +130,13 @@ interface ControlRuntimeState {
   instances: Map<string, InstanceNode>;
   hostWired: boolean;
   publishScheduled: boolean;
+  listeners: Set<ControlTreeListener>;
+  rootBindingsAttacher: ((rootInstanceId: string) => void) | null;
+  rootBindingsAttachedFor: string | null;
 }
 
 const g = globalThis as unknown as {
-  __EWOK_ROOT_ENTITY?: { id?: string; type?: string; pid?: number };
+  __EWOK_ROOT_ENTITY?: { id?: string; type?: string; pid?: number; bindings?: unknown };
   __EWOK_CONTROL_RUNTIME?: ControlRuntimeState;
 };
 
@@ -114,7 +149,94 @@ const crt: ControlRuntimeState =
     instances: new Map(),
     hostWired: false,
     publishScheduled: false,
+    listeners: new Set(),
+    rootBindingsAttacher: null,
+    rootBindingsAttachedFor: null,
   });
+
+// Backward-compatible hydration if an older hot-reloaded runtime object exists.
+if (!crt.listeners) crt.listeners = new Set();
+if (crt.rootBindingsAttacher === undefined) crt.rootBindingsAttacher = null;
+if (crt.rootBindingsAttachedFor === undefined) crt.rootBindingsAttachedFor = null;
+
+function emitTreeEvent(type: ControlTreeEventType, node: InstanceNode): void {
+  if (crt.listeners.size === 0) return;
+  const ev: ControlTreeEvent = {
+    type,
+    instanceId: node.instanceId,
+    hostInstanceId: node.hostInstanceId,
+    entityId: node.entityId,
+    region: node.region,
+    revision: node.revision,
+  };
+  for (const fn of [...crt.listeners]) {
+    try {
+      fn(ev);
+    } catch {}
+  }
+}
+
+/** Subscribes to local control-tree lifecycle & state-change events (zero overhead when unused). */
+export function subscribeControlTree(listener: ControlTreeListener): () => void {
+  crt.listeners.add(listener);
+  return () => {
+    crt.listeners.delete(listener);
+  };
+}
+
+/**
+ * Internal hook registered by `bindings.ts` so root `binding.json` declarations
+ * attach automatically without creating a circular import between `control.ts` and `bindings.ts`.
+ */
+export function registerRootBindingsAttacher(fn: (rootInstanceId: string) => void): void {
+  crt.rootBindingsAttacher = fn;
+  if (crt.rootInstanceId && crt.rootBindingsAttachedFor !== crt.rootInstanceId) {
+    crt.rootBindingsAttachedFor = crt.rootInstanceId;
+    try {
+      fn(crt.rootInstanceId);
+    } catch {}
+  }
+}
+
+function maybeAttachRootBindings(rootInstanceId: string): void {
+  if (!crt.rootBindingsAttacher) return;
+  if (crt.rootBindingsAttachedFor === rootInstanceId) return;
+  crt.rootBindingsAttachedFor = rootInstanceId;
+  try {
+    crt.rootBindingsAttacher(rootInstanceId);
+  } catch {}
+}
+
+/** Fast O(1) read of a single instance node without rebuilding the whole envelope tree. */
+export function getInstanceSnapshot(instanceId: string): InstanceSnapshot | null {
+  const node = crt.instances.get(instanceId);
+  if (!node) return null;
+  return {
+    instanceId: node.instanceId,
+    entityId: node.entityId,
+    type: node.type,
+    region: node.region,
+    hostInstanceId: node.hostInstanceId,
+    children: [...node.children],
+    revision: node.revision,
+    hasControl: typeof node.control === "function",
+    hasState: typeof node.getState === "function",
+    state: node.lastState,
+    controlParams: node.controlParams,
+  };
+}
+
+/** Returns direct child instance snapshots for strict scoped resolution (parent -> direct children only). */
+export function getDirectChildInstances(ownerInstanceId: string): InstanceSnapshot[] {
+  const owner = crt.instances.get(ownerInstanceId);
+  if (!owner || owner.children.length === 0) return [];
+  const out: InstanceSnapshot[] = [];
+  for (const cid of owner.children) {
+    const snap = getInstanceSnapshot(cid);
+    if (snap) out.push(snap);
+  }
+  return out;
+}
 
 function safeCloneState(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -169,6 +291,7 @@ function ensureRootInstance(fallbackId?: string, fallbackType?: ControlEntityTyp
   };
   crt.rootInstanceId = instanceId;
   crt.instances.set(instanceId, node);
+  maybeAttachRootBindings(instanceId);
   return node;
 }
 
@@ -209,6 +332,7 @@ export function registerEmbeddedInstance(opts: {
   if (!parent.children.includes(instanceId)) {
     parent.children.push(instanceId);
   }
+  emitTreeEvent("mounted", node);
   schedulePublish();
   return instanceId;
 }
@@ -227,6 +351,7 @@ export function unregisterEmbeddedInstance(instanceId: string): void {
     }
   }
   crt.instances.delete(instanceId);
+  emitTreeEvent("unmounted", node);
   schedulePublish();
 }
 
@@ -240,7 +365,7 @@ export function runWithControlInstance<T>(instanceId: string, fn: () => T): T {
   }
 }
 
-function refreshNodeState(node: InstanceNode): boolean {
+function refreshNodeState(node: InstanceNode, emitChange = true): boolean {
   if (!node.getState) return false;
   let next: Record<string, unknown>;
   try {
@@ -250,11 +375,15 @@ function refreshNodeState(node: InstanceNode): boolean {
     return false;
   }
   const nextJson = stableJson(next);
-  if (nextJson !== node.lastStateJson || node.revision === 0) {
+  const prevRev = node.revision;
+  if (nextJson !== node.lastStateJson || prevRev === 0) {
     node.lastState = next;
     node.lastStateJson = nextJson;
-    node.revision += 1;
+    node.revision = prevRev + 1;
     node.updatedAt = Date.now();
+    if (emitChange && prevRev > 0) {
+      emitTreeEvent("stateChanged", node);
+    }
     return true;
   }
   return false;
@@ -469,6 +598,27 @@ async function executeOnNode(
       state: safeCloneState(node.lastState),
     };
   }
+}
+
+/**
+ * Fast direct single-node control invocation used by the headless bindings engine
+ * without re-walking the instance tree.
+ */
+export async function invokeNodeControl(
+  instanceId: string,
+  action: string,
+  payload: Record<string, unknown>,
+): Promise<ControlResponse> {
+  const node = crt.instances.get(instanceId);
+  if (!node) {
+    return {
+      ok: false,
+      instanceId,
+      action,
+      error: `instance '${instanceId}' not found`,
+    };
+  }
+  return executeOnNode(node, action, payload);
 }
 
 /**
@@ -688,12 +838,13 @@ export function useEntityControl(opts: EntityControlRegistration): {
     : [];
   node.control = opts.control;
 
-  refreshNodeState(node);
+  refreshNodeState(node, false);
+  emitTreeEvent("controlReady", node);
   schedulePublish();
 
   const publishState = () => {
     if (crt.instances.get(node.instanceId) !== node) return;
-    refreshNodeState(node);
+    refreshNodeState(node, true);
     schedulePublish();
   };
 
@@ -702,6 +853,7 @@ export function useEntityControl(opts: EntityControlRegistration): {
       node.getState = undefined;
       node.control = undefined;
       node.controlParams = [];
+      emitTreeEvent("controlCleared", node);
       schedulePublish();
     }
   });

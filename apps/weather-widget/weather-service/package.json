@@ -1,0 +1,31 @@
+{
+  "name": "@ewok/weather-service",
+  "version": "1.0.0",
+  "description": "Headless weather scene & telemetry state provider",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Weather",
+      "type": "service",
+      "name": "Weather Service",
+      "entry": "WeatherService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless weather scene & telemetry state provider",
+      "actions": [
+        {
+          "key": "setScene",
+          "description": "Switch active weather scene (sunny | rain | snow | night)"
+        },
+        {
+          "key": "cycleScene",
+          "description": "Advance to the next atmospheric weather scene"
+        },
+        {
+          "key": "getState",
+          "description": "Return current city, temperature, condition, and high/low range"
+        }
+      ]
+    }
+  ]
+}

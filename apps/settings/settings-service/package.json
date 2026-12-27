@@ -1,0 +1,64 @@
+{
+  "name": "@ewok/settings-service",
+  "version": "1.0.0",
+  "description": "System theme catalog, wallpaper presets, display/connectivity/IME preference data & helpers",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Settings",
+      "type": "service",
+      "name": "System Settings Service",
+      "entry": "SettingsService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "System theme catalog, wallpaper presets, display/connectivity/IME preference data & helpers",
+      "capabilities": {
+        "host": [
+          "ewok.fs.read",
+          "ewok.fs.write",
+          "ewok.display.info",
+          "ewok.display.setMode",
+          "ewok.display.setConfig",
+          "ewok.theme.get",
+          "ewok.theme.set",
+          "ewok.theme.list",
+          "ewok.theme.resolve",
+          "ewok.theme.validate",
+          "ewok.theme.install",
+          "ewok.theme.uninstall",
+          "ewok.theme.export",
+          "ewok.settings.broadcast",
+          "ewok.session.info",
+          "ewok.session.switchShell",
+          "ewok.net.info",
+          "ewok.net.probe",
+          "ewok.wifi.state",
+          "ewok.wifi.scan",
+          "ewok.wifi.list",
+          "ewok.wifi.connect",
+          "ewok.wifi.disconnect",
+          "ewok.bt.state",
+          "ewok.bt.devices",
+          "ewok.bt.cmd",
+          "ewok.ime.catalog",
+          "ewok.ime.state",
+          "ewok.ime.selectSource",
+          "ewok.ime.setSources",
+          "ewok.sys.hardware",
+          "ewok.audio.info",
+          "ewok.audio.setVolume"
+        ]
+      },
+      "actions": [
+        {
+          "key": "loadThemeCatalog",
+          "description": "Load installed EwokOS themes"
+        },
+        {
+          "key": "fetchResolvedTheme",
+          "description": "Resolve active theme tokens"
+        }
+      ]
+    }
+  ]
+}

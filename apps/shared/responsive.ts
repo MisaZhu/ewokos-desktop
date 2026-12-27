@@ -46,11 +46,13 @@ export function createResponsive(opts?: ResponsiveOptions): ResponsiveState {
   const sizeSig = signal<ViewportSize>({ width: initW, height: initH });
   const scaleSig = signal(1);
   let hasExactWindowSize = false;
+  let hasLayoutBounds = false;
 
-  const update = (rawW: number, rawH: number, exact: boolean) => {
+  const update = (rawW: number, rawH: number, exact: boolean, fromLayout = false) => {
     const w = Math.round(rawW);
     const h = Math.round(rawH);
     if (!Number.isFinite(w) || !Number.isFinite(h) || w < 80 || h < 80) return;
+    if (fromLayout) hasLayoutBounds = true;
     if (exact) hasExactWindowSize = true;
     const prev = sizeSig();
     if (prev.width === w && prev.height === h) return;
@@ -62,8 +64,8 @@ export function createResponsive(opts?: ResponsiveOptions): ResponsiveState {
     const d = ev as { width?: number; height?: number; scale?: number } | null;
     if (!d) return;
     if (typeof d.scale === "number" && d.scale > 0) scaleSig.set(d.scale);
-    if (typeof d.width === "number" && typeof d.height === "number") {
-      update(d.width, d.height, true);
+    if (!hasLayoutBounds && typeof d.width === "number" && typeof d.height === "number") {
+      update(d.width, d.height, true, false);
     }
   });
 
@@ -77,10 +79,10 @@ export function createResponsive(opts?: ResponsiveOptions): ResponsiveState {
     if (!raw) return;
     const d = raw.display ?? raw;
     if (typeof d.scale === "number" && d.scale > 0) scaleSig.set(d.scale);
-    if (!hasExactWindowSize && typeof d.width === "number" && typeof d.height === "number") {
+    if (!hasExactWindowSize && !hasLayoutBounds && typeof d.width === "number" && typeof d.height === "number") {
       // Seed compact phone dimensions immediately if display itself is narrower than default.
       if (d.width < initW || d.height < initH) {
-        update(Math.min(initW, d.width), Math.min(initH, d.height), false);
+        update(Math.min(initW, d.width), Math.min(initH, d.height), false, false);
       }
     }
   });
@@ -89,7 +91,7 @@ export function createResponsive(opts?: ResponsiveOptions): ResponsiveState {
     const w = e?.bounds?.size?.width;
     const h = e?.bounds?.size?.height;
     if (typeof w === "number" && typeof h === "number") {
-      update(w, h, true);
+      update(w, h, true, true);
     }
   };
 

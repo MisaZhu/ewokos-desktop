@@ -1,0 +1,14 @@
+{
+  "name": "@ewok/control-shade-widget",
+  "version": "0.1.0",
+  "description": "EwokOS touch-first mobile shell",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.ControlShade",
+      "type": "widget",
+      "name": "Control Shade",
+      "entry": "ControlShadeWidget.tsx"
+    }
+  ]
+}

@@ -2,133 +2,15 @@
   "name": "@ewok/video",
   "version": "1.0.0",
   "description": "High-frame-rate Subsurface video player for EwokOS",
-  "files": [
-    "app/",
-    "service/",
-    "widgets/",
-    "skill/",
-    "bundle.nshb"
-  ],
+  "license": "MIT",
   "entities": [
-    {
-      "id": "os.service.Video",
-      "type": "service",
-      "name": "Video Service",
-      "entry": "service/videoService.ts",
-      "runtime": "hosted",
-      "singleton": true,
-      "description": "Headless local video library scanner & desk-video subsurface playback controller",
-      "capabilities": {
-        "host": [
-          "ewok.fs.list",
-          "ewok.fs.read",
-          "ewok.gpu.info",
-          "ewok.subsurface.attach",
-          "ewok.subsurface.cmd",
-          "ewok.subsurface.status",
-          "ewok.subsurface.detach",
-          "ewok.lifecycle.setKeepAlive"
-        ]
-      },
-      "actions": [
-        {
-          "key": "loadLibrary",
-          "description": "Scan /usr/media/video for local video clips"
-        },
-        {
-          "key": "selectClip",
-          "description": "Select video clip by index"
-        },
-        {
-          "key": "stepClip",
-          "description": "Next (+1) or previous (-1) video clip"
-        },
-        {
-          "key": "togglePlay",
-          "description": "Toggle play/pause"
-        },
-        {
-          "key": "toggleMute",
-          "description": "Toggle audio mute"
-        },
-        {
-          "key": "seekBy",
-          "description": "Relative seek in milliseconds"
-        },
-        {
-          "key": "seekRatio",
-          "description": "Seek to normalized ratio 0..1"
-        },
-        {
-          "key": "setVolume",
-          "description": "Set audio volume 0..100"
-        }
-      ]
-    },
-    {
-      "id": "os.widget.VideoPlayer",
-      "type": "widget",
-      "name": "Video Player Widget",
-      "entry": "widgets/player/VideoPlayerWidget.tsx",
-      "dependsOn": [
-        "os.service.Video"
-      ],
-      "stateParams": [
-        {
-          "key": "playing",
-          "type": "boolean"
-        },
-        {
-          "key": "currentIdx",
-          "type": "number"
-        },
-        {
-          "key": "muted",
-          "type": "boolean"
-        },
-        {
-          "key": "volume",
-          "type": "number"
-        },
-        {
-          "key": "positionMs",
-          "type": "number"
-        },
-        {
-          "key": "durationMs",
-          "type": "number"
-        },
-        {
-          "key": "fps",
-          "type": "number"
-        }
-      ],
-      "controlParams": [
-        {
-          "key": "togglePlay",
-          "description": "Play or pause video"
-        },
-        {
-          "key": "nextClip",
-          "description": "Next clip"
-        },
-        {
-          "key": "prevClip",
-          "description": "Previous clip"
-        },
-        {
-          "key": "toggleMute",
-          "description": "Mute or unmute"
-        }
-      ]
-    },
     {
       "id": "os.app.Video",
       "type": "app",
       "shortId": "video",
       "name": "Video",
       "role": "app",
-      "entry": "app/App.tsx",
+      "entry": "Video.tsx",
       "icon": "video",
       "category": "media",
       "formFactors": [
@@ -168,13 +50,6 @@
           "ewok.lifecycle.setKeepAlive"
         ]
       }
-    },
-    {
-      "id": "os.skill.Video",
-      "type": "skill",
-      "name": "video",
-      "entry": "skill/SKILL.md",
-      "description": "Play local video clips, control transport, seeking, volume, and mute in Video."
     }
   ]
 }

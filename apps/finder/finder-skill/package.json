@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/finder-skill",
+  "version": "1.0.0",
+  "description": "Browse EwokOS VFS directories, preview files, and launch installed packages in Finder.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Finder",
+      "type": "skill",
+      "name": "finder",
+      "entry": "SKILL.md",
+      "description": "Browse EwokOS VFS directories, preview files, and launch installed packages in Finder."
+    }
+  ]
+}

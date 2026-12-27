@@ -32,6 +32,10 @@ boards/*/overlay.local/
 **/etc/wlan/network.json
 etc/wlan/network.json
 
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+
 # OS & editor metadata
 .DS_Store
 ._*

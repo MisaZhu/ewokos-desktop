@@ -621,6 +621,14 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 return DESK_ERR_INVAL;
             snprintf(g_theme_name, sizeof(g_theme_name), "%s", nm);
             theme_apply_tokens();
+        } else if (g_theme_name[0] != '\0' && dui_theme_is_valid_id(g_theme_name)) {
+            /* Style / glassMode / arTint change without switching base theme:
+             * reload current theme so libdui picks up the updated style layer
+             * from /tmp/desk-settings.json and refreshes titlebars & filters. */
+            if (dui_theme_load(g_theme_name)) {
+                loaded = true;
+                theme_apply_tokens();
+            }
         }
         dui_app_theme_t app_th;
         dui_theme_resolve_app_current(&app_th);

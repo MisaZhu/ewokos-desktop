@@ -1,0 +1,65 @@
+{
+  "name": "@ewok/ewok-agent-widget",
+  "version": "1.0.0",
+  "description": "Native local EwokOS AI Agent powered by a slim Cordis core and OpenAI-compatible APIs",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.EwokAgent",
+      "type": "widget",
+      "name": "EwokAgent Chat Widget",
+      "entry": "EwokAgentWidget.tsx",
+      "dependsOn": [
+        "os.service.EwokAgent"
+      ],
+      "stateParams": [
+        {
+          "key": "phase",
+          "type": "string"
+        },
+        {
+          "key": "agentName",
+          "type": "string"
+        },
+        {
+          "key": "model",
+          "type": "string"
+        },
+        {
+          "key": "sessionId",
+          "type": "string"
+        },
+        {
+          "key": "busy",
+          "type": "boolean"
+        },
+        {
+          "key": "messageCount",
+          "type": "number"
+        }
+      ],
+      "controlParams": [
+        {
+          "key": "send",
+          "description": "Send a text prompt to EwokAgent (payload.text)"
+        },
+        {
+          "key": "newSession",
+          "description": "Start a fresh EwokAgent chat session"
+        },
+        {
+          "key": "cancel",
+          "description": "Stop the currently running EwokAgent turn"
+        },
+        {
+          "key": "reloadConfig",
+          "description": "Reload /etc/desk/ewok-agent.json configuration"
+        },
+        {
+          "key": "configure",
+          "description": "Update apiBase, model, apiKey, or proxy in /etc/desk/ewok-agent.json and reload"
+        }
+      ]
+    }
+  ]
+}

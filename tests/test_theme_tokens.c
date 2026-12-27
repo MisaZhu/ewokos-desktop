@@ -41,9 +41,10 @@ static void setup(void) {
 int main(void) {
     setup();
 
-    /* 1. no theme.json: defaults, name macos-light */
+    /* 1. no theme.json: defaults, name macos */
     dui_theme_load_default();
-    CHECK(strcmp(dui_theme_name(), "macos-light") == 0);
+    CHECK(strcmp(dui_theme_name(), "macos") == 0);
+    CHECK(strcmp(dui_theme_style(), "dark") == 0);
     CHECK(dui_theme_color(T_TOK_TITLEBAR_ACTIVE_TOP) == 0xF03A3D45u);
     CHECK(dui_theme_px(T_TOK_WIN_RADIUS) == 10);
     CHECK(dui_theme_px(T_TOK_TITLE_H) == 38);
@@ -133,7 +134,7 @@ int main(void) {
     CHECK(dui_theme_load("../theme") == false);
     CHECK(strcmp(dui_theme_name(), "orphan") == 0);
     CHECK(dui_theme_load(NULL) == false);
-    CHECK(strcmp(dui_theme_name(), "macos-light") == 0);
+    CHECK(strcmp(dui_theme_name(), "macos") == 0);
     CHECK(dui_theme_px("--win-radius") == 10);
 
     /* 6b. two-tier user-themes/ + built-in non-shadowing + v2 unit="pt" + chrome tokens */
@@ -180,94 +181,49 @@ int main(void) {
     /* selector pointing at a missing theme -> defaults */
     write_file("theme.json", "{\"theme\":\"ghost\"}");
     dui_theme_load_default();
-    CHECK(strcmp(dui_theme_name(), "macos-light") == 0);
+    CHECK(strcmp(dui_theme_name(), "macos") == 0);
     CHECK(dui_theme_px("--win-radius") == 10);
 
     /* 8. malformed JSON -> defaults, no crash */
     write_file("theme.json", "not json at all");
     dui_theme_load_default();
-    CHECK(strcmp(dui_theme_name(), "macos-light") == 0);
+    CHECK(strcmp(dui_theme_name(), "macos") == 0);
 
-    /* 9. shipped themes parse on host from the repo tree (etc/desk/themes) */
+    /* 9. shipped themes (macos & win11) x all 4 core styles (dark, light, glass, glass-light, ar) */
     setenv("DUI_THEME_DIR", "etc/desk", 1);
-    CHECK(dui_theme_load("macos-light") == true);
-    CHECK(dui_theme_color("--titlebar-active-top") == 0xF03A3D45u);
-    CHECK(dui_theme_px("--shell-dock-height") == 72);
-    CHECK(dui_theme_load("macos-dark") == true);
-    CHECK(strcmp(dui_theme_name(), "macos-dark") == 0);
-    CHECK(dui_theme_color("--titlebar-active-top") != 0xF03A3D45u);
-    CHECK(dui_theme_px("--shell-dock-height") == 72);       /* layout identical */
+    CHECK(dui_theme_load_styled("macos", "dark") == true);
+    CHECK(strcmp(dui_theme_name(), "macos") == 0);
+    CHECK(strcmp(dui_theme_style(), "dark") == 0);
     CHECK(dui_theme_px("--win-radius") == 20);
     CHECK(dui_theme_px("--title-h") == 56);
-    CHECK(dui_theme_load("prism-glass") == true);
-    CHECK(dui_theme_px("--win-radius") == 20);
-    CHECK(dui_theme_load("macos-dark") == true);
-    CHECK(dui_theme_color("--shell-wallpaper-top") != 0xFF0A1428u);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_SIDE, ""), "left") == 0);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_STYLE, ""), "traffic-light") == 0);
+    CHECK(dui_theme_color("--color-accent") == 0xFF0A84FFu);
+    CHECK(dui_theme_px("--shell-dock-height") == 72);
+    CHECK(dui_theme_px("--shell-menubar-height") == 28);
 
-    /* 10. every non-default token used by our sources exists in the defaults
-     *     and in both shipped themes (docs/theme-tokens-v1.md contract) */
+    /* 10. every non-default token used by our sources exists */
     CHECK(dui_theme_has(T_TOK_WIN_RADIUS));
     CHECK(dui_theme_has(T_TOK_TITLE_H));
     CHECK(dui_theme_has("--color-accent"));
 
-    /* 11. semi-transparent black tokens use CSS #RRGGBBAA order (alpha last),
-     *     never the ARGB-first #AARRGGBB form (which parses as alpha 00) */
-    dui_theme_load("macos-light");
-    CHECK(dui_theme_color("--traffic-glyph") == 0x4D000000u);
-    CHECK(dui_theme_color("--shell-menubar-shadow") == 0x2E000000u);
-    CHECK(dui_theme_color("--shell-dock-shadow") == 0x38000000u);
-    CHECK(dui_theme_color("--shell-dock-icon-edge") == 0x33000000u);
-    /* deskshell reads all 82 tokens; spot-check each section resolves */
-    CHECK(dui_theme_color("--shell-dock-tooltip-bg") == 0xE611141Au);
-    CHECK(dui_theme_color("--shell-icon-files-top") == 0xFF5AC8FAu);
-    CHECK(dui_theme_color("--shell-wallpaper-top") == 0xFF0A1428u);
-    CHECK(dui_theme_px("--shell-menubar-height") == 32);
-    CHECK(dui_theme_px("--shell-dock-tooltip-font") == 15);
-    CHECK(strcmp(dui_theme_str("--font-ui", "x"), "ui") == 0);
-    /* dark overrides the color subset but inherits layout metrics */
-    dui_theme_load("macos-dark");
-    CHECK(dui_theme_color("--traffic-glyph") == 0x66000000u);
-    CHECK(dui_theme_color("--shell-menubar-shadow") == 0x40000000u);
-    CHECK(dui_theme_color("--shell-dock-shadow") == 0x4D000000u);
-    CHECK(dui_theme_color("--shell-menubar-bg-top") == 0xF00E1014u);
-    CHECK(dui_theme_color("--shell-dock-tooltip-bg") == 0xF20B0D11u);
-    CHECK(dui_theme_color("--color-accent") == 0xFF0A84FFu);
-    CHECK(dui_theme_color("--shell-icon-demo-top") == 0xFF6A5AF0u);
-    CHECK(dui_theme_color("--shell-wallpaper-bottom") == 0xFF0A1222u);
-    CHECK(dui_theme_px("--shell-menubar-height") == 32);
-    CHECK(dui_theme_px("--shell-dock-tooltip-font") == 15);
-    CHECK(strcmp(dui_theme_str("--font-ui", "x"), "ui") == 0);
-
-    /* 12. unified C/NSH app semantic theme resolution across all 5 themes */
+    /* 11. macOS across dark, light, glass, glass-light, and ar */
     dui_app_theme_t at;
-    CHECK(dui_theme_load("macos-dark") == true);
+    CHECK(dui_theme_load_styled("macos", "dark") == true);
     dui_theme_resolve_app_current(&at);
-    CHECK(!at.is_light && !at.is_glass);
+    CHECK(!at.is_light && !at.is_glass && at.display_color_mode == 0u);
     CHECK(at.bg_window == 0xFF161619u);
     CHECK(at.bg_card == 0xFF232328u);
     CHECK(at.text_primary == 0xFFF5F5F7u);
-    CHECK(at.backdrop_style == 0u);
 
-    CHECK(dui_theme_load("apple-light") == true);
+    CHECK(dui_theme_load_styled("macos", "light") == true);
     dui_theme_resolve_app_current(&at);
-    CHECK(at.is_light && !at.is_glass);
+    CHECK(at.is_light && !at.is_glass && at.display_color_mode == 0u);
     CHECK(at.bg_window == 0xFFF2F3F7u);
     CHECK(at.bg_card == 0xFFFFFFFFu);
     CHECK(at.text_primary == 0xFF1D1D1Fu);
 
-    CHECK(dui_theme_load("midnight-ocean") == true);
-    dui_theme_resolve_app_current(&at);
-    CHECK(!at.is_light && !at.is_glass);
-    CHECK(at.bg_window == 0xFF0D1526u);
-    CHECK(at.bg_card == 0xFF162440u);
-
-    CHECK(dui_theme_load("emerald-noir") == true);
-    dui_theme_resolve_app_current(&at);
-    CHECK(!at.is_light && !at.is_glass);
-    CHECK(at.bg_window == 0xFF0C1714u);
-    CHECK(at.bg_card == 0xFF152924u);
-
-    CHECK(dui_theme_load("prism-glass") == true);
+    CHECK(dui_theme_load_styled("macos", "glass") == true);
     dui_theme_resolve_app_current(&at);
     CHECK(!at.is_light && at.is_glass);
     CHECK(at.backdrop_style == 2u);
@@ -275,16 +231,66 @@ int main(void) {
     CHECK(at.backdrop_tint == 0x580B101Bu);
     CHECK(at.bg_window == 0x240B101Bu);
 
-    /* 13. settings.json accent + Prism Glass overrides */
+    CHECK(dui_theme_load_styled("macos", "glass-light") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.is_light && at.is_glass);
+    CHECK(at.backdrop_style == 2u);
+    CHECK(at.text_primary == 0xFF1D1D1Fu);
+
+    CHECK(dui_theme_load_styled("macos", "ar") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && !at.is_glass && at.display_color_mode == 1u);
+    CHECK(at.display_color_tint == 0xFF00FF00u);
+    CHECK(at.display_color_shadow == 0xFF000000u);
+
+    /* 12. Windows 11 across dark, light, glass, glass-light, and ar (preserves Fluent chrome!) */
+    CHECK(dui_theme_load_styled("win11", "dark") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && !at.is_glass && at.display_color_mode == 0u);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_SIDE, ""), "right") == 0);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_STYLE, ""), "caption") == 0);
+    CHECK(dui_theme_px("--win-radius") == 16);
+    CHECK(dui_theme_px("--title-h") == 64);
+    CHECK(at.bg_window == 0xFF202020u);
+
+    CHECK(dui_theme_load_styled("win11", "light") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.is_light && !at.is_glass && at.display_color_mode == 0u);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_SIDE, ""), "right") == 0);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_STYLE, ""), "caption") == 0);
+    CHECK(at.bg_window == 0xFFF3F3F3u);
+    CHECK(at.bg_card == 0xFFFFFFFFu);
+    CHECK(at.text_primary == 0xFF1A1A1Au);
+    CHECK(dui_theme_color(T_TOK_WIN_BTN_FG) == 0xFF1A1A1Au);
+
+    CHECK(dui_theme_load_styled("win11", "glass") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && at.is_glass);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_SIDE, ""), "right") == 0);
+    CHECK(at.backdrop_style == 2u);
+
+    CHECK(dui_theme_load_styled("win11", "glass-light") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(at.is_light && at.is_glass);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_SIDE, ""), "right") == 0);
+    CHECK(at.backdrop_style == 2u);
+
+    CHECK(dui_theme_load_styled("win11", "ar") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && !at.is_glass && at.display_color_mode == 1u);
+    CHECK(strcmp(dui_theme_str(T_TOK_WIN_BTN_SIDE, ""), "right") == 0);
+    CHECK(dui_theme_color(T_TOK_WIN_BTN_FG) == 0xFF4DFF78u);
+
+    /* 13. settings.json accent + style + Glass overrides */
     setenv("DUI_THEME_DIR", g_dir, 1);
-    write_file("themes/prism-glass.json",
-        "{\"name\":\"prism-glass\",\"tokens\":{"
+    write_file("themes/custom-glass.json",
+        "{\"name\":\"custom-glass\",\"tokens\":{"
         "\"--color-scheme\":\"dark\",\"--backdrop-style\":\"acrylic\","
         "\"--backdrop-radius\":\"18px\",\"--backdrop-tint\":\"#0B101B58\","
         "\"--bg-window\":\"#0B101B24\"}}");
     write_file("settings.json",
-        "{\"accent\":\"#af52de\",\"glassStyle\":\"blur\",\"glassRadius\":24,\"glassTint\":\"nebula\"}");
-    CHECK(dui_theme_load("prism-glass") == true);
+        "{\"style\":\"glass\",\"accent\":\"#af52de\",\"glassStyle\":\"blur\",\"glassRadius\":24,\"glassTint\":\"nebula\"}");
+    CHECK(dui_theme_load("custom-glass") == true);
     dui_theme_resolve_app_current(&at);
     CHECK(at.is_glass);
     CHECK(at.color_accent == 0xFFAF52DEu);
@@ -294,15 +300,9 @@ int main(void) {
     CHECK(at.backdrop_tint == 0x5423123Au);
     CHECK(at.bg_window == 0x241E1032u);
 
-    /* 14. Display output color filter tokens (ar-green + future red/blue/duotone) */
-    setenv("DUI_THEME_DIR", "etc/desk", 1);
-    CHECK(dui_theme_load("ar-green") == true);
-    dui_theme_resolve_app_current(&at);
-    CHECK(at.display_color_mode == 1u);
-    CHECK(at.display_color_tint == 0xFF00FF00u);
-    CHECK(at.display_color_shadow == 0xFF000000u);
-
+    /* 14. Display output color filter tokens (AR style + custom duotone) */
     setenv("DUI_THEME_DIR", g_dir, 1);
+    write_file("settings.json", "{\"accent\":\"#0A84FF\"}");
     write_file("themes/ar-red.json",
         "{\"name\":\"ar-red\",\"tokens\":{"
         "\"--color-scheme\":\"dark\",\"--color-accent\":\"#FF0000\","
@@ -334,6 +334,29 @@ int main(void) {
     write_file("settings.json", "{\"accent\":\"#0A84FF\",\"arTint\":\"not-a-color\"}");
     dui_theme_resolve_app_current(&at);
     CHECK(at.display_color_tint == 0xFFFF0000u); /* invalid arTint falls back to theme default */
+
+    /* 14b. Theme-declared future custom style (`eink`) + no fake synthesis for unimplemented styles */
+    write_file("settings.json", "{}");
+    write_file("themes/paper-reader.json",
+        "{\"schemaVersion\":3,\"unit\":\"pt\",\"name\":\"paper-reader\","
+        "\"tokens\":{\"--color-scheme\":\"dark\",\"--bg-window\":\"#181818\",\"--text-primary\":\"#F0F0F0\"},"
+        "\"styles\":{"
+        "\"dark\":{},"
+        "\"eink\":{\"label\":\"E-Ink Paper\",\"sub\":\"High-Contrast\",\"tokens\":{"
+        "\"--color-scheme\":\"light\",\"--bg-window\":\"#F5F5F0\",\"--text-primary\":\"#111111\"}}"
+        "}}");
+    CHECK(dui_theme_load_styled("paper-reader", "eink") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(strcmp(dui_theme_style(), "eink") == 0);
+    CHECK(at.is_light && !at.is_glass && at.display_color_mode == 0u);
+    CHECK(at.bg_window == 0xFFF5F5F0u);
+    CHECK(at.text_primary == 0xFF111111u);
+
+    /* Unimplemented style (`ar`) must NOT synthesize fake monochrome AR tokens */
+    CHECK(dui_theme_load_styled("paper-reader", "ar") == true);
+    dui_theme_resolve_app_current(&at);
+    CHECK(!at.is_light && !at.is_glass && at.display_color_mode == 0u);
+    CHECK(at.bg_window == 0xFF181818u);
 
     /* 15. SIMD display color filter pixel kernel (NEON 16-px + scalar tail) */
     uint32_t px_green[21];

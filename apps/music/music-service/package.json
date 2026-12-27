@@ -1,0 +1,63 @@
+{
+  "name": "@ewok/music-service",
+  "version": "1.0.0",
+  "description": "Headless local audio library scanner & desk-audio playback controller",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Music",
+      "type": "service",
+      "name": "Music Service",
+      "entry": "MusicService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless local audio library scanner & desk-audio playback controller",
+      "capabilities": {
+        "host": [
+          "ewok.fs.list",
+          "ewok.fs.read",
+          "ewok.gpu.info",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach",
+          "ewok.lifecycle.setKeepAlive"
+        ]
+      },
+      "actions": [
+        {
+          "key": "loadLibrary",
+          "description": "Scan /usr/media/audio for local MP3 tracks"
+        },
+        {
+          "key": "selectTrack",
+          "description": "Switch to track by index"
+        },
+        {
+          "key": "togglePlay",
+          "description": "Toggle audio play/pause"
+        },
+        {
+          "key": "stepTrack",
+          "description": "Move to next (+1) or previous (-1) track"
+        },
+        {
+          "key": "setMode",
+          "description": "Switch visualizer mode (0=Spectrum, 1=Wave, 2=Aurora)"
+        },
+        {
+          "key": "seekToRatio",
+          "description": "Seek playback position by normalized ratio 0..1"
+        },
+        {
+          "key": "setVolume",
+          "description": "Set volume 0..100"
+        },
+        {
+          "key": "toggleMute",
+          "description": "Toggle mute"
+        }
+      ]
+    }
+  ]
+}

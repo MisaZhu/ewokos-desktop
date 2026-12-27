@@ -10,7 +10,7 @@
 #endif
 
 static const char* FALLBACK_THEMES[] = {
-    "macos-dark", "macos-light", "glass-dark", "win11-dark", "pixel-matrix"
+    "macos", "win11"
 };
 
 static void scan_theme_dir(const char* dir_path, jbuf_t* jb, jbuf_t* human, int* count) {
@@ -121,10 +121,11 @@ int cmd_desktop_theme(const ewok_ctx_t* ctx) {
     if (strcmp(sub, "set") == 0) {
         if (ctx->npos < 2) {
             ewok_emit_err(ctx, EWOK_EXIT_PARAMS, "invalid_params",
-                          "usage: desktop theme set <name>", NULL);
+                          "usage: desktop theme set <theme> [style]", NULL);
             return EWOK_EXIT_PARAMS;
         }
         const char* name = ctx->pos[1];
+        const char* style = (ctx->npos >= 3) ? ctx->pos[2] : NULL;
         jbuf_t req;
         jbuf_init(&req, 256);
         jbuf_putc(&req, '{');
@@ -133,6 +134,16 @@ int cmd_desktop_theme(const ewok_ctx_t* ctx) {
         jbuf_json_kv_str(&req, "theme", name, true);
         jbuf_puts(&req, ",\"broadcast\":{\"theme\":");
         jbuf_json_str(&req, name);
+        if (style != NULL && style[0] != '\0') {
+            if (strcmp(style, "glass-light") == 0) {
+                jbuf_puts(&req, ",\"style\":\"glass\",\"glassMode\":\"light\"");
+            } else if (strcmp(style, "glass") == 0) {
+                jbuf_puts(&req, ",\"style\":\"glass\",\"glassMode\":\"dark\"");
+            } else {
+                jbuf_puts(&req, ",\"style\":");
+                jbuf_json_str(&req, style);
+            }
+        }
         jbuf_puts(&req, "}}");
 
         int sh_rc = -1;

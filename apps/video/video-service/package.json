@@ -1,0 +1,63 @@
+{
+  "name": "@ewok/video-service",
+  "version": "1.0.0",
+  "description": "Headless local video library scanner & desk-video subsurface playback controller",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Video",
+      "type": "service",
+      "name": "Video Service",
+      "entry": "VideoService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless local video library scanner & desk-video subsurface playback controller",
+      "capabilities": {
+        "host": [
+          "ewok.fs.list",
+          "ewok.fs.read",
+          "ewok.gpu.info",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach",
+          "ewok.lifecycle.setKeepAlive"
+        ]
+      },
+      "actions": [
+        {
+          "key": "loadLibrary",
+          "description": "Scan /usr/media/video for local video clips"
+        },
+        {
+          "key": "selectClip",
+          "description": "Select video clip by index"
+        },
+        {
+          "key": "stepClip",
+          "description": "Next (+1) or previous (-1) video clip"
+        },
+        {
+          "key": "togglePlay",
+          "description": "Toggle play/pause"
+        },
+        {
+          "key": "toggleMute",
+          "description": "Toggle audio mute"
+        },
+        {
+          "key": "seekBy",
+          "description": "Relative seek in milliseconds"
+        },
+        {
+          "key": "seekRatio",
+          "description": "Seek to normalized ratio 0..1"
+        },
+        {
+          "key": "setVolume",
+          "description": "Set audio volume 0..100"
+        }
+      ]
+    }
+  ]
+}

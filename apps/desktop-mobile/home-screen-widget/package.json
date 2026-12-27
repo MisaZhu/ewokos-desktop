@@ -1,0 +1,14 @@
+{
+  "name": "@ewok/home-screen-widget",
+  "version": "0.1.0",
+  "description": "EwokOS touch-first mobile shell",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.HomeScreen",
+      "type": "widget",
+      "name": "Home Screen",
+      "entry": "HomeScreenWidget.tsx"
+    }
+  ]
+}

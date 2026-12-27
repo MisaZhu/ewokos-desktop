@@ -186,6 +186,7 @@ static void inner_span_in(int32_t py, int32_t x, int32_t y, int32_t w, int32_t h
         int32_t r, int32_t m, int32_t x0, int32_t x1, int32_t* s0, int32_t* s1) {
     dui_rrect_inner_span(py, x, y, w, h, r, m, s0, s1);
     if (*s0 < x0) *s0 = x0;
+    if (*s0 > x1) *s0 = x1;
     if (*s1 > x1) *s1 = x1;
     if (*s1 < *s0) *s1 = *s0;
 }

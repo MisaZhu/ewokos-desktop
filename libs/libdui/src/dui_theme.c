@@ -190,6 +190,11 @@ static const tok_def_t k_defaults[] = {
     { "--shell-wallpaper-sub",        TK_COLOR, "#7F93C4", false, false },
 
     /* unified application semantic tokens (mirrors apps/shared/theme.ts 1:1) */
+    { "--ui-style",                   TK_STR,   "macos",     false, false },
+    { "--shell-taskbar-start",        TK_STR,   "false",     false, false },
+    { "--shell-taskbar-tray",         TK_STR,   "false",     false, false },
+    { "--shell-desktop-wallpaper",    TK_STR,   "",          false, false },
+    { "--shell-desktop-title",        TK_STR,   "auto",      false, false },
     { "--color-scheme",               TK_STR,   "dark",      false, false },
     { "--allow-accent-override",      TK_STR,   "true",      false, false },
     { "--radius-card",                TK_PX,    "10px",      false, false },
@@ -236,7 +241,8 @@ typedef struct {
 
 static tok_val_t g_vals[THEME_MAX_TOKENS];
 static int g_nvals;
-static char g_name[THEME_NAME_LEN] = "macos-light";
+static char g_name[THEME_NAME_LEN] = "macos";
+static char g_style[24] = "dark";
 static bool g_loaded;           /* a theme file was applied */
 static char g_dir[THEME_PATH_LEN];
 
@@ -533,11 +539,114 @@ static bool resolve_theme_path(const char* id, char* out_path, size_t cap) {
     return false;
 }
 
+/* Forward declarations for JSON preference readers used during styled loads. */
+static bool json_extract_str(const char* txt, const char* key, char* out, size_t cap);
+
+static void apply_parsed_token(const char* tname, char* tval, size_t tval_cap, bool unit_is_pt) {
+    const tok_def_t* d = find_default(tname);
+    if (d == NULL) {
+        static char buf[64];
+        str_copy(buf, sizeof(buf), tname);
+        warn_once("ignoring unknown token", buf);
+        return;
+    }
+    bool ok = true;
+    if (d->kind == TK_COLOR) {
+        uint32_t c;
+        ok = parse_color(tval, &c);
+    } else if (d->kind == TK_PX) {
+        int32_t v;
+        ok = parse_px(tval, &v);
+        if (ok && unit_is_pt && d->pt2x) {
+            snprintf(tval, tval_cap, "%dpx", v * 2);
+        }
+    }
+    if (!ok) {
+        warn_once("ignoring invalid token value:", tname);
+        printf("theme: ignored invalid value '%s' for %s\n", tval, tname);
+        return;
+    }
+    override_set(tname, tval);
+}
+
+static void parse_token_object(const char** pp, bool unit_is_pt) {
+    const char* p = *pp;
+    if (*p != '{') {
+        skip_value(pp);
+        return;
+    }
+    p++;
+    for (;;) {
+        skip_ws(&p);
+        if (*p == '}') { p++; break; }
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') { skip_value(&p); continue; }
+        char tname[64];
+        if (!parse_string(&p, tname, sizeof(tname))) break;
+        skip_ws(&p);
+        if (*p != ':') break;
+        p++;
+        skip_ws(&p);
+        if (*p == '"') {
+            char tval[THEME_VAL_LEN];
+            if (!parse_string(&p, tval, sizeof(tval))) break;
+            apply_parsed_token(tname, tval, sizeof(tval), unit_is_pt);
+        } else {
+            const char* start = p;
+            skip_value(&p);
+            if (p > start) {
+                static char buf3[64];
+                str_copy(buf3, sizeof(buf3), tname);
+                warn_once("ignoring unquoted token", buf3);
+            }
+        }
+    }
+    *pp = p;
+}
+
+/* Parse a style entry `{ ... }` inside `"styles"`. Supports both:
+ *   - flat token maps (`"--bg-window": "#161619", ...`), and
+ *   - structured style descriptors (`"label": "E-Ink", "sub": "...", "tokens": { ... }`).
+ * Non-token metadata keys (not starting with `--`) are skipped silently. */
+static void parse_style_entry(const char** pp, bool unit_is_pt) {
+    const char* p = *pp;
+    if (*p != '{') { skip_value(pp); return; }
+    p++;
+    for (;;) {
+        skip_ws(&p);
+        if (*p == '}') { p++; break; }
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') { skip_value(&p); continue; }
+        char key[64];
+        if (!parse_string(&p, key, sizeof(key))) break;
+        skip_ws(&p);
+        if (*p != ':') break;
+        p++;
+        skip_ws(&p);
+        if (strcmp(key, "tokens") == 0 && *p == '{') {
+            parse_token_object(&p, unit_is_pt);
+        } else if (key[0] == '-' && key[1] == '-') {
+            if (*p != '"') {
+                static char buf[64];
+                str_copy(buf, sizeof(buf), key);
+                warn_once("ignoring unquoted token", buf);
+                skip_value(&p);
+                continue;
+            }
+            char val[THEME_VAL_LEN];
+            if (!parse_string(&p, val, sizeof(val))) break;
+            apply_parsed_token(key, val, sizeof(val), unit_is_pt);
+        } else {
+            skip_value(&p);
+        }
+    }
+    *pp = p;
+}
+
 /* Parse one theme file. Parent chain is handled before calling.
- * When `apply` is false, only extracts `out_name` / `out_extends` (used during
- * chain discovery so we don't mutate or double-warn before replaying). */
+ * phase: 0 = metadata only (name/extends), 1 = base `tokens`, 2 = `styles[target_style]`. */
 static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
-        char* out_extends, size_t ext_cap, bool apply, bool log_missing) {
+        char* out_extends, size_t ext_cap, int phase, const char* target_style, bool log_missing) {
     int len = 0;
     char* txt = read_text_file(path, &len);
     if (txt == NULL) {
@@ -548,7 +657,7 @@ static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
     out_name[0] = 0;
     out_extends[0] = 0;
 
-    /* Pre-scan `"unit": "pt"` so v2 themes authored in logical pt can place
+    /* Pre-scan `"unit": "pt"` so v2/v3 themes authored in logical pt can place
      * `"unit"` before or after `"tokens"`. */
     bool unit_is_pt = false;
     {
@@ -595,7 +704,12 @@ static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
         } else if (strcmp(key, "extends") == 0 && *p == '"') {
             parse_string(&p, out_extends, ext_cap);
         } else if (strcmp(key, "tokens") == 0 && *p == '{') {
-            if (!apply) {
+            if (phase == 1)
+                parse_token_object(&p, unit_is_pt);
+            else
+                skip_value(&p);
+        } else if (strcmp(key, "styles") == 0 && *p == '{') {
+            if (phase != 2 || target_style == NULL || target_style[0] == 0) {
                 skip_value(&p);
                 continue;
             }
@@ -605,51 +719,16 @@ static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
                 if (*p == '}') { p++; break; }
                 if (*p == ',') { p++; continue; }
                 if (*p != '"') { skip_value(&p); continue; }
-                char tname[64];
-                if (!parse_string(&p, tname, sizeof(tname))) break;
+                char skey[THEME_NAME_LEN];
+                if (!parse_string(&p, skey, sizeof(skey))) break;
                 skip_ws(&p);
                 if (*p != ':') break;
                 p++;
                 skip_ws(&p);
-                if (*p == '"') {
-                    char tval[THEME_VAL_LEN];
-                    if (!parse_string(&p, tval, sizeof(tval))) break;
-                    const tok_def_t* d = find_default(tname);
-                    if (d == NULL) {
-                        static char buf[64];
-                        str_copy(buf, sizeof(buf), tname);
-                        warn_once("ignoring unknown token", buf);
-                        continue;
-                    }
-                    /* validate against the token's declared type */
-                    bool ok = true;
-                    if (d->kind == TK_COLOR) {
-                        uint32_t c;
-                        ok = parse_color(tval, &c);
-                    } else if (d->kind == TK_PX) {
-                        int32_t v;
-                        ok = parse_px(tval, &v);
-                        if (ok && unit_is_pt && d->pt2x) {
-                            /* Convert logical pt -> internal 2x Retina baseline */
-                            snprintf(tval, sizeof(tval), "%dpx", v * 2);
-                        }
-                    }
-                    if (!ok) {
-                        warn_once("ignoring invalid token value:", tname);
-                        printf("theme: ignored invalid value '%s' for %s\n", tval, tname);
-                        continue;
-                    }
-                    override_set(tname, tval);
-                } else {
-                    /* unquoted value (number/enum) — schema requires strings */
-                    const char* start = p;
+                if (strcmp(skey, target_style) == 0 && *p == '{')
+                    parse_style_entry(&p, unit_is_pt);
+                else
                     skip_value(&p);
-                    if (p > start) {
-                        static char buf3[64];
-                        str_copy(buf3, sizeof(buf3), tname);
-                        warn_once("ignoring unquoted token", buf3);
-                    }
-                }
             }
         } else {
             skip_value(&p);
@@ -659,13 +738,66 @@ static bool parse_theme_file(const char* path, char* out_name, size_t name_cap,
     return true;
 }
 
+static void normalize_style_key(const char* raw_style, const char* raw_glass_mode,
+        char* out_key, size_t cap) {
+    if (raw_style == NULL || raw_style[0] == 0 || !dui_theme_is_valid_id(raw_style)) {
+        str_copy(out_key, cap, "dark");
+        return;
+    }
+    if (strcmp(raw_style, "glass") == 0 &&
+            raw_glass_mode != NULL && strcmp(raw_glass_mode, "light") == 0) {
+        str_copy(out_key, cap, "glass-light");
+        return;
+    }
+    str_copy(out_key, cap, raw_style);
+}
+
+static void read_active_style_key(char* out_key, size_t cap) {
+    char style_s[THEME_NAME_LEN] = "";
+    char gmode_s[16] = "";
+    const char* env_dir = getenv("DUI_THEME_DIR");
+    int len = 0;
+    char* txt = NULL;
+    if (env_dir == NULL || env_dir[0] == 0)
+        txt = read_text_file("/tmp/desk-settings.json", &len);
+    if (txt != NULL) {
+        json_extract_str(txt, "style", style_s, sizeof(style_s));
+        json_extract_str(txt, "glassMode", gmode_s, sizeof(gmode_s));
+        free(txt);
+    }
+    if (style_s[0] == 0) {
+        char spath[THEME_PATH_LEN];
+        snprintf(spath, sizeof(spath), "%s/settings.json", theme_dir());
+        txt = read_text_file(spath, &len);
+        if (txt != NULL) {
+            json_extract_str(txt, "style", style_s, sizeof(style_s));
+            if (gmode_s[0] == 0)
+                json_extract_str(txt, "glassMode", gmode_s, sizeof(gmode_s));
+            free(txt);
+        }
+    }
+    if (style_s[0] == 0) {
+        char tpath[THEME_PATH_LEN];
+        snprintf(tpath, sizeof(tpath), "%s/theme.json", theme_dir());
+        txt = read_text_file(tpath, &len);
+        if (txt != NULL) {
+            json_extract_str(txt, "style", style_s, sizeof(style_s));
+            if (gmode_s[0] == 0)
+                json_extract_str(txt, "glassMode", gmode_s, sizeof(gmode_s));
+            free(txt);
+        }
+    }
+    normalize_style_key(style_s, gmode_s, out_key, cap);
+}
+
 static void reset_to_defaults(void) {
     g_nvals = 0;
     g_loaded = false;
-    snprintf(g_name, sizeof(g_name), "macos-light");
+    str_copy(g_name, sizeof(g_name), "macos");
+    str_copy(g_style, sizeof(g_style), "dark");
 }
 
-bool dui_theme_load(const char* theme_name) {
+bool dui_theme_load_styled(const char* theme_name, const char* style_name) {
     if (theme_name == NULL || theme_name[0] == 0) {
         reset_to_defaults();
         return false;
@@ -674,6 +806,12 @@ bool dui_theme_load(const char* theme_name) {
         printf("theme: rejected invalid theme id '%s'\n", theme_name);
         return false;
     }
+
+    char style_key[24];
+    if (style_name != NULL && style_name[0] != 0)
+        normalize_style_key(style_name, NULL, style_key, sizeof(style_key));
+    else
+        read_active_style_key(style_key, sizeof(style_key));
 
     /* Build the inheritance chain first without mutating live global state
      * (atomic load: failure preserves the previously active theme). */
@@ -708,7 +846,7 @@ bool dui_theme_load(const char* theme_name) {
             break;
         }
         char nm[THEME_NAME_LEN], ext[THEME_NAME_LEN];
-        if (!parse_theme_file(path, nm, sizeof(nm), ext, sizeof(ext), false, is_root)) {
+        if (!parse_theme_file(path, nm, sizeof(nm), ext, sizeof(ext), 0, NULL, is_root)) {
             if (is_root)
                 return false;
             break;
@@ -724,11 +862,14 @@ bool dui_theme_load(const char* theme_name) {
     if (nchain <= 0)
         return false;
 
-    /* Commit: clear overrides and replay from ancestor to child so child wins. */
+    /* Commit: replay ancestor -> child. At each level, base `tokens` apply
+     * first, then that theme's own `styles[style_key]` (if implemented).
+     * Themes own their styles — unimplemented styles are never synthesized. */
     g_nvals = 0;
     for (int i = nchain - 1; i >= 0; i--) {
         char nm[THEME_NAME_LEN], ext[THEME_NAME_LEN];
-        parse_theme_file(chain_paths[i], nm, sizeof(nm), ext, sizeof(ext), true, false);
+        parse_theme_file(chain_paths[i], nm, sizeof(nm), ext, sizeof(ext), 1, NULL, false);
+        parse_theme_file(chain_paths[i], nm, sizeof(nm), ext, sizeof(ext), 2, style_key, false);
     }
 
     g_loaded = true;
@@ -736,7 +877,12 @@ bool dui_theme_load(const char* theme_name) {
         str_copy(g_name, sizeof(g_name), root_nm);
     else
         str_copy(g_name, sizeof(g_name), theme_name);
+    str_copy(g_style, sizeof(g_style), style_key);
     return true;
+}
+
+bool dui_theme_load(const char* theme_name) {
+    return dui_theme_load_styled(theme_name, NULL);
 }
 
 void dui_theme_load_default(void) {
@@ -747,22 +893,14 @@ void dui_theme_load_default(void) {
     char* txt = read_text_file(path, &len);
     if (txt == NULL)
         return;  /* no selector: compiled-in defaults */
-    /* find "theme": "name" */
-    const char* p = strstr(txt, "\"theme\"");
     char nm[THEME_NAME_LEN] = "";
-    if (p != NULL) {
-        p = strchr(p, ':');
-        if (p != NULL) {
-            p++;
-            skip_ws(&p);
-            if (*p == '"')
-                parse_string(&p, nm, sizeof(nm));
-        }
-    }
+    char st[24] = "";
+    json_extract_str(txt, "theme", nm, sizeof(nm));
+    json_extract_str(txt, "style", st, sizeof(st));
     free(txt);
     if (nm[0] == 0)
         return;
-    dui_theme_load(nm);
+    dui_theme_load_styled(nm, st[0] != 0 ? st : NULL);
 }
 
 void dui_theme_load_active(void) {
@@ -830,7 +968,23 @@ static inline uint32_t with_alpha(uint32_t argb, uint32_t a) {
 }
 
 /* Glass tint presets matching GLASS_TINTS in apps/shared/theme.ts 1:1. */
-static void resolve_glass_tint(const char* id, uint32_t* out_tint, uint32_t* out_shell_bg) {
+static void resolve_glass_tint(const char* id, bool is_light,
+        uint32_t* out_tint, uint32_t* out_shell_bg) {
+    if (is_light) {
+        if (id != NULL && strcmp(id, "glacier") == 0) {
+            *out_tint = 0x58E3EFFCu; *out_shell_bg = 0x54EBF3FDu;
+        } else if (id != NULL && strcmp(id, "aurora") == 0) {
+            *out_tint = 0x58E3F6F0u; *out_shell_bg = 0x54EBF8F4u;
+        } else if (id != NULL && strcmp(id, "nebula") == 0) {
+            *out_tint = 0x58EFE8FCu; *out_shell_bg = 0x54F4EFFDu;
+        } else if (id != NULL && strcmp(id, "clear") == 0) {
+            *out_tint = 0x26F8FAFCu; *out_shell_bg = 0x30F8FAFCu;
+        } else {
+            /* frosted frost (default light glass) */
+            *out_tint = 0x5CEEF3FAu; *out_shell_bg = 0x54F4F7FCu;
+        }
+        return;
+    }
     if (id != NULL && strcmp(id, "glacier") == 0) {
         *out_tint = 0x4C122A44u; *out_shell_bg = 0x200E223Au;
     } else if (id != NULL && strcmp(id, "aurora") == 0) {
@@ -849,6 +1003,7 @@ void dui_theme_resolve_app_current(dui_app_theme_t* out) {
     if (out == NULL) return;
     memset(out, 0, sizeof(*out));
     str_copy(out->name, sizeof(out->name), g_name);
+    str_copy(out->style, sizeof(out->style), g_style);
 
     const char* scheme = dui_theme_str("--color-scheme", "dark");
     out->is_light = (strcmp(scheme, "light") == 0);
@@ -941,7 +1096,7 @@ void dui_theme_resolve_app_current(dui_app_theme_t* out) {
             }
             if (json_extract_str(stxt, "glassTint", gtint, sizeof(gtint))) {
                 uint32_t tint_argb = 0, shell_bg = 0;
-                resolve_glass_tint(gtint, &tint_argb, &shell_bg);
+                resolve_glass_tint(gtint, out->is_light, &tint_argb, &shell_bg);
                 out->backdrop_tint = tint_argb;
                 out->bg_window = shell_bg;
             }
@@ -1015,4 +1170,8 @@ bool dui_theme_has(const char* token) {
 
 const char* dui_theme_name(void) {
     return g_name;
+}
+
+const char* dui_theme_style(void) {
+    return g_style;
 }

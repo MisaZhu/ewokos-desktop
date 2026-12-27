@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/ewok-agent-skill",
+  "version": "1.0.0",
+  "description": "Chat with and control the native local EwokAgent assistant on EwokOS.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.EwokAgent",
+      "type": "skill",
+      "name": "ewok-agent",
+      "entry": "SKILL.md",
+      "description": "Chat with and control the native local EwokAgent assistant on EwokOS."
+    }
+  ]
+}

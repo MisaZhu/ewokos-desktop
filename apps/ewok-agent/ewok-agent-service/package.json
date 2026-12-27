@@ -1,0 +1,47 @@
+{
+  "name": "@ewok/ewok-agent-service",
+  "version": "1.0.0",
+  "description": "Cordis-based local agent loop (think/act/compact), OpenAI-compatible SSE/HTTP provider, and native EwokOS tools",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.EwokAgent",
+      "type": "service",
+      "name": "EwokAgent Core Service",
+      "entry": "EwokAgentService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Cordis-based local agent loop (think/act/compact), OpenAI-compatible SSE/HTTP provider, and native EwokOS tools",
+      "capabilities": {
+        "host": [
+          "ewok.fs.read",
+          "ewok.fs.write",
+          "ewok.fs.list",
+          "ewok.net.fetch",
+          "ewok.sse.open",
+          "ewok.sse.poll",
+          "ewok.sse.close",
+          "ewok.sys.exec",
+          "ewok.lifecycle.setKeepAlive",
+          "ewok.entity.instances",
+          "ewok.entity.state",
+          "ewok.entity.control"
+        ]
+      },
+      "actions": [
+        {
+          "key": "chat",
+          "description": "Run a local agent turn with streaming output and native EwokOS tool execution"
+        },
+        {
+          "key": "reloadConfig",
+          "description": "Reload provider and API key settings from /etc/desk/ewok-agent.json"
+        },
+        {
+          "key": "newSession",
+          "description": "Reset conversation history and start a fresh local session"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@ewok/desktop-skill",
+  "version": "0.1.0",
+  "description": "EwokOS desktop shell (menu bar, dock, wallpaper, control center, start menu)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Desktop",
+      "type": "skill",
+      "name": "Desktop Skill",
+      "entry": "SKILL.md"
+    }
+  ]
+}

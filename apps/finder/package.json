@@ -2,85 +2,15 @@
   "name": "@ewok/finder",
   "version": "1.0.0",
   "description": "File manager, previewer, and EwokOS package launcher",
-  "files": [
-    "app/",
-    "service/",
-    "widgets/",
-    "skill/",
-    "bundle.nshb"
-  ],
+  "license": "MIT",
   "entities": [
-    {
-      "id": "os.service.Finder",
-      "type": "service",
-      "name": "Finder Filesystem Service",
-      "entry": "service/finderService.ts",
-      "runtime": "hosted",
-      "singleton": true,
-      "description": "Headless VFS directory listing, file reading, package.json bundle detection, and app launching",
-      "capabilities": {
-        "host": [
-          "ewok.fs.list",
-          "ewok.fs.read",
-          "ewok.sys.launch"
-        ]
-      },
-      "actions": [
-        {
-          "key": "listDir",
-          "description": "List files and directories at a VFS path"
-        },
-        {
-          "key": "readFile",
-          "description": "Read text/binary file preview up to max bytes"
-        },
-        {
-          "key": "probePackage",
-          "description": "Detect EwokOS package.json or native ELF app bundle"
-        },
-        {
-          "key": "launch",
-          "description": "Launch an EwokOS package or native executable"
-        }
-      ]
-    },
-    {
-      "id": "os.widget.FinderBrowser",
-      "type": "widget",
-      "name": "Finder Browser Widget",
-      "entry": "widgets/browser/FinderBrowserWidget.tsx",
-      "dependsOn": [
-        "os.service.Finder"
-      ],
-      "queryParams": [
-        {
-          "key": "path",
-          "type": "string",
-          "description": "Initial directory path"
-        }
-      ],
-      "stateParams": [
-        {
-          "key": "cwd",
-          "type": "string"
-        },
-        {
-          "key": "selected",
-          "type": "string"
-        },
-        {
-          "key": "itemCount",
-          "type": "number"
-        }
-      ]
-    },
     {
       "id": "os.app.Finder",
       "type": "app",
       "shortId": "finder",
       "name": "Finder",
       "role": "app",
-      "entry": "app/App.tsx",
+      "entry": "Finder.tsx",
       "icon": "finder",
       "category": "utilities",
       "formFactors": [
@@ -115,13 +45,6 @@
           "ewok.state.load"
         ]
       }
-    },
-    {
-      "id": "os.skill.Finder",
-      "type": "skill",
-      "name": "finder",
-      "entry": "skill/SKILL.md",
-      "description": "Browse EwokOS VFS directories, preview files, and launch installed packages in Finder."
     }
   ]
 }

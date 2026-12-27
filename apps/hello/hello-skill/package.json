@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/hello-skill",
+  "version": "1.0.0",
+  "description": "Inspect interactive NSH HIG UI controls, typography, and ScrollView hit-testing in Hello EwokOS.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Hello",
+      "type": "skill",
+      "name": "hello",
+      "entry": "SKILL.md",
+      "description": "Inspect interactive NSH HIG UI controls, typography, and ScrollView hit-testing in Hello EwokOS."
+    }
+  ]
+}

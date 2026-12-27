@@ -37,8 +37,15 @@
 #define CTRL_SND_SET_VOLUME     0xF7
 #define CTRL_SND_GET_VOLUME     0xF8
 #define CTRL_AUDIOD_STREAMS     0xF9
+#define CTRL_AUDIOD_SET_OUTPUT  0xFA /* 0=auto, 1=hw(/dev/sound0), 2=bt(/dev/bt0) */
+#define CTRL_AUDIOD_GET_OUTPUT  0xFB /* returns active: 0=none, 1=hw, 2=bt */
+
+#define AUDIOD_OUT_AUTO         0
+#define AUDIOD_OUT_HW           1
+#define AUDIOD_OUT_BT           2
 
 #define HW_DEV_PATH             "/dev/sound0"
+#define BT_DEV_PATH             "/dev/bt0"
 #define MIX_RATE                48000u
 #define MIX_CHANNELS            2u
 #define MIX_BIT_DEPTH           16u
@@ -86,8 +93,24 @@ static audio_stream_t g_streams[MAX_STREAMS];
 static int            g_hw_fd = -1;
 static bool           g_hw_configured = false;
 static bool           g_hw_prepared = false;
+static int            g_bt_fd = -1;
+static bool           g_bt_active = false;
+static int            g_output_pref = AUDIOD_OUT_AUTO;
+static uint64_t       g_last_bt_probe_ms = 0;
+static uint8_t        g_bt_pending[MIX_QUANTUM_BYTES];
+static uint32_t       g_bt_pending_off = 0;
+static uint32_t       g_bt_pending_len = 0;
 static int            g_master_vol = 100;
+static int32_t        g_cur_gain_q15 = 32768; /* smoothed Q15 gain (0..32768) */
 static uint64_t       g_last_hw_retry_ms = 0;
+
+/* Perceptual quadratic volume curve (0..100 -> Q15 0..32768):
+ * 100% = 0 dB, 75% ≈ -5 dB, 50% ≈ -12 dB (half loudness), 25% ≈ -24 dB, 0% = mute. */
+static inline int32_t vol_to_gain_q15(int vol) {
+    if (vol <= 0) return 0;
+    if (vol >= 100) return 32768;
+    return (int32_t)(((int64_t)vol * (int64_t)vol * 32768ll) / 10000ll);
+}
 
 static inline uint64_t now_ms(void) {
     return kernel_tic_ms(0);
@@ -257,6 +280,61 @@ static int hw_avail_bytes(void) {
     return ret;
 }
 
+/* ---- Bluetooth A2DP (/dev/bt0) backend ---------------------------------- */
+
+static void bt_audio_close(void) {
+    if (g_bt_fd >= 0) {
+        close(g_bt_fd);
+        g_bt_fd = -1;
+    }
+    g_bt_active = false;
+    g_bt_pending_off = 0;
+    g_bt_pending_len = 0;
+}
+
+static void bt_audio_probe(bool force) {
+    uint64_t t = now_ms();
+    if (!force && g_last_bt_probe_ms != 0 && (t - g_last_bt_probe_ms) < 500u)
+        return;
+    g_last_bt_probe_ms = t;
+
+    if (access(BT_DEV_PATH, F_OK) != 0) {
+        if (g_bt_active || g_bt_fd >= 0)
+            bt_audio_close();
+        return;
+    }
+
+    char* reply = dev_cmd(BT_DEV_PATH, "a2dp_state");
+    bool active = (reply != NULL && strstr(reply, "active=1") != NULL);
+    if (reply != NULL)
+        free(reply);
+
+    if (active) {
+        if (g_bt_fd < 0) {
+            g_bt_fd = open(BT_DEV_PATH, O_WRONLY);
+            if (g_bt_fd < 0) {
+                g_bt_active = false;
+                return;
+            }
+        }
+        if (!g_bt_active) {
+            g_bt_pending_off = 0;
+            g_bt_pending_len = 0;
+            klog("audiod: switched audio output -> Bluetooth A2DP (%s)\n", BT_DEV_PATH);
+        }
+        g_bt_active = true;
+    } else if (g_bt_active) {
+        klog("audiod: Bluetooth A2DP disconnected, falling back -> %s\n", HW_DEV_PATH);
+        bt_audio_close();
+    }
+}
+
+static bool use_bt_output(void) {
+    if (g_output_pref == AUDIOD_OUT_HW)
+        return false;
+    return g_bt_active && g_bt_fd >= 0;
+}
+
 /* Soft-knee limiter: transparent up to +/-24576, smooth saturation above. */
 static inline int16_t soft_limit(int32_t v) {
     if (v >= -24576 && v <= 24576)
@@ -404,6 +482,25 @@ static int audiod_dcntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in,
         result = cnt;
         break;
     }
+    case CTRL_AUDIOD_SET_OUTPUT: {
+        int mode = proto_read_int(in);
+        if (mode < AUDIOD_OUT_AUTO || mode > AUDIOD_OUT_BT)
+            mode = AUDIOD_OUT_AUTO;
+        g_output_pref = mode;
+        bt_audio_probe(true);
+        result = 0;
+        break;
+    }
+    case CTRL_AUDIOD_GET_OUTPUT: {
+        bt_audio_probe(false);
+        if (use_bt_output())
+            result = AUDIOD_OUT_BT;
+        else if (g_hw_fd >= 0 || hw_ensure_open())
+            result = AUDIOD_OUT_HW;
+        else
+            result = 0;
+        break;
+    }
     default:
         result = -1;
         break;
@@ -417,6 +514,26 @@ static int audiod_dcntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in,
 
 static int audiod_loop_step(vdevice_t* dev, void* p) {
     (void)dev; (void)p;
+
+    bt_audio_probe(false);
+    bool bt_out = use_bt_output();
+
+    /* Flush any backpressured Bluetooth A2DP quantum first so zero PCM frames are lost. */
+    if (bt_out && g_bt_pending_len > g_bt_pending_off) {
+        int rem = (int)(g_bt_pending_len - g_bt_pending_off);
+        int wr = (int)write(g_bt_fd, g_bt_pending + g_bt_pending_off, (size_t)rem);
+        if (wr < 0) {
+            bt_audio_close();
+            bt_out = false;
+        } else if (wr < rem) {
+            g_bt_pending_off += (uint32_t)wr;
+            usleep(3000);
+            return 0;
+        } else {
+            g_bt_pending_off = 0;
+            g_bt_pending_len = 0;
+        }
+    }
 
     bool any_ready = false;
     for (int i = 0; i < MAX_STREAMS; i++) {
@@ -433,18 +550,19 @@ static int audiod_loop_step(vdevice_t* dev, void* p) {
         return 0;
     }
 
-    int avail = hw_avail_bytes();
-    if (avail < (int)MIX_QUANTUM_BYTES) {
-        usleep(3000);
-        return 0;
+    int max_chunks = 1;
+    if (!bt_out) {
+        int avail = hw_avail_bytes();
+        if (avail < (int)MIX_QUANTUM_BYTES) {
+            usleep(3000);
+            return 0;
+        }
+        max_chunks = avail / (int)MIX_QUANTUM_BYTES;
+        if (max_chunks > 2) max_chunks = 2;
     }
 
     static int32_t acc[MIX_QUANTUM_FRAMES * 2];
     static int16_t out_pcm[MIX_QUANTUM_FRAMES * 2];
-
-    /* Mix up to 2 quanta per loop step if hardware buffer has room. */
-    int max_chunks = avail / (int)MIX_QUANTUM_BYTES;
-    if (max_chunks > 2) max_chunks = 2;
 
     for (int c = 0; c < max_chunks; c++) {
         memset(acc, 0, sizeof(acc));
@@ -519,16 +637,41 @@ static int audiod_loop_step(vdevice_t* dev, void* p) {
         if (active_in_chunk == 0)
             break;
 
-        int vol = g_master_vol;
-        for (uint32_t k = 0; k < MIX_QUANTUM_FRAMES * 2u; k++) {
-            int32_t v = (acc[k] * vol) / 100;
-            out_pcm[k] = soft_limit(v);
-        }
+        int32_t target_gain = vol_to_gain_q15(g_master_vol);
+        int32_t cur_gain = g_cur_gain_q15;
+        for (uint32_t f = 0; f < MIX_QUANTUM_FRAMES; f++) {
+            /* Smoothly slew gain per frame (~10ms full sweep @ 48kHz) to eliminate zipper noise. */
+            int32_t diff = target_gain - cur_gain;
+            if (diff > 64) cur_gain += 64;
+            else if (diff < -64) cur_gain -= 64;
+            else cur_gain = target_gain;
 
-        int wr = (int)write(g_hw_fd, out_pcm, MIX_QUANTUM_BYTES);
-        if (wr < 0) {
-            g_hw_prepared = false;
-            break;
+            int32_t vl = (int32_t)(((int64_t)acc[f * 2u] * (int64_t)cur_gain) >> 15);
+            int32_t vr = (int32_t)(((int64_t)acc[f * 2u + 1u] * (int64_t)cur_gain) >> 15);
+            out_pcm[f * 2u]      = soft_limit(vl);
+            out_pcm[f * 2u + 1u] = soft_limit(vr);
+        }
+        g_cur_gain_q15 = cur_gain;
+
+        if (bt_out) {
+            int wr = (int)write(g_bt_fd, out_pcm, MIX_QUANTUM_BYTES);
+            if (wr < 0) {
+                bt_audio_close();
+                break;
+            }
+            if (wr < (int)MIX_QUANTUM_BYTES) {
+                memcpy(g_bt_pending, (const uint8_t*)out_pcm + wr,
+                       MIX_QUANTUM_BYTES - (uint32_t)wr);
+                g_bt_pending_off = 0;
+                g_bt_pending_len = MIX_QUANTUM_BYTES - (uint32_t)wr;
+                break;
+            }
+        } else {
+            int wr = (int)write(g_hw_fd, out_pcm, MIX_QUANTUM_BYTES);
+            if (wr < 0) {
+                g_hw_prepared = false;
+                break;
+            }
         }
     }
 
@@ -551,9 +694,10 @@ int main(int argc, char** argv) {
     dev.dev_cntl = audiod_dcntl;
     dev.loop_step = audiod_loop_step;
 
-    klog("audiod: mounted %s (CoreAudio-style multi-stream mixer -> %s @ %uHz)\n",
-         mnt, HW_DEV_PATH, MIX_RATE);
+    klog("audiod: mounted %s (CoreAudio-style multi-stream mixer -> %s / %s @ %uHz)\n",
+         mnt, HW_DEV_PATH, BT_DEV_PATH, MIX_RATE);
     device_run(&dev, mnt, FS_TYPE_CHAR, 0666, false);
+    bt_audio_close();
     hw_close();
     return 0;
 }

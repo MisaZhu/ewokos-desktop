@@ -1,0 +1,44 @@
+{
+  "name": "@ewok/terminal-service",
+  "version": "1.0.0",
+  "description": "Headless EwokOS PTY session lifecycle manager (`ewok.term.*` + prompt/path formatting)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Terminal",
+      "type": "service",
+      "name": "Terminal PTY Service",
+      "entry": "TerminalService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless EwokOS PTY session lifecycle manager (`ewok.term.*` + prompt/path formatting)",
+      "capabilities": {
+        "host": [
+          "ewok.term.spawn",
+          "ewok.term.write",
+          "ewok.term.resize",
+          "ewok.term.close",
+          "ewok.lifecycle.setKeepAlive"
+        ]
+      },
+      "actions": [
+        {
+          "key": "spawn",
+          "description": "Spawn a new /bin/shell PTY session with (cols, rows)"
+        },
+        {
+          "key": "write",
+          "description": "Send input bytes to a PTY session"
+        },
+        {
+          "key": "resize",
+          "description": "Resize PTY dimensions (cols, rows)"
+        },
+        {
+          "key": "close",
+          "description": "Terminate and close a PTY session"
+        }
+      ]
+    }
+  ]
+}

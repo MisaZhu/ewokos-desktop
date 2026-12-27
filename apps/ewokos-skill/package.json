@@ -2,15 +2,13 @@
   "name": "@ewok/ewokos-skill",
   "version": "1.0.0",
   "description": "EwokOS master agent skill (os.skill.EwokOS): operating EwokOS via ewok CLI, using installed apps/widgets, and developing native NSH & C applications",
-  "files": [
-    "skill/"
-  ],
+  "license": "MIT",
   "entities": [
     {
       "id": "os.skill.EwokOS",
       "type": "skill",
       "name": "ewokos-skill",
-      "entry": "skill/SKILL.md",
+      "entry": "SKILL.md",
       "description": "Master guide for AI agents on operating EwokOS via ewok CLI, discovering/using/controlling installed apps & widgets, and developing native NSH packages & C applications."
     }
   ]

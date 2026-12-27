@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/terminal-skill",
+  "version": "1.0.0",
+  "description": "Manage multi-tab EwokOS /bin/shell PTY sessions in Terminal.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Terminal",
+      "type": "skill",
+      "name": "terminal",
+      "entry": "SKILL.md",
+      "description": "Manage multi-tab EwokOS /bin/shell PTY sessions in Terminal."
+    }
+  ]
+}

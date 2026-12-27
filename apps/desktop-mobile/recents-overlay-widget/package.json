@@ -1,0 +1,14 @@
+{
+  "name": "@ewok/recents-overlay-widget",
+  "version": "0.1.0",
+  "description": "EwokOS touch-first mobile shell",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.RecentsOverlay",
+      "type": "widget",
+      "name": "Recents Overlay",
+      "entry": "RecentsOverlayWidget.tsx"
+    }
+  ]
+}

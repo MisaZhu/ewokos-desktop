@@ -1,0 +1,61 @@
+{
+  "name": "@ewok/prism-service",
+  "version": "1.0.0",
+  "description": "Headless Desk Protocol v1.2 backdrop, transform, region, capture-preview, and 3D subsurface RPC controller",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Prism",
+      "type": "service",
+      "name": "Prism Compositor Lab Service",
+      "entry": "PrismService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless Desk Protocol v1.2 backdrop, transform, region, capture-preview, and 3D subsurface RPC controller",
+      "capabilities": {
+        "host": [
+          "ewok.gpu.info",
+          "ewok.wm.list",
+          "ewok.wm.activate",
+          "ewok.wm.minimize",
+          "ewok.wm.close",
+          "ewok.window.selfId",
+          "ewok.window.setBackdrop",
+          "ewok.window.setTransform",
+          "ewok.window.setRegions",
+          "ewok.window.setSizeHints",
+          "ewok.window.setCursor",
+          "ewok.window.startMove",
+          "ewok.window.startResize",
+          "ewok.window.setCapturePreview",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      },
+      "actions": [
+        {
+          "key": "queryGpuCaps",
+          "description": "Query Desk compositor & G2D hardware capabilities"
+        },
+        {
+          "key": "listWindows",
+          "description": "List open desktop windows"
+        },
+        {
+          "key": "setBackdrop",
+          "description": "Configure frosted glass / blur backdrop on window"
+        },
+        {
+          "key": "setTransform",
+          "description": "Apply spring/cubic compositor transform"
+        },
+        {
+          "key": "setCapturePreview",
+          "description": "Bind live zero-copy window/desktop capture mirror"
+        }
+      ]
+    }
+  ]
+}

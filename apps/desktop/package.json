@@ -1,60 +1,22 @@
 {
   "name": "@ewok/desktop",
   "version": "0.1.0",
-  "private": true,
   "description": "EwokOS desktop shell (menu bar, dock, wallpaper, control center, start menu)",
+  "license": "MIT",
   "entities": [
-    {
-      "id": "os.service.DesktopShell",
-      "type": "service",
-      "name": "Desktop Shell Service",
-      "entry": "service/system.ts",
-      "capabilities": {
-        "host": [
-          "ewok.*"
-        ]
-      }
-    },
-    {
-      "id": "os.widget.DesktopSurface",
-      "type": "widget",
-      "name": "Desktop Surface",
-      "entry": "widgets/Desktop.tsx"
-    },
-    {
-      "id": "os.widget.MenuBar",
-      "type": "widget",
-      "name": "Menu Bar",
-      "entry": "widgets/MenuBar.tsx"
-    },
-    {
-      "id": "os.widget.Dock",
-      "type": "widget",
-      "name": "Dock",
-      "entry": "widgets/Dock.tsx"
-    },
-    {
-      "id": "os.widget.StartMenu",
-      "type": "widget",
-      "name": "Start Menu",
-      "entry": "widgets/StartMenu.tsx"
-    },
-    {
-      "id": "os.widget.ControlCenter",
-      "type": "widget",
-      "name": "Control Center",
-      "entry": "widgets/ControlCenter.tsx"
-    },
     {
       "id": "os.app.Desktop",
       "type": "app",
       "shortId": "desktop",
       "name": "EwokOS Desktop",
       "role": "shell",
-      "entry": "app/App.tsx",
+      "entry": "Desktop.tsx",
       "icon": "ewok",
       "category": "system",
-      "formFactors": ["desktop", "tablet"],
+      "formFactors": [
+        "desktop",
+        "tablet"
+      ],
       "orientation": "any",
       "launchMode": "singleInstance",
       "window": {
@@ -63,16 +25,18 @@
       "capabilities": {
         "windows": {
           "overlay": true,
-          "levels": ["normal", "floating", "aboveDock", "desktopIcon", "screenSaver"]
+          "levels": [
+            "normal",
+            "floating",
+            "aboveDock",
+            "desktopIcon",
+            "screenSaver"
+          ]
         },
-        "host": ["ewok.*"]
+        "host": [
+          "ewok.*"
+        ]
       }
-    },
-    {
-      "id": "os.skill.Desktop",
-      "type": "skill",
-      "name": "Desktop Skill",
-      "entry": "skill/SKILL.md"
     }
   ]
 }

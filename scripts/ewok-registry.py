@@ -100,9 +100,76 @@ def _safe_tarball_filename(pkg_name: str, version: str) -> str:
     return f"{base}-{ver}.tgz"
 
 
+SKIP_SUBDIRS = {"node_modules", "assets", "references", "scripts", "res", "__pycache__"}
+
+
+def _collect_fractal_entities_dir(pkg_dir: Path, root_manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Aggregate entities from root `package.json` and nested level-2 fractal sub-entities
+    (`*-service/`, `*-widget/`, `*-skill/`) inside a cluster directory."""
+    entities: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for e in root_manifest.get("entities", []):
+        if isinstance(e, dict) and e.get("id"):
+            entities.append(e)
+            seen_ids.add(str(e["id"]))
+
+    for sub in sorted(pkg_dir.iterdir()):
+        if not sub.is_dir() or sub.name.startswith(".") or sub.name in SKIP_SUBDIRS:
+            continue
+        sub_pj = sub / "package.json"
+        if not sub_pj.is_file():
+            continue
+        try:
+            sub_m = json.loads(sub_pj.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for e in sub_m.get("entities", []):
+            if isinstance(e, dict) and e.get("id") and str(e["id"]) not in seen_ids:
+                ent_copy = dict(e)
+                if ent_copy.get("entry"):
+                    ent_copy["entry"] = f"{sub.name}/{ent_copy['entry']}"
+                entities.append(ent_copy)
+                seen_ids.add(str(e["id"]))
+    return entities
+
+
+def _collect_fractal_entities_tgz(tf: tarfile.TarFile, root_manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Aggregate entities from root `package/package.json` and nested `package/*/package.json` inside a `.tgz`."""
+    entities: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for e in root_manifest.get("entities", []):
+        if isinstance(e, dict) and e.get("id"):
+            entities.append(e)
+            seen_ids.add(str(e["id"]))
+
+    for member in sorted(tf.getmembers(), key=lambda m: m.name):
+        if not member.isfile():
+            continue
+        parts = [p for p in member.name.lstrip("./").split("/") if p]
+        if len(parts) == 3 and parts[0] == "package" and parts[2] == "package.json":
+            sub_name = parts[1]
+            if sub_name.startswith(".") or sub_name in SKIP_SUBDIRS:
+                continue
+            try:
+                f = tf.extractfile(member)
+                if not f:
+                    continue
+                sub_m = json.loads(f.read().decode("utf-8"))
+            except Exception:
+                continue
+            for e in sub_m.get("entities", []):
+                if isinstance(e, dict) and e.get("id") and str(e["id"]) not in seen_ids:
+                    ent_copy = dict(e)
+                    if ent_copy.get("entry"):
+                        ent_copy["entry"] = f"{sub_name}/{ent_copy['entry']}"
+                    entities.append(ent_copy)
+                    seen_ids.add(str(e["id"]))
+    return entities
+
+
 class LocalPackageStore:
     """Scans a local directory (default ~/Documents/ewokos-apps) for unpacked
-    package directories and `.tgz` tarballs with mtime-based tarball caching."""
+    fractal package directories and `.tgz` tarballs with mtime-based tarball caching."""
 
     def __init__(self, repo_dir: Path) -> None:
         self.repo_dir = repo_dir
@@ -132,6 +199,9 @@ class LocalPackageStore:
                 if not isinstance(name, str) or not name:
                     continue
 
+                merged_manifest = dict(manifest)
+                merged_manifest["entities"] = _collect_fractal_entities_dir(entry, manifest)
+
                 fp = _dir_fingerprint(entry)
                 cache_key = str(entry.resolve())
                 cached = self._tgz_cache.get(cache_key)
@@ -147,7 +217,7 @@ class LocalPackageStore:
                 packages[name] = {
                     "name": name,
                     "version": str(version),
-                    "manifest": manifest,
+                    "manifest": merged_manifest,
                     "tgz_bytes": tgz_bytes,
                     "unpacked_size": unpacked_size,
                     "integrity": integrity,
@@ -171,6 +241,8 @@ class LocalPackageStore:
                                 continue
                         if not m or not m.get("name"):
                             continue
+                        merged_m = dict(m)
+                        merged_m["entities"] = _collect_fractal_entities_tgz(tf, m)
                         unpacked_size = sum(ti.size for ti in tf.getmembers() if ti.isfile())
                 except Exception:
                     continue
@@ -180,7 +252,7 @@ class LocalPackageStore:
                 packages[name] = {
                     "name": name,
                     "version": version,
-                    "manifest": m,
+                    "manifest": merged_m,
                     "tgz_bytes": tgz_bytes,
                     "unpacked_size": unpacked_size,
                     "integrity": f"sha256-{sha256_b64}",
@@ -200,6 +272,20 @@ class LocalPackageStore:
         for k, v in pkgs.items():
             if k.lower() == lower or k.split("/")[-1].lower() == lower:
                 return v
+        # Fallback: match unscoped name without fractal type suffix (e.g. `worldclock` -> `@ewok/worldclock-widget`)
+        for suffix in ("-widget", "-service", "-skill"):
+            cand = f"{lower}{suffix}"
+            for k, v in pkgs.items():
+                if k.split("/")[-1].lower() == cand:
+                    return v
+        # Fallback: match by declared entity shortId or entity id
+        for v in pkgs.values():
+            for e in v["manifest"].get("entities", []):
+                if isinstance(e, dict) and (
+                    str(e.get("shortId", "")).lower() == lower
+                    or str(e.get("id", "")).lower() == lower
+                ):
+                    return v
         return None
 
 
@@ -278,6 +364,8 @@ def make_handler(store: LocalPackageStore):
                                     "type": e.get("type", ""),
                                     "name": e.get("name", ""),
                                     "shortId": e.get("shortId", ""),
+                                    "icon": e.get("icon", ""),
+                                    "accent": e.get("accent", ""),
                                     "standalone": bool(e.get("standalone", False)),
                                 }
                                 for e in entities if isinstance(e, dict)

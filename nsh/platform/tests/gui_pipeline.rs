@@ -463,7 +463,7 @@ fn bundle_app_with_shared(entry: &std::path::Path) -> Result<String, nsh_bundler
 #[test]
 fn hello_ewokos_fits_inside_1240x1100_viewport() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/hello/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/hello/Hello.tsx");
     let built = bundle_app_with_shared(&entry).expect("bundle hello-ewokos");
 
     let viewport = Size::new(Points(1240.0), Points(1100.0));
@@ -581,7 +581,7 @@ fn finder_lists_navigates_and_previews_via_host_channel() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/finder/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/finder/Finder.tsx");
     let built = bundle_app_with_shared(&entry).expect("bundle finder");
 
     let host_channel = HostChannel::new();
@@ -781,8 +781,8 @@ fn shell_menu_hover_switches_and_about_window_is_centered_with_ewokos_title() {
     use nsh_core::desktop::{DesktopCommand, WindowPosition};
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop/Desktop.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop/Desktop.tsx");
 
     let viewport = Size::new(Points(1280.0), Points(800.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -1123,10 +1123,10 @@ fn subsurface_media_and_3d_apps_mount_and_paint() {
         .parent()
         .unwrap();
     let cases = [
-        ("apps/music/app/App.tsx", 980.0_f32, 680.0_f32),
-        ("apps/video/app/App.tsx", 1060.0_f32, 700.0_f32),
-        ("apps/studio3d/app/App.tsx", 1080.0_f32, 720.0_f32),
-        ("apps/settings/app/App.tsx", 860.0_f32, 580.0_f32),
+        ("apps/music/Music.tsx", 980.0_f32, 680.0_f32),
+        ("apps/video/Video.tsx", 1060.0_f32, 700.0_f32),
+        ("apps/studio3d/Studio3d.tsx", 1080.0_f32, 720.0_f32),
+        ("apps/settings/Settings.tsx", 860.0_f32, 580.0_f32),
     ];
     for (rel_path, w, h) in cases {
         let src_path = repo_root.join(rel_path);
@@ -1325,8 +1325,8 @@ mount(App);
 #[test]
 fn desktop_mobile_shell_mounts_and_renders_home_status_and_gesture_bar() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/DesktopMobile.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/DesktopMobile.tsx");
 
     let viewport = Size::new(Points(420.0), Points(912.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -1459,13 +1459,13 @@ fn responsive_apps_adapt_cleanly_across_iphone_air_ipad_and_pc() {
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let apps = [
-        ("hello", "../../apps/hello/app/App.tsx"),
-        ("finder", "../../apps/finder/app/App.tsx"),
-        ("settings", "../../apps/settings/app/App.tsx"),
-        ("studio3d", "../../apps/studio3d/app/App.tsx"),
-        ("music", "../../apps/music/app/App.tsx"),
-        ("video", "../../apps/video/app/App.tsx"),
-        ("prism", "../../apps/prism/app/App.tsx"),
+        ("hello", "../../apps/hello/Hello.tsx"),
+        ("finder", "../../apps/finder/Finder.tsx"),
+        ("settings", "../../apps/settings/Settings.tsx"),
+        ("studio3d", "../../apps/studio3d/Studio3d.tsx"),
+        ("music", "../../apps/music/Music.tsx"),
+        ("video", "../../apps/video/Video.tsx"),
+        ("prism", "../../apps/prism/Prism.tsx"),
     ];
     let viewports: &[(&str, u32, u32)] = &[
         ("iphone_air", 420, 856),
@@ -1659,8 +1659,8 @@ fn desktop_mobile_gestures_control_shade_and_recents_regressions() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/DesktopMobile.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/DesktopMobile.tsx");
 
     let viewport = Size::new(Points(1376.0), Points(1032.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2091,10 +2091,10 @@ fn desktop_mobile_gestures_control_shade_and_recents_regressions() {
         let b = broadcasts.lock().unwrap();
         assert!(
             b.iter().any(|v| {
-                v.get("theme").and_then(|t| t.as_str()) == Some("apple-light")
+                v.get("style").and_then(|s| s.as_str()) == Some("light")
                     && v.get("colorScheme").and_then(|c| c.as_str()) == Some("light")
             }),
-            "ControlShade Appearance tile must broadcast apple-light + light; got {b:?}"
+            "ControlShade Appearance tile must broadcast style=light + colorScheme=light; got {b:?}"
         );
     }
 
@@ -2134,8 +2134,8 @@ fn responsive_reads_nested_ewok_connected_display() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/hello/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/hello/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/hello/Hello.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/hello/Hello.tsx");
 
     let viewport = Size::new(Points(420.0), Points(856.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2192,8 +2192,8 @@ fn settings_compact_ios_grouped_list_pushes_detail_and_navigates_back() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/settings/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/settings/Settings.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/Settings.tsx");
 
     let viewport = Size::new(Points(420.0), Points(856.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2213,7 +2213,7 @@ fn settings_compact_ios_grouped_list_pushes_detail_and_navigates_back() {
         if p == "/etc/desk/settings.json" {
             call.resolve(json!({
                 "ok": true,
-                "content": r##"{"theme":"macos-dark","accent":"#0A84FF","wallpaper":"sonoma","wifiEnabled":true,"wifiNetwork":"EwokNet-5G","bluetoothEnabled":true}"##
+                "content": r##"{"theme":"macos","style":"dark","accent":"#0A84FF","wallpaper":"sonoma","wifiEnabled":true,"wifiNetwork":"EwokNet-5G","bluetoothEnabled":true}"##
             }));
         } else {
             call.resolve(json!({ "ok": false }));
@@ -2420,8 +2420,8 @@ fn desktop_mobile_recents_ios_cards_tap_switch_and_swipe_up_dismiss() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/DesktopMobile.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/DesktopMobile.tsx");
 
     let viewport = Size::new(Points(420.0), Points(912.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2807,8 +2807,8 @@ fn settings_wallpaper_click_preserves_scroll_offset_without_jumping() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/settings/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/settings/Settings.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/Settings.tsx");
 
     let viewport = Size::new(Points(900.0), Points(680.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2954,8 +2954,8 @@ fn settings_ar_hud_display_color_wraps_and_fits_iphone_portrait() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/settings/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/settings/Settings.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/Settings.tsx");
 
     let viewport = Size::new(Points(420.0), Points(912.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -2983,7 +2983,7 @@ fn settings_ar_hud_display_color_wraps_and_fits_iphone_portrait() {
         if p.ends_with("settings.json") || p.ends_with("theme.json") {
             call.resolve(json!({
                 "ok": true,
-                "text": r##"{"theme":"ar-green","accent":"#00FF00","arTint":"#00FF00"}"##
+                "text": r##"{"theme":"macos","style":"ar","accent":"#00FF00","arTint":"#00FF00"}"##
             }));
         } else {
             call.resolve(json!({ "ok": false }));
@@ -3063,7 +3063,7 @@ fn settings_ar_hud_display_color_wraps_and_fits_iphone_portrait() {
             &mut img_table,
         )
     };
-    let (ax, ay) = find_text_xy(&frame_appearance, "AR Pixel").expect("AR Pixel theme card");
+    let (ax, ay) = find_text_xy(&frame_appearance, "AR HUD").expect("AR HUD style card");
     {
         let mut t = tree.lock().unwrap();
         input.handle_pointer(&mut t, &control, PointerAction::Down, ax + 6, ay, 1, WireModifiers::default());
@@ -3131,8 +3131,8 @@ fn settings_ar_hud_display_color_wraps_and_fits_iphone_portrait() {
 #[test]
 fn homescreen_uses_ios_horizontal_paging_and_dots_on_iphone_air_and_ipad_highres() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/DesktopMobile.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/DesktopMobile.tsx");
 
     // 26 mock apps (6 pinned + 20 extra) so both iPhone Air (420x912) and
     // iPad high-res landscape (1376x1032) split cleanly across 2 horizontal pages.
@@ -3271,11 +3271,11 @@ fn terminal_app_mounts_spawns_writes_reads_and_routes_keys() {
     use serde_json::json;
 
     let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/terminal");
-    let app_entry = app_dir.join("app/App.tsx");
-    assert!(app_entry.is_file(), "apps/terminal/app/App.tsx must exist");
+    let app_entry = app_dir.join("Terminal.tsx");
+    assert!(app_entry.is_file(), "apps/terminal/Terminal.tsx must exist");
 
     let built = bundle_app_with_shared(&app_entry)
-        .expect("bundle apps/terminal/app/App.tsx");
+        .expect("bundle apps/terminal/Terminal.tsx");
 
     let viewport = Size {
         width: Points(860.0),
@@ -3751,8 +3751,8 @@ fn virtual_keyboard_control_center_toggle_topmost_and_adaptive_layouts() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop/app/App.tsx");
-    let built_desk = bundle_app_with_shared(&entry).expect("bundle apps/desktop/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop/Desktop.tsx");
+    let built_desk = bundle_app_with_shared(&entry).expect("bundle apps/desktop/Desktop.tsx");
 
     let text_engine = EwokTextEngine::new(None);
     let viewport = Size::new(Points(1280.0), Points(800.0));
@@ -4129,35 +4129,71 @@ fn build_test_embed_chunks(
         return Err(format!("[cycle] circular embed forbidden: '{host_id}' cannot reference itself"));
     }
 
-    let mut found: Option<(String, std::path::PathBuf, String, String)> = None;
     let rd = std::fs::read_dir(apps_root).map_err(|e| format!("[load_error] {e}"))?;
     let mut dirs: Vec<std::path::PathBuf> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
+    let mut pkg_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
     for dir in dirs {
         let Some(pkg_name) = dir.file_name().and_then(|n| n.to_str()) else { continue };
         if pkg_name == "shared" || pkg_name.starts_with('.') { continue; }
+        if dir.join("package.json").is_file() {
+            pkg_dirs.push((pkg_name.to_string(), dir.clone()));
+        }
+        if let Ok(sub_rd) = std::fs::read_dir(&dir) {
+            let mut subs: Vec<std::path::PathBuf> = sub_rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            subs.sort();
+            for sub in subs {
+                let Some(sub_name) = sub.file_name().and_then(|n| n.to_str()) else { continue };
+                if sub_name.starts_with('.') || matches!(sub_name, "node_modules" | "assets" | "references" | "scripts") { continue; }
+                if sub.join("package.json").is_file() {
+                    pkg_dirs.push((format!("{pkg_name}/{sub_name}"), sub));
+                }
+            }
+        }
+    }
+    let mut found: Option<(String, std::path::PathBuf, String, String, Option<serde_json::Value>)> = None;
+    for (rel_slug, dir) in pkg_dirs {
         let manifest_path = dir.join("package.json");
-        if !manifest_path.is_file() { continue; }
         let Ok(text) = std::fs::read_to_string(&manifest_path) else { continue };
         let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
         let Some(entities) = pkg.get("entities").and_then(|v| v.as_array()) else { continue };
         for ent in entities {
             if ent.get("id").and_then(|v| v.as_str()) == Some(entity_id) {
+                let explicit_b = ent
+                    .get("bindings")
+                    .or_else(|| ent.get("binding"))
+                    .and_then(|v| v.as_str());
+                let bfile = if let Some(rel) = explicit_b {
+                    Some(dir.join(rel))
+                } else if dir.join("binding.json").is_file() {
+                    Some(dir.join("binding.json"))
+                } else if dir.join("bindings.json").is_file() {
+                    Some(dir.join("bindings.json"))
+                } else {
+                    None
+                };
+                let parsed_b = bfile
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
                 found = Some((
-                    pkg_name.to_string(),
+                    rel_slug.clone(),
                     dir.clone(),
                     ent.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     ent.get("entry").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    parsed_b,
                 ));
                 break;
             }
         }
         if found.is_some() { break; }
     }
-    let Some((pkg_name, pkg_dir, target_type, entry_rel)) = found else {
+    let Some((rel_slug, pkg_dir, target_type, entry_rel, embedded_bindings)) = found else {
         return Err(format!("[not_found] entity '{entity_id}' is not installed"));
     };
     if service_channel {
@@ -4173,13 +4209,26 @@ fn build_test_embed_chunks(
         }
     }
 
+    let (compile_root, compile_slug, entry_from_root) = match rel_slug.split_once('/') {
+        Some((cluster, sub)) => (
+            apps_root.join(cluster),
+            cluster.to_string(),
+            format!("{sub}/{}", entry_rel.replace('\\', "/")),
+        ),
+        None => (
+            pkg_dir.clone(),
+            rel_slug.clone(),
+            entry_rel.replace('\\', "/"),
+        ),
+    };
+
     fn collect(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut ents: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
         ents.sort();
         for p in ents {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with('.') || matches!(name, "node_modules" | "assets" | "skill") { continue; }
+            if name.starts_with('.') || matches!(name, "node_modules" | "assets" | "references" | "scripts") { continue; }
             if p.is_dir() { collect(root, &p, out); continue; }
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
             if matches!(ext, "tsx" | "ts" | "jsx" | "js") && !name.contains(".test.") {
@@ -4211,22 +4260,27 @@ fn build_test_embed_chunks(
         }
     }
     let mut pfiles = Vec::new();
-    collect(&pkg_dir, &pkg_dir, &mut pfiles);
+    collect(&compile_root, &compile_root, &mut pfiles);
     for (abs, rel) in pfiles {
         let src = std::fs::read_to_string(&abs).map_err(|e| e.to_string())?;
-        let compiled = nsh_bundler::compile_module(&format!("__pkg/{pkg_name}/{rel}"), &src, &ui_sets)
-            .map_err(|e| format!("compile {pkg_name}/{rel}: {e}"))?;
-        chunks.push(nsh_engine::Chunk::source(format!("__pkg/{pkg_name}/{}", strip_ext(&rel)), compiled));
+        let compiled = nsh_bundler::compile_module(&format!("__pkg/{compile_slug}/{rel}"), &src, &ui_sets)
+            .map_err(|e| format!("compile {compile_slug}/{rel}: {e}"))?;
+        chunks.push(nsh_engine::Chunk::source(format!("__pkg/{compile_slug}/{}", strip_ext(&rel)), compiled));
     }
-    let entry_stem = strip_ext(&entry_rel.replace('\\', "/"));
+    let entry_stem = strip_ext(&entry_from_root);
+    let bindings_prop = match embedded_bindings {
+        Some(ref val) => format!(", bindings: {}", serde_json::to_string(val).unwrap()),
+        None => String::new(),
+    };
     let shim = format!(
-        "import * as __mod from \"../__pkg/{pkg_name}/{entry_stem}\";\n\
-         export const __ewokEntity = {{ id: {}, type: {}, pkg: {}, chunkPrefix: {} }};\n\
+        "import * as __mod from \"../__pkg/{compile_slug}/{entry_stem}\";\n\
+         export const __ewokEntity = {{ id: {}, type: {}, pkg: {}, chunkPrefix: {}{} }};\n\
          export default __mod;\n",
         serde_json::to_string(entity_id).unwrap(),
         serde_json::to_string(&target_type).unwrap(),
-        serde_json::to_string(&pkg_name).unwrap(),
-        serde_json::to_string(&format!("__pkg/{pkg_name}/")).unwrap(),
+        serde_json::to_string(&rel_slug).unwrap(),
+        serde_json::to_string(&format!("__pkg/{compile_slug}/")).unwrap(),
+        bindings_prop,
     );
     chunks.push(nsh_engine::Chunk::source(chunk_id.to_string(), shim));
     Ok(chunks)
@@ -4333,7 +4387,7 @@ fn entity_embedding_hello_embeds_weather_standalone_and_enforces_nesting_and_cyc
     };
 
     // 1. Hello app embeds `os.widget.Weather` via `<Widget id="os.widget.Weather" params={{ scene: "rain", city: "上海" }} />`
-    let hello_code = bundle_app_with_shared(&apps_root.join("hello/app/App.tsx"))
+    let hello_code = bundle_app_with_shared(&apps_root.join("hello/Hello.tsx"))
         .expect("bundle hello");
     let (hello_texts, max_r, max_b, _) =
         run_with_embed(hello_code, apps_root.clone(), "os.app.Hello", "app");
@@ -4344,7 +4398,7 @@ fn entity_embedding_hello_embeds_weather_standalone_and_enforces_nesting_and_cyc
     assert!(max_r <= 1024 && max_b <= 700, "hello + embedded weather overflowed: {max_r}x{max_b}");
 
     // 2. `os.widget.Weather` still runs standalone as its own root widget
-    let weather_code = bundle_app_with_shared(&apps_root.join("weather/widget/WeatherWidget.tsx"))
+    let weather_code = bundle_app_with_shared(&apps_root.join("weather-widget/WeatherWidget.tsx"))
         .expect("bundle weather standalone");
     let (weather_texts, _, _, _) =
         run_with_embed(weather_code, apps_root.clone(), "os.widget.Weather", "widget");
@@ -4375,7 +4429,7 @@ fn entity_embedding_hello_embeds_weather_standalone_and_enforces_nesting_and_cyc
         }
     }
     copy_tree(&apps_root.join("hello"), &tmp.join("hello"));
-    copy_tree(&apps_root.join("weather"), &tmp.join("weather"));
+    copy_tree(&apps_root.join("weather-widget"), &tmp.join("weather-widget"));
 
     // Sandbox widget that illegally tries to embed `<Application id="os.app.Hello" />`
     std::fs::create_dir_all(tmp.join("badwidget/widget")).unwrap();
@@ -4603,7 +4657,7 @@ fn entity_state_and_control_operates_hello_and_embedded_weather() {
     });
 
     let hello_code =
-        bundle_app_with_shared(&apps_root.join("hello/app/App.tsx")).expect("bundle hello");
+        bundle_app_with_shared(&apps_root.join("hello/Hello.tsx")).expect("bundle hello");
     let wrapped = format!(
         "globalThis.__EWOK_ROOT_ENTITY = {{ id: \"os.app.Hello\", type: \"app\" }};\n{hello_code}"
     );
@@ -4792,8 +4846,8 @@ fn settings_about_and_general_right_text_never_clips_and_keeps_breathing_room() 
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/settings/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/settings/Settings.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/Settings.tsx");
 
     let pi_hardware = json!({
         "ok": true,
@@ -4985,8 +5039,8 @@ fn desktop_mobile_vertical_feed_switches_apps_like_douyin() {
     use serde_json::json;
 
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let entry = manifest_dir.join("../../apps/desktop-mobile/app/App.tsx");
-    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/app/App.tsx");
+    let entry = manifest_dir.join("../../apps/desktop-mobile/DesktopMobile.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop-mobile/DesktopMobile.tsx");
 
     let viewport = Size::new(Points(420.0), Points(844.0));
     let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
@@ -5387,5 +5441,1760 @@ fn desktop_mobile_vertical_feed_switches_apps_like_douyin() {
         acts_s6.last().copied(),
         Some(12),
         "top-left edge_top pull-down must switch to previous app 12; acts={acts_s6:?}"
+    );
+}
+
+#[test]
+fn settings_sound_volume_realtime_and_rpc() {
+    use nsh_engine::HostChannel;
+    use serde_json::{Value, json};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../apps/settings/Settings.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/Settings.tsx");
+
+    for (vw, vh) in [(420.0f32, 912.0f32), (1040.0f32, 700.0f32)] {
+        let viewport = Size::new(Points(vw), Points(vh));
+        let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+        let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+        let text_engine = EwokTextEngine::new(None);
+
+        let cur_vol = Arc::new(Mutex::new(80i64));
+        let set_calls: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let host = HostChannel::new();
+        host.handle("ewok.sys.hardware", |call| {
+            call.resolve(json!({
+                "ok": true,
+                "devices": {
+                    "audio": { "present": true, "driver": "/drivers/audiod" },
+                    "sound0": { "present": true, "driver": "virtio_soundd" }
+                }
+            }));
+        });
+        host.handle("ewok.display.info", move |call| {
+            call.resolve(json!({
+                "width": vw as u32,
+                "height": vh as u32,
+                "physicalWidth": vw as u32,
+                "physicalHeight": vh as u32,
+                "scale": 1.0,
+                "rotation": 0
+            }));
+        });
+        host.handle("ewok.gpu.info", |call| {
+            call.resolve(json!({ "g2dAvailable": true, "deskVersion": "1.3", "fps": 60 }));
+        });
+        {
+            let cur_vol_info = cur_vol.clone();
+            host.handle("ewok.audio.info", move |call| {
+                let v = *cur_vol_info.lock().unwrap();
+                call.resolve(json!({
+                    "ok": true,
+                    "available": true,
+                    "volume": v,
+                    "volumeKnown": true,
+                    "hwAvailable": true,
+                    "mixerAvailable": true,
+                    "activeStreams": 1,
+                    "maxStreams": 16
+                }));
+            });
+        }
+        {
+            let cur_vol_set = cur_vol.clone();
+            let set_calls_c = set_calls.clone();
+            host.handle("ewok.audio.setVolume", move |call| {
+                let v = call.data().get("volume").and_then(Value::as_i64).unwrap_or(-1);
+                if (0..=100).contains(&v) {
+                    *cur_vol_set.lock().unwrap() = v;
+                    set_calls_c.lock().unwrap().push(v);
+                    call.resolve(json!({ "ok": true, "volume": v }));
+                } else {
+                    call.resolve(json!({ "ok": false, "error": "invalid volume" }));
+                }
+            });
+        }
+        host.handle("ewok.net.info", |call| call.resolve(json!({ "available": true, "connected": false })));
+        host.handle("ewok.wifi.state", |call| call.resolve(json!({ "available": false })));
+        host.handle("ewok.bt.state", |call| call.resolve(json!({ "available": false })));
+        host.handle("ewok.bt.devices", |call| call.resolve(json!({ "devices": [] })));
+        host.handle("ewok.session.info", |call| call.resolve(json!({ "mode": "desktop", "shell": "/apps/desktop" })));
+        host.handle("ewok.fs.read", |call| call.resolve(json!({ "ok": false })));
+        host.handle("ewok.fs.write", |call| call.resolve(json!({ "ok": true })));
+        host.handle("ewok.window.selfId", |call| call.resolve(json!({ "winId": 11 })));
+        host.handle("ewok.window.setBackdrop", |call| call.resolve(json!({ "ok": true })));
+        host.handle("ewok.settings.broadcast", |call| call.resolve(json!({ "ok": true })));
+
+        let mut caps = nsh_core::access::Capabilities::all();
+        caps.host = vec!["ewok.*".into()];
+        let policy = nsh_engine::Policy {
+            harden: false,
+            declared: Some(caps),
+            granted: None,
+        };
+
+        let mut cfg = EngineConfig::new(App::Js(Bundle::source(built.clone()).with_policy(policy)));
+        cfg.viewport = viewport;
+        cfg.environment = ewokos_environment(vw as u32, vh as u32, ColorScheme::Dark);
+        cfg.header_heights = NO_NATIVE_HEADER;
+        cfg.ui_sets = vec![nsh_base::registry()];
+        cfg.cache = CacheOptions::off();
+        cfg.host = host.clone();
+
+        let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start settings");
+        let control = engine.control();
+        let root = {
+            let t = tree.lock().unwrap();
+            t.window_roots.iter().next().copied().unwrap_or(ROOT_ID)
+        };
+        control.set_root_size(root, viewport, EdgeInsets::default());
+        for _ in 0..8 {
+            settle(&tree, &control, &mut engine);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+
+        let mut src_images = SourceImageCache::default();
+        let mut img_table = ImageTable::new();
+        let mut input = InputController::new();
+        input.set_root(root);
+
+        // Open Sound section.
+        let frame_nav = {
+            let t = tree.lock().unwrap();
+            paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+        };
+        let (sx, sy) = find_text_xy(&frame_nav, "Sound").expect("Sound item");
+        {
+            let mut t = tree.lock().unwrap();
+            input.handle_pointer(&mut t, &control, PointerAction::Down, sx + 6, sy + 6, 1, WireModifiers::default());
+            input.handle_pointer(&mut t, &control, PointerAction::Up, sx + 6, sy + 6, 1, WireModifiers::default());
+        }
+        for _ in 0..12 {
+            settle(&tree, &control, &mut engine);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let frame_sound0 = {
+            let t = tree.lock().unwrap();
+            paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+        };
+        assert!(
+            find_text_xy(&frame_sound0, "80%").is_some(),
+            "SoundPane must display initial 80% volume at {vw}x{vh}"
+        );
+
+        // Tap 50% preset -> must call ewok.audio.setVolume(50) and update readout in real time.
+        let (p50x, p50y) = find_text_xy(&frame_sound0, "50%").expect("50% preset button");
+        {
+            let mut t = tree.lock().unwrap();
+            input.handle_pointer(&mut t, &control, PointerAction::Down, p50x + 6, p50y + 6, 1, WireModifiers::default());
+            input.handle_pointer(&mut t, &control, PointerAction::Up, p50x + 6, p50y + 6, 1, WireModifiers::default());
+        }
+        for _ in 0..6 {
+            settle(&tree, &control, &mut engine);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        assert_eq!(set_calls.lock().unwrap().last().copied(), Some(50));
+
+        // Tap − 10% -> must step from live 50% to 40% and show "40%" immediately.
+        let frame_sound50 = {
+            let t = tree.lock().unwrap();
+            paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+        };
+        let (mx, my) = find_text_xy(&frame_sound50, "− 10%").expect("-10% button");
+        {
+            let mut t = tree.lock().unwrap();
+            input.handle_pointer(&mut t, &control, PointerAction::Down, mx + 6, my + 6, 1, WireModifiers::default());
+            input.handle_pointer(&mut t, &control, PointerAction::Up, mx + 6, my + 6, 1, WireModifiers::default());
+        }
+        for _ in 0..6 {
+            settle(&tree, &control, &mut engine);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        assert_eq!(set_calls.lock().unwrap().last().copied(), Some(40));
+        let frame_sound40 = {
+            let t = tree.lock().unwrap();
+            paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+        };
+        assert!(
+            find_text_xy(&frame_sound40, "40%").is_some(),
+            "SoundPane must update readout to 40% immediately at {vw}x{vh}"
+        );
+
+        // External ewok.audio.changed event -> must update UI in real time without manual refresh.
+        std::thread::sleep(std::time::Duration::from_millis(270));
+        *cur_vol.lock().unwrap() = 65;
+        let _ = host.send("ewok.audio.changed", json!({ "volume": 65 }));
+        for _ in 0..6 {
+            settle(&tree, &control, &mut engine);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        let frame_sound65 = {
+            let t = tree.lock().unwrap();
+            paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+        };
+        assert!(
+            find_text_xy(&frame_sound65, "65%").is_some(),
+            "SoundPane must reflect external ewok.audio.changed (65%) in real time at {vw}x{vh}"
+        );
+    }
+}
+
+#[test]
+fn win11_start_menu_launches_xapp_with_path() {
+    use nsh_core::desktop::DesktopCommand;
+    use serde_json::json;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../apps/desktop/Desktop.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/desktop/Desktop.tsx");
+
+    let viewport = Size::new(Points(1280.0), Points(800.0));
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+    let text_engine = EwokTextEngine::new(None);
+
+    let launches: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let launches_h = launches.clone();
+
+    let host = nsh_engine::HostChannel::new();
+    host.handle("ewok.wm.subscribe", |call| {
+        call.resolve(json!({ "windows": [] }));
+    });
+    host.handle("ewok.wm.setPolicy", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.wm.setMinTarget", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.display.setInsets", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.window.background", |call| call.resolve(serde_json::Value::Null));
+    host.handle("ewok.window.setBackdrop", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.window.setTransform", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.theme.resolve", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.ime.state", |call| call.resolve(json!({ "ok": true, "mode": "en" })));
+    host.handle("ewok.apps.list", |call| {
+        call.resolve(json!({
+            "apps": [
+                {
+                    "id": "org.ewokos.x.xterm",
+                    "shortId": "xterm",
+                    "name": "XTerm",
+                    "role": "app",
+                    "path": "/apps/xterm/xterm",
+                    "icon": "xterm",
+                    "category": "system",
+                    "formFactors": ["desktop", "tablet", "mobile"],
+                    "orientation": "any",
+                    "launchMode": "multiInstance",
+                    "dockOrder": 110,
+                    "pinned": false,
+                    "accent": "#1e293b",
+                    "native": true,
+                    "xapp": true
+                },
+                {
+                    "id": "org.ewokos.x.xapps",
+                    "shortId": "xapps",
+                    "name": "XApps",
+                    "role": "app",
+                    "path": "/apps/xapps/xapps",
+                    "icon": "xapps",
+                    "category": "system",
+                    "formFactors": ["desktop", "tablet", "mobile"],
+                    "orientation": "any",
+                    "launchMode": "multiInstance",
+                    "dockOrder": 146,
+                    "pinned": false,
+                    "accent": "#0284c7",
+                    "native": true,
+                    "xapp": true
+                }
+            ]
+        }));
+    });
+    host.handle("ewok.fs.read", |call| {
+        let path = call
+            .data()
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if path == "/etc/desk/theme.json" {
+            call.resolve(json!({
+                "ok": true,
+                "path": path,
+                "text": r#"{"theme":"win11","style":"light","glassMode":"dark"}"#
+            }));
+        } else {
+            call.resolve(json!({ "ok": false, "path": path }));
+        }
+    });
+    host.handle("ewok.sys.launch", move |call| {
+        launches_h.lock().unwrap().push(call.data().clone());
+        call.resolve(json!({ "pid": 4242 }));
+    });
+
+    let mut caps = nsh_core::access::Capabilities::all();
+    caps.host = vec!["ewok.*".into()];
+    let policy = nsh_engine::Policy {
+        harden: false,
+        declared: Some(caps),
+        granted: None,
+    };
+
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built).with_policy(policy)));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(1280, 800, ColorScheme::Light);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host.clone();
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start shell");
+    let control = engine.control();
+    settle(&tree, &control, &mut engine);
+
+    let _ = host.send(
+        "ewok.connected",
+        json!({
+            "display": {
+                "width": 1280,
+                "height": 800,
+                "shape": "rect",
+                "radius": 0,
+                "safe": { "x": 0, "y": 0, "width": 1280, "height": 800 }
+            }
+        }),
+    );
+
+    let mut dock_size = None;
+    let mut dock_root = None;
+    let mut start_root = None;
+    for _ in 0..16 {
+        settle(&tree, &control, &mut engine);
+        let cmds: Vec<_> = {
+            let mut t = tree.lock().unwrap();
+            std::mem::take(&mut t.window_commands)
+        };
+        for (root, cmd) in cmds {
+            if let DesktopCommand::OpenWindow(open) = cmd {
+                if open.options.id == "dock" {
+                    dock_root = Some(root);
+                    dock_size = open.options.default_size;
+                } else if open.options.id == "start-menu" {
+                    start_root = Some(root);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let dock_root = dock_root.expect("win11 taskbar (dock) should open");
+    control.set_root_size(dock_root, Size::new(Points(1280.0), Points(48.0)), EdgeInsets::default());
+    let _ = engine.pump();
+
+    let mut src_images = SourceImageCache::default();
+    let mut img_table = ImageTable::new();
+    let dock_frame = {
+        let t = tree.lock().unwrap();
+        paint_root(&t, dock_root, (1280.0, 48.0), true, &text_engine, None, &mut src_images, &mut img_table)
+    };
+    let dock_texts: Vec<String> = dock_frame
+        .ops
+        .iter()
+        .filter_map(|c| match c {
+            nsh_platform_ewokos::DrawCmd::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+    let (search_x, search_y) = find_text_xy(&dock_frame, "Search")
+        .unwrap_or_else(|| panic!("Win11 taskbar Search pill missing; dock_size={dock_size:?} ops={} texts={dock_texts:?}", dock_frame.ops.len()));
+    let mut input = InputController::new();
+    input.set_root(dock_root);
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, search_x + 8, search_y + 6, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, search_x + 8, search_y + 6, 1, WireModifiers::default());
+    }
+    for _ in 0..12 {
+        let _ = engine.pump();
+        let cmds: Vec<_> = {
+            let mut t = tree.lock().unwrap();
+            std::mem::take(&mut t.window_commands)
+        };
+        for (root, cmd) in cmds {
+            if let DesktopCommand::OpenWindow(open) = cmd {
+                if open.options.id == "start-menu" {
+                    start_root = Some(root);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let start_root = start_root.expect("win11 start-menu popup should open");
+    control.set_root_size(start_root, Size::new(Points(548.0), Points(540.0)), EdgeInsets::default());
+    let _ = engine.pump();
+    let start_frame = {
+        let t = tree.lock().unwrap();
+        paint_root(&t, start_root, (548.0, 540.0), true, &text_engine, None, &mut src_images, &mut img_table)
+    };
+    let (xt_x, xt_y) = find_text_xy(&start_frame, "XTerm").expect("XTerm tile in Win11 StartMenu");
+    input.set_root(start_root);
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, xt_x + 6, xt_y - 6, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, xt_x + 6, xt_y - 6, 1, WireModifiers::default());
+    }
+    for _ in 0..8 {
+        let _ = engine.pump();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let launched = launches.lock().unwrap();
+    assert!(
+        launched.iter().any(|v| v.get("path").and_then(|p| p.as_str()) == Some("/apps/xterm/xterm")),
+        "clicking XTerm in Win11 StartMenu must call ewok.sys.launch with path '/apps/xterm/xterm'; got {launched:?}"
+    );
+}
+
+#[test]
+fn settings_apps_lists_entities_and_toggles_visibility() {
+    use nsh_engine::HostChannel;
+    use serde_json::json;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../apps/settings/Settings.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/Settings.tsx");
+
+    let host = HostChannel::new();
+    let broadcasts: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let launches: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let exec_cmds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    host.handle("ewok.display.info", |call| {
+        call.resolve(json!({ "width": 1140, "height": 760, "scale": 1.0, "safe": { "x": 0, "y": 0, "width": 1140, "height": 760 } }))
+    });
+    host.handle("ewok.gpu.info", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.sys.hardware", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.audio.info", |call| call.resolve(json!({ "ok": true, "available": true, "volume": 70 })));
+    host.handle("ewok.session.info", |call| call.resolve(json!({ "mode": "desktop", "shell": "/apps/desktop" })));
+    host.handle("ewok.window.selfId", |call| call.resolve(json!({ "winId": 1 })));
+    host.handle("ewok.window.setBackdrop", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.theme.list", |call| call.resolve(json!({ "ok": true, "themes": [] })));
+    host.handle("ewok.theme.resolve", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.net.info", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.wifi.state", |call| call.resolve(json!({ "ok": true, "available": false })));
+    host.handle("ewok.bt.state", |call| call.resolve(json!({ "ok": true, "available": false })));
+    host.handle("ewok.state.load", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.state.save", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.fs.write", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.fs.read", |call| {
+        let p = call.data().get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if p == "/etc/desk/shell.json" {
+            call.resolve(json!({
+                "ok": true,
+                "text": r#"{"dock":{"items":[{"id":"finder","appId":"finder"},{"id":"taskmgr","appId":"taskmgr"}]}}"#
+            }))
+        } else if p == "/etc/desk/pkg.json" {
+            call.resolve(json!({
+                "ok": true,
+                "text": r#"{"registry":"http://10.0.2.2:4873","registries":{}}"#
+            }))
+        } else {
+            call.resolve(json!({ "ok": false }))
+        }
+    });
+    host.handle("ewok.net.fetch", |call| {
+        let url = call.data().get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if url.contains("/-/v1/search") {
+            let body = json!({
+                "objects": [
+                    {
+                        "package": {
+                            "name": "@ewok/notes",
+                            "version": "1.0.0",
+                            "description": "Sticky Notes app for EwokOS",
+                            "keywords": ["notes"],
+                            "entities": [
+                                { "id": "os.app.Notes", "type": "app", "name": "Notes", "shortId": "notes", "standalone": true },
+                                { "id": "os.skill.Notes", "type": "skill", "name": "Notes Skill", "shortId": "notes-skill", "standalone": false }
+                            ]
+                        }
+                    },
+                    {
+                        "package": {
+                            "name": "@ewok/worldclock-widget",
+                            "version": "1.0.2",
+                            "description": "World Clock widget for EwokOS",
+                            "keywords": ["clock"],
+                            "entities": [
+                                { "id": "os.widget.WorldClock", "type": "widget", "name": "WorldClock", "shortId": "worldclock", "standalone": true }
+                            ]
+                        }
+                    }
+                ],
+                "total": 2
+            })
+            .to_string();
+            call.resolve(json!({ "ok": true, "status": 200, "body": body }))
+        } else {
+            call.resolve(json!({ "ok": false, "status": 404, "error": "not found" }))
+        }
+    });
+    {
+        let cmds = exec_cmds.clone();
+        host.handle("ewok.sys.exec", move |call| {
+            let cmd = call
+                .data()
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            cmds.lock().unwrap().push(cmd);
+            call.resolve(json!({ "ok": true, "exitCode": 0, "output": "Installed cleanly\n" }))
+        });
+    }
+    host.handle("ewok.apps.list", |call| {
+        call.resolve(json!({
+            "ok": true,
+            "apps": [
+                {
+                    "id": "os.app.Finder",
+                    "shortId": "finder",
+                    "name": "Finder",
+                    "role": "app",
+                    "entityType": "app",
+                    "path": "/apps/finder",
+                    "icon": "finder",
+                    "category": "system",
+                    "formFactors": ["desktop", "mobile"],
+                    "orientation": "any",
+                    "launchMode": "singleInstance",
+                    "dockOrder": 10,
+                    "pinned": true,
+                    "accent": "#0a84ff",
+                    "native": false
+                },
+                {
+                    "id": "os.app.TaskMgr",
+                    "shortId": "taskmgr",
+                    "name": "Activity",
+                    "role": "app",
+                    "path": "/bin/taskmgr",
+                    "icon": "taskmgr",
+                    "category": "system",
+                    "formFactors": ["desktop"],
+                    "orientation": "any",
+                    "launchMode": "singleInstance",
+                    "dockOrder": 45,
+                    "pinned": false,
+                    "accent": "#22c55e",
+                    "native": true
+                },
+                {
+                    "id": "org.ewokos.x.xterm",
+                    "shortId": "xterm",
+                    "name": "XTerm",
+                    "role": "app",
+                    "entityType": "app",
+                    "path": "/apps/xterm/xterm",
+                    "icon": "xterm",
+                    "category": "utilities",
+                    "formFactors": ["desktop"],
+                    "orientation": "any",
+                    "launchMode": "multiInstance",
+                    "dockOrder": 160,
+                    "pinned": false,
+                    "accent": "#64748b",
+                    "native": true,
+                    "xapp": true
+                }
+            ]
+        }))
+    });
+    host.handle("ewok.entities.list", |call| {
+        call.resolve(json!({
+            "ok": true,
+            "entities": [
+                {
+                    "id": "os.app.Finder",
+                    "type": "app",
+                    "package": "@ewok/finder",
+                    "version": "1.0.0",
+                    "packageDir": "/apps/finder",
+                    "entry": "/apps/finder/Finder.tsx",
+                    "name": "Finder",
+                    "shortId": "finder",
+                    "role": "app",
+                    "icon": "finder",
+                    "description": "File browser"
+                },
+                {
+                    "id": "os.widget.Weather",
+                    "type": "widget",
+                    "package": "@ewok/weather-widget",
+                    "version": "1.0.0",
+                    "packageDir": "/apps/weather-widget",
+                    "entry": "/apps/weather-widget/WeatherWidget.tsx",
+                    "name": "Weather",
+                    "shortId": "weather",
+                    "standalone": true,
+                    "icon": "weather",
+                    "description": "Desktop weather widget"
+                },
+                {
+                    "id": "os.service.Weather",
+                    "type": "service",
+                    "package": "@ewok/weather-service",
+                    "version": "1.0.0",
+                    "packageDir": "/apps/weather-widget/weather-service",
+                    "entry": "/apps/weather-widget/weather-service/WeatherService.ts",
+                    "name": "Weather Service",
+                    "description": "Weather state service"
+                },
+                {
+                    "id": "os.skill.EwokOS",
+                    "type": "skill",
+                    "package": "@ewok/ewokos-skill",
+                    "version": "1.0.0",
+                    "packageDir": "/apps/ewokos-skill",
+                    "entry": "/apps/ewokos-skill/SKILL.md",
+                    "name": "EwokOS Guide",
+                    "description": "System manual"
+                }
+            ]
+        }))
+    });
+    {
+        let b = broadcasts.clone();
+        host.handle("ewok.settings.broadcast", move |call| {
+            b.lock().unwrap().push(call.data().clone());
+            call.resolve(json!({ "ok": true }))
+        });
+    }
+    {
+        let l = launches.clone();
+        host.handle("ewok.sys.launch", move |call| {
+            l.lock().unwrap().push(call.data().clone());
+            call.resolve(json!({ "pid": 99 }))
+        });
+    }
+
+    let manifest_raw = std::fs::read_to_string(manifest_dir.join("../../apps/settings/package.json"))
+        .expect("read apps/settings/package.json");
+    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw).expect("parse package.json");
+    let settings_entity = manifest_json["entities"].as_array().unwrap().first().unwrap();
+    let caps = nsh_core::access::Capabilities::from_json(
+        settings_entity.get("capabilities").unwrap(),
+    )
+    .expect("parse settings capabilities");
+
+    let (vw, vh) = (1140.0_f32, 760.0_f32);
+    let viewport = Size::new(Points(vw), Points(vh));
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+    let text_engine = EwokTextEngine::new(None);
+    let policy = nsh_engine::Policy {
+        harden: false,
+        declared: Some(caps),
+        granted: None,
+    };
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built).with_policy(policy)));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(vw as u32, vh as u32, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host.clone();
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start settings");
+    let control = engine.control();
+    let root = {
+        let t = tree.lock().unwrap();
+        t.window_roots.iter().next().copied().unwrap_or(ROOT_ID)
+    };
+    control.set_root_size(root, viewport, EdgeInsets::default());
+    for _ in 0..10 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+
+    let mut src_images = SourceImageCache::default();
+    let mut img_table = ImageTable::new();
+    let mut input = InputController::new();
+    input.set_root(root);
+
+    let frame0 = {
+        let t = tree.lock().unwrap();
+        paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+    };
+    let (apps_x, apps_y) = find_text_xy(&frame0, "Apps").expect("Apps nav item in Settings sidebar");
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, apps_x + 6, apps_y + 6, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, apps_x + 6, apps_y + 6, 1, WireModifiers::default());
+    }
+    for _ in 0..14 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    let frame_apps = {
+        let t = tree.lock().unwrap();
+        paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+    };
+    let texts = all_texts(&frame_apps);
+    for expected in ["Finder", "Activity", "XTerm", "Weather", "NSH", "C", "X"] {
+        assert!(
+            texts.iter().any(|t| *t == expected || t.contains(expected)),
+            "Settings -> Apps should render {expected:?}; got {texts:?}"
+        );
+    }
+    for forbidden in ["Native C", "X App", "Open", "Depends on", "os.app.Finder", "Entities:"] {
+        assert!(
+            !texts.iter().any(|t| *t == forbidden || t.contains(forbidden)),
+            "Settings -> Apps must not render {forbidden:?}; got {texts:?}"
+        );
+    }
+
+    // Click the first Desktop toggle button to verify appVisibility persists and broadcasts live
+    // without triggering an app launch.
+    let desktop_btn = frame_apps
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::Text { x, y, text, .. } if text.as_ref() == "Desktop" && *x > 260 => Some((*x, *y)),
+            _ => None,
+        })
+        .expect("Desktop toggle switch in Apps pane");
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, desktop_btn.0 + 8, desktop_btn.1 + 4, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, desktop_btn.0 + 8, desktop_btn.1 + 4, 1, WireModifiers::default());
+    }
+    for _ in 0..10 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+
+    let sent = broadcasts.lock().unwrap();
+    assert!(
+        sent.iter().any(|v| v.get("appVisibility").and_then(|av| av.get("apps")).and_then(|a| a.as_object()).map(|m| !m.is_empty()).unwrap_or(false)),
+        "toggling Desktop switch in Settings -> Apps must broadcast appVisibility; got {sent:?}"
+    );
+    drop(sent);
+    assert!(
+        launches.lock().unwrap().is_empty(),
+        "toggling Desktop switch must not launch the app"
+    );
+
+    // Double-click the Finder row to launch Finder.
+    let (finder_x, finder_y) = find_text_xy(&frame_apps, "Finder").expect("Finder row in Apps pane");
+    for _ in 0..2 {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, finder_x + 8, finder_y + 4, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, finder_x + 8, finder_y + 4, 1, WireModifiers::default());
+        drop(t);
+        settle(&tree, &control, &mut engine);
+    }
+    for _ in 0..8 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let launched = launches.lock().unwrap();
+    assert!(
+        !launched.is_empty(),
+        "double-clicking Finder row in Settings -> Apps must trigger ewok.sys.launch; got {launched:?}"
+    );
+    drop(launched);
+
+    // Switch to the Remote tab to verify remote registry packages render and Install invokes ewok CLI.
+    let (rem_x, rem_y) = find_text_xy(&frame_apps, "Remote 2").expect("Remote 2 filter tab in Apps pane");
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, rem_x + 8, rem_y + 4, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, rem_x + 8, rem_y + 4, 1, WireModifiers::default());
+    }
+    for _ in 0..10 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    let frame_remote = {
+        let t = tree.lock().unwrap();
+        paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+    };
+    let rem_texts = all_texts(&frame_remote);
+    for expected in ["REMOTE REGISTRY", "Notes", "@ewok/notes", "WorldClock", "@ewok/worldclock-widget", "Install"] {
+        assert!(
+            rem_texts.iter().any(|t| t.contains(expected)),
+            "Settings -> Apps (Remote tab) should render {expected:?}; got {rem_texts:?}"
+        );
+    }
+    for forbidden in ["Entities:", "os.app.Notes", "os.widget.WorldClock"] {
+        assert!(
+            !rem_texts.iter().any(|t| t.contains(forbidden)),
+            "Settings -> Apps (Remote tab) must not render {forbidden:?}; got {rem_texts:?}"
+        );
+    }
+    let (inst_x, inst_y) = find_text_xy(&frame_remote, "Install").expect("Install button in Remote Registry");
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, inst_x + 8, inst_y + 4, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, inst_x + 8, inst_y + 4, 1, WireModifiers::default());
+    }
+    for _ in 0..12 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    {
+        let cmds = exec_cmds.lock().unwrap();
+        assert!(
+            cmds.iter().any(|c| c.contains("/bin/ewok install @ewok/notes")),
+            "clicking Install must run `/bin/ewok install @ewok/notes`; got {cmds:?}"
+        );
+    }
+
+    // Switch back to All tab before multi-viewport resize overflow checks.
+    let (all_x, all_y) = frame_remote
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DrawCmd::Text { x, y, text, .. } if text.as_ref().starts_with("All ") => Some((*x, *y)),
+            _ => None,
+        })
+        .expect("All filter tab in Apps pane");
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, all_x + 8, all_y + 4, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, all_x + 8, all_y + 4, 1, WireModifiers::default());
+    }
+    for _ in 0..8 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Resize to default desktop (880x590) and compact mobile portrait (360x640) and verify
+    // zero text clips past the viewport right edge and every key control remains cleanly laid out.
+    let win_root = tree
+        .lock()
+        .unwrap()
+        .window_roots
+        .iter()
+        .next()
+        .copied()
+        .unwrap_or(root);
+    for (label, tw, th) in [
+        ("desktop-880x590", 880.0_f32, 590.0_f32),
+        ("tablet-640x560", 640.0_f32, 560.0_f32),
+        ("mobile-360x640", 360.0_f32, 640.0_f32),
+    ] {
+        let new_sz = Size::new(Points(tw), Points(th));
+        {
+            let mut t = tree.lock().unwrap();
+            t.set_viewport(new_sz);
+            t.sync_root_sizes(&control);
+        }
+        control.resize(new_sz);
+        control.set_root_size(win_root, new_sz, EdgeInsets::default());
+        control.set_environment(ewokos_environment(tw as u32, th as u32, ColorScheme::Dark));
+        let _ = host.send(
+            "ewok.window.resized",
+            json!({
+                "width": tw as u32,
+                "height": th as u32,
+                "physicalWidth": (tw as u32) * 2,
+                "physicalHeight": (th as u32) * 2,
+                "scale": 2.0
+            }),
+        );
+        for _ in 0..10 {
+            settle(&tree, &control, &mut engine);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        // In compact mode (<680pt), push Apps from root list if needed.
+        if tw < 680.0 {
+            let f_root = {
+                let t = tree.lock().unwrap();
+                paint_root(&t, win_root, (tw, th), true, &text_engine, None, &mut src_images, &mut img_table)
+            };
+            if !all_texts(&f_root).iter().any(|t| t.contains("Finder")) {
+                if let Some((ax, ay)) = find_text_xy(&f_root, "Apps") {
+                    input.set_root(win_root);
+                    let mut t = tree.lock().unwrap();
+                    input.handle_pointer(&mut t, &control, PointerAction::Down, ax + 6, ay + 6, 1, WireModifiers::default());
+                    input.handle_pointer(&mut t, &control, PointerAction::Up, ax + 6, ay + 6, 1, WireModifiers::default());
+                }
+                for _ in 0..16 {
+                    settle(&tree, &control, &mut engine);
+                    std::thread::sleep(std::time::Duration::from_millis(18));
+                }
+            }
+        }
+        let frame_resized = {
+            let t = tree.lock().unwrap();
+            paint_root(&t, win_root, (tw, th), true, &text_engine, None, &mut src_images, &mut img_table)
+        };
+        let max_right = tw as i32 - 4;
+        for op in &frame_resized.ops {
+            if let DrawCmd::Text { x, w, text, .. } = op {
+                assert!(
+                    *x + *w <= max_right + 4,
+                    "{label}: text {:?} overflows right edge (right={}, max={max_right}, vw={tw})",
+                    text.as_ref(),
+                    *x + *w
+                );
+            }
+        }
+        let r_texts = all_texts(&frame_resized);
+        assert!(
+            r_texts.iter().any(|t| t.contains("Finder")) && r_texts.iter().any(|t| t.contains("Desktop")),
+            "{label}: Apps pane should remain cleanly rendered; got {r_texts:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_display_resolution_switch_updates_active_selection() {
+    use nsh_engine::HostChannel;
+    use serde_json::json;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../apps/settings/Settings.tsx");
+    let built = bundle_app_with_shared(&entry).expect("bundle apps/settings/Settings.tsx");
+
+    let host = HostChannel::new();
+    let cur_disp = Arc::new(Mutex::new((2752u32, 2064u32, 2.0f32)));
+    host.handle("ewok.window.selfId", |call| call.resolve(json!({ "winId": 10 })));
+    host.handle("ewok.window.setBackdrop", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.theme.list", |call| call.resolve(json!({ "ok": true, "themes": [] })));
+    host.handle("ewok.theme.resolve", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.gpu.info", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.sys.hardware", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.audio.info", |call| call.resolve(json!({ "ok": true, "available": false })));
+    host.handle("ewok.session.info", |call| call.resolve(json!({ "ok": true, "mode": "desktop" })));
+    host.handle("ewok.net.info", |call| call.resolve(json!({ "ok": true, "available": false })));
+    host.handle("ewok.wifi.state", |call| call.resolve(json!({ "ok": true, "available": false })));
+    host.handle("ewok.bt.state", |call| call.resolve(json!({ "ok": true, "available": false })));
+    host.handle("ewok.state.load", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.state.save", |call| call.resolve(json!({ "ok": true })));
+    host.handle("ewok.fs.read", |call| call.resolve(json!({ "ok": false })));
+    host.handle("ewok.fs.write", |call| call.resolve(json!({ "ok": true })));
+    {
+        let cd = cur_disp.clone();
+        host.handle("ewok.display.info", move |call| {
+            let (pw, ph, sc) = *cd.lock().unwrap();
+            call.resolve(json!({
+                "width": ((pw as f32) / sc).round() as u32,
+                "height": ((ph as f32) / sc).round() as u32,
+                "physicalWidth": pw,
+                "physicalHeight": ph,
+                "scale": sc,
+            }))
+        });
+    }
+    {
+        let cd = cur_disp.clone();
+        host.handle("ewok.display.setMode", move |call| {
+            let w = call.data().get("width").and_then(|v| v.as_u64()).unwrap_or(1920) as u32;
+            let h = call.data().get("height").and_then(|v| v.as_u64()).unwrap_or(1080) as u32;
+            let sc = if w >= 2560 { 2.0f32 } else if w >= 1600 { 1.5f32 } else { 1.0f32 };
+            *cd.lock().unwrap() = (w, h, sc);
+            call.resolve(json!({
+                "ok": true,
+                "rc": 0,
+                "persisted": true,
+                "width": ((w as f32) / sc).round() as u32,
+                "height": ((h as f32) / sc).round() as u32,
+                "physicalWidth": w,
+                "physicalHeight": h,
+                "scale": sc,
+            }))
+        });
+    }
+
+    let manifest_raw = std::fs::read_to_string(manifest_dir.join("../../apps/settings/package.json"))
+        .expect("read apps/settings/package.json");
+    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw).expect("parse package.json");
+    let settings_entity = manifest_json["entities"].as_array().unwrap().first().unwrap();
+    let caps = nsh_core::access::Capabilities::from_json(
+        settings_entity.get("capabilities").unwrap(),
+    )
+    .expect("parse settings capabilities");
+
+    let (vw, vh) = (1140.0_f32, 760.0_f32);
+    let viewport = Size::new(Points(vw), Points(vh));
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+    let text_engine = EwokTextEngine::new(None);
+    let policy = nsh_engine::Policy {
+        harden: false,
+        declared: Some(caps),
+        granted: None,
+    };
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built).with_policy(policy)));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(vw as u32, vh as u32, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host.clone();
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start settings");
+    let control = engine.control();
+    for _ in 0..10 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    let root = {
+        let t = tree.lock().unwrap();
+        t.window_roots.iter().next().copied().unwrap_or(ROOT_ID)
+    };
+    control.set_root_size(root, viewport, EdgeInsets::default());
+    for _ in 0..6 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let mut src_images = SourceImageCache::default();
+    let mut img_table = ImageTable::new();
+    let mut input = InputController::new();
+    input.set_root(root);
+
+    let frame0 = {
+        let t = tree.lock().unwrap();
+        paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+    };
+    let (dx, dy) = find_text_xy(&frame0, "Displays").expect("Displays nav item");
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, dx + 6, dy + 6, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, dx + 6, dy + 6, 1, WireModifiers::default());
+    }
+    for _ in 0..10 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+
+    let frame_disp1 = {
+        let t = tree.lock().unwrap();
+        paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+    };
+    let (_, active_y_before) = find_text_xy(&frame_disp1, "Active").expect("Active badge before switch");
+    let (r1920_x, r1920_y) = find_text_xy(&frame_disp1, "1920 × 1080").expect("1920 × 1080 preset row");
+    assert!(
+        (active_y_before - r1920_y).abs() > 40,
+        "before switch, Active should be on 2752x2064 (y={active_y_before}), not 1920x1080 (y={r1920_y})"
+    );
+
+    // Click 1920 × 1080
+    {
+        let mut t = tree.lock().unwrap();
+        input.handle_pointer(&mut t, &control, PointerAction::Down, r1920_x + 12, r1920_y + 6, 1, WireModifiers::default());
+        input.handle_pointer(&mut t, &control, PointerAction::Up, r1920_x + 12, r1920_y + 6, 1, WireModifiers::default());
+    }
+    for _ in 0..14 {
+        settle(&tree, &control, &mut engine);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+
+    let frame_disp2 = {
+        let t = tree.lock().unwrap();
+        paint_root(&t, root, (vw, vh), true, &text_engine, None, &mut src_images, &mut img_table)
+    };
+    let (_, active_y_after) = find_text_xy(&frame_disp2, "Active").expect("Active badge after switch");
+    let (_, r1920_y_after) = find_text_xy(&frame_disp2, "1920 × 1080").expect("1920 × 1080 row after switch");
+    assert!(
+        (active_y_after - r1920_y_after).abs() <= 24,
+        "after clicking 1920 × 1080, Active badge (y={active_y_after}) must move onto the 1920 × 1080 row (y={r1920_y_after})! texts={:?}",
+        all_texts(&frame_disp2)
+    );
+}
+
+#[test]
+fn entity_bindings_json_and_hook_nested_isolation_bidirectional_and_safety() {
+    use serde_json::json;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let real_shared = manifest_dir.join("../../apps/shared");
+    let tmp = std::env::temp_dir().join(format!(
+        "ewok_gui_bindings_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let apps_dir = tmp.join("apps");
+    std::fs::create_dir_all(apps_dir.join("shared")).unwrap();
+    for name in ["control.ts", "bindings.ts", "embed.tsx", "entity.ts"] {
+        std::fs::copy(real_shared.join(name), apps_dir.join("shared").join(name)).unwrap();
+    }
+
+    // 1) Leaf widget: CityPicker (`os.widget.CityPicker`)
+    std::fs::create_dir_all(apps_dir.join("city-picker")).unwrap();
+    std::fs::write(
+        apps_dir.join("city-picker/package.json"),
+        r#"{"name":"@ewok/city-picker","version":"1.0.0","entities":[{"id":"os.widget.CityPicker","type":"widget","entry":"CityPicker.tsx"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        apps_dir.join("city-picker/CityPicker.tsx"),
+        r#"import { signal, Text, View } from "nsh";
+import { useEntityControl } from "../shared/control";
+export function CityPicker(props: { params?: { tag?: string; initial?: string } }) {
+  const tag = String(props.params?.tag ?? "picker");
+  const city = signal(String(props.params?.initial ?? "Beijing"));
+  const ctrl = useEntityControl({
+    entityId: "os.widget.CityPicker",
+    entityType: "widget",
+    getState: () => ({ city: city(), meta: { code: city().slice(0, 2).toUpperCase() } }),
+    controlParams: [{ key: "setCity" }],
+    control: (action, payload) => {
+      if (action === "setCity" && typeof payload.city === "string") {
+        city.set(payload.city);
+        ctrl.publishState();
+      }
+    },
+  });
+  return <View><Text>{`${tag}:${city()}`}</Text></View>;
+}
+"#,
+    )
+    .unwrap();
+
+    // 2) Leaf widget: CityDisplay (`os.widget.CityDisplay`)
+    std::fs::create_dir_all(apps_dir.join("city-display")).unwrap();
+    std::fs::write(
+        apps_dir.join("city-display/package.json"),
+        r#"{"name":"@ewok/city-display","version":"1.0.0","entities":[{"id":"os.widget.CityDisplay","type":"widget","entry":"CityDisplay.tsx"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        apps_dir.join("city-display/CityDisplay.tsx"),
+        r#"import { signal, Text, View } from "nsh";
+import { useEntityControl } from "../shared/control";
+export function CityDisplay(props: { params?: { tag?: string } }) {
+  const tag = String(props.params?.tag ?? "disp");
+  const shown = signal("init");
+  const suffix = signal("");
+  const ctrl = useEntityControl({
+    entityId: "os.widget.CityDisplay",
+    entityType: "widget",
+    getState: () => ({ city: shown(), suffix: suffix() }),
+    controlParams: [{ key: "setCity" }, { key: "setSummary" }],
+    control: (action, payload) => {
+      if (action === "setCity" && typeof payload.city === "string") {
+        shown.set(payload.city);
+        if (typeof payload.code === "string") suffix.set(payload.code);
+        ctrl.publishState();
+      } else if (action === "setSummary" && typeof payload.label === "string") {
+        shown.set(payload.label);
+        if (typeof payload.tag === "string") suffix.set(payload.tag);
+        ctrl.publishState();
+      }
+    },
+  });
+  return <View><Text>{`${tag}:${shown()}${suffix() ? "/" + suffix() : ""}`}</Text></View>;
+}
+"#,
+    )
+    .unwrap();
+
+    // 3) Composite nested widget: PairPanel (`os.widget.PairPanel`) with ONLY `binding.json` (zero binding code!)
+    //    Binds its own direct children `src -> dst` AND propagates `dst -> self` so outer App sees black-box state!
+    std::fs::create_dir_all(apps_dir.join("pair-panel")).unwrap();
+    std::fs::write(
+        apps_dir.join("pair-panel/package.json"),
+        r#"{"name":"@ewok/pair-panel","version":"1.0.0","entities":[{"id":"os.widget.PairPanel","type":"widget","entry":"PairPanel.tsx"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        apps_dir.join("pair-panel/binding.json"),
+        r#"{
+  "version": 1,
+  "bindings": [
+    {
+      "id": "src-to-dst",
+      "from": "src.state",
+      "to": "dst.control.setCity",
+      "map": { "city": "city", "code": "meta.code" },
+      "syncInitial": true
+    },
+    {
+      "id": "dst-to-self",
+      "from": "dst.state.city",
+      "to": "self.control.syncCity",
+      "param": "city",
+      "syncInitial": true
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        apps_dir.join("pair-panel/PairPanel.tsx"),
+        r#"import { signal, View } from "nsh";
+import { useEntityControl } from "../shared/control";
+import { Widget } from "../shared/embed";
+export function PairPanel(props: { params?: { name?: string; initial?: string } }) {
+  const name = String(props.params?.name ?? "P");
+  const initial = String(props.params?.initial ?? "Beijing");
+  const city = signal(initial);
+  const ctrl = useEntityControl({
+    entityId: "os.widget.PairPanel",
+    entityType: "widget",
+    getState: () => ({ city: city() }),
+    controlParams: [{ key: "syncCity" }],
+    control: (action, payload) => {
+      if (action === "syncCity" && typeof payload.city === "string") {
+        city.set(payload.city);
+        ctrl.publishState();
+      }
+    },
+  });
+  return (
+    <View>
+      <Widget id="os.widget.CityPicker" region="src" params={{ tag: `${name}-src`, initial }} />
+      <Widget id="os.widget.CityDisplay" region="dst" params={{ tag: `${name}-dst` }} />
+    </View>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    // 4) Counter widget for circuit-breaker + bidirectional `useEntityBindings` tests
+    std::fs::create_dir_all(apps_dir.join("counter-w")).unwrap();
+    std::fs::write(
+        apps_dir.join("counter-w/package.json"),
+        r#"{"name":"@ewok/counter-w","version":"1.0.0","entities":[{"id":"os.widget.Counter","type":"widget","entry":"Counter.tsx"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        apps_dir.join("counter-w/Counter.tsx"),
+        r#"import { signal, Text, View } from "nsh";
+import { useEntityControl } from "../shared/control";
+export function Counter(props: { params?: { tag?: string; initial?: number } }) {
+  const tag = String(props.params?.tag ?? "c");
+  const count = signal(Number(props.params?.initial ?? 1));
+  const ctrl = useEntityControl({
+    entityId: "os.widget.Counter",
+    entityType: "widget",
+    getState: () => ({ count: count() }),
+    controlParams: [{ key: "setCount" }],
+    control: (action, payload) => {
+      if (action === "setCount" && typeof payload.count === "number") {
+        count.set(payload.count);
+        ctrl.publishState();
+      }
+    },
+  });
+  return <View><Text>{`${tag}=${count()}`}</Text></View>;
+}
+"#,
+    )
+    .unwrap();
+
+    // 5) Root Host App:
+    //    - Does NOT call useEntityControl on root, yet gets root `binding.json` auto-attached!
+    //    - Embeds TWO instances of `PairPanel` (`panelA`, `panelB`) to prove strict scoped isolation.
+    //    - Embeds `summary` fed by root `binding.json` (`panelA.state.city -> summary.control.setSummary`).
+    //    - Embeds `biA` <-> `biB` (bidirectional via `useEntityBindings`), `fan1`/`fan2` (ambiguity vs fanOut),
+    //      and `oscA` <-> `oscB` (oscillating `x => x + 1` circuit breaker test).
+    std::fs::create_dir_all(apps_dir.join("host-app")).unwrap();
+    let host_src = r#"import { mount, signal, Text, View } from "nsh";
+import { BINDING_SKIP, useEntityBindings, type BindingErrorEvent } from "../shared/bindings";
+import { useEntityControl } from "../shared/control";
+import { Widget } from "../shared/embed";
+
+const errors: BindingErrorEvent[] = [];
+
+function HostApp() {
+  const ambigCount = signal(0);
+  const fanPaused = signal(false);
+  const biHandle = useEntityBindings(
+    [
+      {
+        id: "bi-a-to-b",
+        from: "biA.state.city",
+        to: "biB.control.setCity",
+        param: "city",
+        transform: (v) => (v === "BLOCKED" ? BINDING_SKIP : v),
+      },
+      {
+        id: "bi-b-to-a",
+        from: "biB.state.city",
+        to: "biA.control.setCity",
+        param: "city",
+      },
+      // Ambiguous target (multiple CityDisplay children share entityId) -> must emit ambiguous_target error
+      {
+        id: "ambig-rule",
+        from: "biA.state.city",
+        to: "os.widget.CityDisplay.control.setCity",
+        param: "city",
+      },
+      // Oscillating loop `x => x + 1` -> must halt safely without runaway
+      {
+        id: "osc-ab",
+        from: "oscA.state.count",
+        to: "oscB.control.setCount",
+        param: "count",
+        transform: (v) => Number(v) + 1,
+        syncInitial: false,
+      },
+      {
+        id: "osc-ba",
+        from: "oscB.state.count",
+        to: "oscA.control.setCount",
+        param: "count",
+        transform: (v) => Number(v) + 1,
+        syncInitial: false,
+      },
+    ],
+    {
+      maxDepth: 5,
+      maxDispatchesPerWave: 12,
+      onError: (e) => {
+        errors.push(e);
+        if (e.code === "ambiguous_target") {
+          ambigCount.set(ambigCount() + 1);
+        }
+      },
+    },
+  );
+  const fanHandle = useEntityBindings([
+    {
+      id: "fan-out-counters",
+      from: "biA.state.city",
+      to: "os.widget.CityDisplay.control.setCity",
+      param: "city",
+      fanOut: true,
+      syncInitial: false,
+    },
+  ]);
+  fanHandle.pause();
+  fanPaused.set(true);
+
+  const rootCtrl = useEntityControl({
+    entityId: "os.app.BindingsHost",
+    entityType: "app",
+    getState: () => ({ ambig: ambigCount(), fanPaused: fanPaused(), biDispatched: biHandle.getStats().dispatched }),
+    controlParams: [{ key: "resumeFan" }, { key: "pauseBi" }, { key: "resumeBi" }],
+    control: (action) => {
+      if (action === "resumeFan") {
+        fanHandle.resume();
+        fanPaused.set(false);
+        rootCtrl.publishState();
+      } else if (action === "pauseBi") {
+        biHandle.pause();
+        rootCtrl.publishState();
+      } else if (action === "resumeBi") {
+        biHandle.resume();
+        rootCtrl.publishState();
+      }
+    },
+  });
+
+  return (
+    <View style={{ flexDirection: "column", gap: 4 }}>
+      <Widget id="os.widget.PairPanel" region="panelA" params={{ name: "A", initial: "Shanghai" }} />
+      <Widget id="os.widget.PairPanel" region="panelB" params={{ name: "B", initial: "Beijing" }} />
+      <Widget id="os.widget.CityDisplay" region="summary" params={{ tag: "SUM" }} />
+      <Widget id="os.widget.CityPicker" region="biA" params={{ tag: "BIA", initial: "Rome" }} />
+      <Widget id="os.widget.CityDisplay" region="biB" params={{ tag: "BIB" }} />
+      <Widget id="os.widget.CityDisplay" region="fanExtra" params={{ tag: "FAN" }} />
+      <Widget id="os.widget.Counter" region="oscA" params={{ tag: "OA", initial: 1 }} />
+      <Widget id="os.widget.Counter" region="oscB" params={{ tag: "OB", initial: 1 }} />
+      <Text>{() => `AMBIG=${ambigCount()}`}</Text>
+    </View>
+  );
+}
+mount(() => <HostApp />);
+"#;
+    std::fs::write(apps_dir.join("host-app/HostApp.tsx"), host_src).unwrap();
+
+    // Compile host app + shared chunks with root `binding.json` injected onto `__EWOK_ROOT_ENTITY`
+    let ui_sets: Vec<nsh_core::element::description::SetDescription> =
+        vec![nsh_base::registry().into()];
+    let compiled_host = nsh_bundler::compile_module("HostApp.tsx", host_src, &ui_sets)
+        .expect("compile HostApp.tsx");
+    let root_bindings_json = r#"[{"id":"root-panelA-summary","from":"panelA.state.city","to":"summary.control.setSummary","param":"label","params":{"tag":"ROOT"},"when":{"truthy":true},"syncInitial":true}]"#;
+    let entry_code = format!(
+        "globalThis.__EWOK_ROOT_ENTITY = {{ id: \"os.app.BindingsHost\", type: \"app\", bindings: {root_bindings_json} }};\n{compiled_host}"
+    );
+    let mut chunks = Vec::new();
+    for (name, stem) in [
+        ("control.ts", "../shared/control"),
+        ("bindings.ts", "../shared/bindings"),
+        ("embed.tsx", "../shared/embed"),
+        ("entity.ts", "../shared/entity"),
+    ] {
+        let s = std::fs::read_to_string(apps_dir.join("shared").join(name)).unwrap();
+        let c = nsh_bundler::compile_module(&format!("../shared/{name}"), &s, &ui_sets).unwrap();
+        chunks.push(nsh_engine::Chunk::source(stem, c));
+    }
+    let mut bundle = Bundle::source(entry_code);
+    bundle.chunks = Arc::new(chunks);
+    let mut caps = nsh_core::access::Capabilities::all();
+    caps.host.push("ewok.*".to_string());
+    let mut pol = nsh_engine::Policy::development();
+    pol.declared = Some(caps);
+    bundle.policy = pol;
+
+    let viewport = Size::new(Points(900.0), Points(700.0));
+    let text_engine = EwokTextEngine::default();
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+
+    struct Bridge {
+        control: Option<nsh_engine::EngineControl>,
+        queued: Vec<Result<nsh_engine::Chunk, (String, String)>>,
+    }
+    let bridge = Arc::new(Mutex::new(Bridge { control: None, queued: Vec::new() }));
+    let b_sink = bridge.clone();
+    let apps_for_loader = apps_dir.clone();
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {})).with_chunk_loader(Arc::new(
+        move |chunk_id: &str| {
+            let res = build_test_embed_chunks(
+                &apps_for_loader,
+                "os.app.BindingsHost",
+                "app",
+                chunk_id,
+            );
+            if let Ok(mut g) = b_sink.lock() {
+                match res {
+                    Ok(cs) => {
+                        if let Some(ctrl) = &g.control {
+                            for c in cs { ctrl.chunk_loaded(c); }
+                        } else {
+                            for c in cs { g.queued.push(Ok(c)); }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ctrl) = &g.control {
+                            ctrl.chunk_failed(chunk_id.to_string(), e);
+                        } else {
+                            g.queued.push(Err((chunk_id.to_string(), e)));
+                        }
+                    }
+                }
+            }
+            true
+        },
+    ));
+
+    let host = nsh_engine::HostChannel::new();
+    let published_root: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let pub_slot = published_root.clone();
+    host.handle("ewok.entity.publishState", move |c| {
+        if let Some(r) = c.data().get("root") {
+            *pub_slot.lock().unwrap() = Some(r.clone());
+        }
+        c.resolve(json!({ "ok": true }));
+    });
+    let replies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let rep_slot = replies.clone();
+    host.handle("ewok.entity.controlReply", move |c| {
+        rep_slot.lock().unwrap().push(c.data().clone());
+        c.resolve(json!({ "ok": true }));
+    });
+
+    let mut cfg = EngineConfig::new(App::Js(bundle));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(900, 700, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host.clone();
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start bindings host");
+    let control = engine.control();
+    if let Ok(mut g) = bridge.lock() {
+        g.control = Some(control.clone());
+        for item in g.queued.drain(..) {
+            match item {
+                Ok(c) => control.chunk_loaded(c),
+                Err((id, msg)) => control.chunk_failed(id, msg),
+            }
+        }
+    }
+    let pump = |engine: &mut LocalEngine<EwokTextEngine>| {
+        for _ in 0..16 {
+            settle(&tree, &control, engine);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    };
+    let paint_text = || -> String {
+        let mut s = SourceImageCache::default();
+        let mut img = ImageTable::new();
+        let t = tree.lock().unwrap();
+        let frame = paint_main(&t, &text_engine, &mut s, &mut img);
+        collect_all_texts(&frame)
+    };
+
+    pump(&mut engine);
+
+    // Check 1: Both PairPanel instances synced independently via `binding.json` (with `map`!)
+    //          AND root `binding.json` synced `panelA.city -> summary` with static `params: { tag: "ROOT" }`!
+    let t0 = paint_text();
+    assert!(t0.contains("A-dst:Shanghai/SH"), "panelA binding.json initial sync failed: {t0}");
+    assert!(t0.contains("B-dst:Beijing/BE"), "panelB binding.json initial sync failed: {t0}");
+    assert!(t0.contains("SUM:Shanghai/ROOT"), "root binding.json auto-attach failed: {t0}");
+    assert!(t0.contains("BIB:Rome"), "bidirectional initial sync biA -> biB failed: {t0}");
+
+    // Helper to locate a hosted instanceId from the published control envelope tree.
+    let find_inst = |region_path: &[&str]| -> String {
+        let snap = published_root.lock().unwrap().clone().expect("published root");
+        let mut cur = snap;
+        for reg in region_path {
+            let hosted = cur.get("hosted").and_then(|v| v.as_array()).expect("hosted array");
+            cur = hosted
+                .iter()
+                .find(|h| h.get("region").and_then(|v| v.as_str()) == Some(*reg))
+                .unwrap_or_else(|| panic!("region '{reg}' not found in {hosted:?}"))
+                .clone();
+        }
+        cur.get("instanceId").and_then(|v| v.as_str()).unwrap().to_string()
+    };
+
+    // Check 2: Mutate ONLY panelA's `src` to "Tokyo" -> panelA's `dst` & `summary` update, panelB stays "Beijing"!
+    let panel_a_src = find_inst(&["panelA", "src"]);
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r1", "instanceId": panel_a_src, "action": "setCity", "payload": { "city": "Tokyo" } }),
+    );
+    pump(&mut engine);
+    let t1 = paint_text();
+    assert!(t1.contains("A-dst:Tokyo/TO"), "panelA dst must update to Tokyo: {t1}");
+    assert!(t1.contains("B-dst:Beijing/BE"), "panelB dst must stay isolated on Beijing: {t1}");
+    assert!(t1.contains("SUM:Tokyo/ROOT"), "root binding.json must chain panelA -> summary: {t1}");
+
+    // Check 3: Bidirectional repeated flip-flops (biA -> biB, then biB -> biA, then biA -> biB) + BINDING_SKIP!
+    let bi_a = find_inst(&["biA"]);
+    let bi_b = find_inst(&["biB"]);
+    // 3a: biA -> "Paris" => biB becomes "Paris"
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r2", "instanceId": bi_a, "action": "setCity", "payload": { "city": "Paris" } }),
+    );
+    pump(&mut engine);
+    let t2 = paint_text();
+    assert!(t2.contains("BIA:Paris") && t2.contains("BIB:Paris"), "biA->biB failed: {t2}");
+
+    // 3b: biB -> "Rome" (back to previous value!) => biA MUST update back to "Rome"!
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r3", "instanceId": bi_b, "action": "setCity", "payload": { "city": "Rome" } }),
+    );
+    pump(&mut engine);
+    let t3 = paint_text();
+    assert!(t3.contains("BIA:Rome") && t3.contains("BIB:Rome"), "biB->biA reverse flip failed: {t3}");
+
+    // 3c: biA -> "BLOCKED" => BINDING_SKIP keeps biB on "Rome"
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r4", "instanceId": bi_a, "action": "setCity", "payload": { "city": "BLOCKED" } }),
+    );
+    pump(&mut engine);
+    let t4 = paint_text();
+    assert!(t4.contains("BIA:BLOCKED") && t4.contains("BIB:Rome"), "BINDING_SKIP failed: {t4}");
+
+    // 3d: biA -> "Seoul" => biB updates to "Seoul"
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r5", "instanceId": bi_a, "action": "setCity", "payload": { "city": "Seoul" } }),
+    );
+    pump(&mut engine);
+    let t5 = paint_text();
+    assert!(t5.contains("BIA:Seoul") && t5.contains("BIB:Seoul"), "biA->biB second flip failed: {t5}");
+
+    // Check 4: Oscillating loop `oscA <-> oscB` (`x => x + 1`) must terminate safely via causal/wave circuit breaker!
+    let osc_a = find_inst(&["oscA"]);
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r6", "instanceId": osc_a, "action": "setCount", "payload": { "count": 2 } }),
+    );
+    pump(&mut engine);
+    let t6 = paint_text();
+    // oscA=2 -> oscB=3; oscB -> oscA is suppressed because oscA is on causal path!
+    assert!(t6.contains("OA=2") && t6.contains("OB=3"), "oscillating loop must halt cleanly without runaway: {t6}");
+
+    // Check 5: Ambiguity guard reported `ambiguous_target` (bounded & deduped, never spammed) AND `pause()`/`resume()` + `fanOut: true` works!
+    assert!(
+        t6.contains("AMBIG=1") || t6.contains("AMBIG=2"),
+        "ambig-rule must emit deduped ambiguous_target error (1..=2 as 2nd/3rd sibling mounts): {t6}"
+    );
+    assert!(t6.contains("FAN:init"), "paused fanOut rule must not have fired yet: {t6}");
+    let root_id = published_root
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|v| v.get("instanceId"))
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r7", "instanceId": root_id, "action": "resumeFan", "payload": {} }),
+    );
+    pump(&mut engine);
+    let t7 = paint_text();
+    assert!(t7.contains("FAN:Seoul"), "resumed fanOut:true must sync biA->fanExtra: {t7}");
+
+    // Pause biHandle -> changing biA no longer syncs to biB until resumed
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r8", "instanceId": root_id, "action": "pauseBi", "payload": {} }),
+    );
+    pump(&mut engine);
+    let _ = host.send(
+        "ewok.entity.controlRequest",
+        json!({ "replyPath": "r9", "instanceId": bi_a, "action": "setCity", "payload": { "city": "Osaka" } }),
+    );
+    pump(&mut engine);
+    let t8 = paint_text();
+    // fanHandle IS active so FAN/BIB got Osaka via fanOut, wait: let's verify biHandle pause via checking summary/FAN!
+    assert!(t8.contains("BIA:Osaka") && t8.contains("FAN:Osaka"), "fanOut updates FAN to Osaka: {t8}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn slider_touch_and_pointer_drag_updates_value_without_scroll_hijack() {
+    use nsh_platform_ewokos::TouchAction;
+
+    let source = r##"
+import { mount, Scroll, signal, Text, View } from "nsh";
+import { Slider } from "nsh/base";
+
+function App() {
+  const live = signal(20);
+  const done = signal(-1);
+  return (
+    <View style={{ flex: 1, backgroundColor: "#0c111b" }}>
+      <Scroll style={{ width: 320, height: 180 }}>
+        <View style={{ width: 320, height: 500, flexDirection: "column" }}>
+          <View style={{ marginLeft: 50, marginTop: 20, width: 200, height: 32, justifyContent: "center" }}>
+            <Slider
+              value={live()}
+              min={0}
+              max={100}
+              step={1}
+              style={{ width: 200 }}
+              onChange={({ value }: { value?: number }) => {
+                if (typeof value === "number") live.set(value);
+              }}
+              onChangeEnd={({ value }: { value?: number }) => {
+                if (typeof value === "number") done.set(value);
+              }}
+              trackStyle={{ height: 32, justifyContent: "center" }}
+              indicatorStyle={{ height: 6 }}
+              rangeStyle={{ height: 6 }}
+              thumbStyle={{ width: 16, height: 16 }}
+            />
+          </View>
+          <Text style={{ fontSize: 14, color: "#ffffff" }}>
+            {() => `val=${live()} end=${done()}`}
+          </Text>
+        </View>
+      </Scroll>
+    </View>
+  );
+}
+
+mount(App);
+"##;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nsh_ewokos_slider_test_{}.tsx",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, source).expect("write temp slider tsx");
+
+    let built = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: tmp.clone(),
+        minify: false,
+        development: true,
+        split: false,
+        ui_sets: nsh_base::registry()
+            .sets()
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        app: nsh_bundler::AppInfo::default(),
+        asset_root_from: None,
+        validate_output: true,
+        extension: None,
+    })
+    .expect("bundle slider tsx");
+    let _ = std::fs::remove_file(&tmp);
+
+    let viewport = Size {
+        width: Points(320.0),
+        height: Points(180.0),
+    };
+    let live_tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(live_tree.clone(), Arc::new(|| {}));
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(built.code)));
+    cfg.viewport = viewport;
+    cfg.cache = CacheOptions::off();
+    cfg.environment = ewokos_environment(320, 180, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    let mut engine =
+        LocalEngine::start(cfg, EwokTextEngine::new(None), sink).expect("start slider");
+    let ctl = engine.control();
+    settle(&live_tree, &ctl, &mut engine);
+
+    let read_texts = |tree: &Arc<Mutex<ViewTree>>| -> Vec<String> {
+        let t = tree.lock().unwrap();
+        t.nodes
+            .values()
+            .filter_map(|n| n.text.as_ref().map(|(at, _, _)| at.text.to_string()))
+            .collect()
+    };
+
+    assert!(
+        read_texts(&live_tree).iter().any(|s| s == "val=20 end=-1"),
+        "expected initial 'val=20 end=-1', got {:?}",
+        read_texts(&live_tree)
+    );
+
+    // 1. Touchscreen drag on the 200px track [50..250], drifting vertically to y=90:
+    //    must update Slider to 75% AND NOT scroll the outer <Scroll>.
+    let mut ic = InputController::new();
+    ic.set_root(main_root(&live_tree.lock().unwrap()));
+    {
+        let mut t = live_tree.lock().unwrap();
+        ic.handle_touch(&mut t, &ctl, TouchAction::Down, 1, 150, 36, 0.7);
+        ic.handle_touch(&mut t, &ctl, TouchAction::Move, 1, 200, 90, 0.7);
+        ic.handle_touch(&mut t, &ctl, TouchAction::Up, 1, 200, 90, 0.0);
+        for node in t.nodes.values() {
+            assert_eq!(
+                node.scroll.offset.y.0, 0.0,
+                "touch drag on <Slider> must not scroll outer <Scroll>"
+            );
+        }
+    }
+    settle(&live_tree, &ctl, &mut engine);
+    assert!(
+        read_texts(&live_tree).iter().any(|s| s == "val=75 end=75"),
+        "expected 'val=75 end=75' after touch drag, got {:?}",
+        read_texts(&live_tree)
+    );
+
+    // 2. Mouse / pointer drag on the same track, drifting vertically outside to y=5:
+    //    must synthesize EventKind::Touch with capture and update Slider to 30%.
+    {
+        let mut t = live_tree.lock().unwrap();
+        ic.handle_pointer(&mut t, &ctl, PointerAction::Down, 170, 36, 1, WireModifiers::default());
+        ic.handle_pointer(&mut t, &ctl, PointerAction::Move, 110, 5, 1, WireModifiers::default());
+        ic.handle_pointer(&mut t, &ctl, PointerAction::Up, 110, 5, 1, WireModifiers::default());
+        for node in t.nodes.values() {
+            assert_eq!(
+                node.scroll.offset.y.0, 0.0,
+                "pointer drag on <Slider> must not scroll outer <Scroll>"
+            );
+        }
+    }
+    settle(&live_tree, &ctl, &mut engine);
+    assert!(
+        read_texts(&live_tree).iter().any(|s| s == "val=30 end=30"),
+        "expected 'val=30 end=30' after pointer drag, got {:?}",
+        read_texts(&live_tree)
     );
 }

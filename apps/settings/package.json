@@ -2,114 +2,15 @@
   "name": "@ewok/settings",
   "version": "1.0.0",
   "description": "System Settings for EwokOS (themes, wallpaper, display, connectivity, keyboard/IME, shell mode)",
-  "files": [
-    "app/",
-    "service/",
-    "widgets/",
-    "skill/",
-    "assets/",
-    "bundle.nshb"
-  ],
+  "license": "MIT",
   "entities": [
-    {
-      "id": "os.service.Settings",
-      "type": "service",
-      "name": "System Settings Service",
-      "entry": "service/settingsService.ts",
-      "runtime": "hosted",
-      "singleton": true,
-      "description": "System theme catalog, wallpaper presets, display/connectivity/IME preference data & helpers",
-      "capabilities": {
-        "host": [
-          "ewok.fs.read",
-          "ewok.fs.write",
-          "ewok.display.info",
-          "ewok.display.setMode",
-          "ewok.display.setConfig",
-          "ewok.theme.get",
-          "ewok.theme.set",
-          "ewok.theme.list",
-          "ewok.theme.resolve",
-          "ewok.theme.validate",
-          "ewok.theme.install",
-          "ewok.theme.uninstall",
-          "ewok.theme.export",
-          "ewok.settings.broadcast",
-          "ewok.session.info",
-          "ewok.session.switchShell",
-          "ewok.net.info",
-          "ewok.net.probe",
-          "ewok.wifi.state",
-          "ewok.wifi.scan",
-          "ewok.wifi.list",
-          "ewok.wifi.connect",
-          "ewok.wifi.disconnect",
-          "ewok.bt.state",
-          "ewok.bt.devices",
-          "ewok.bt.cmd",
-          "ewok.ime.catalog",
-          "ewok.ime.state",
-          "ewok.ime.selectSource",
-          "ewok.ime.setSources",
-          "ewok.sys.hardware",
-          "ewok.audio.info",
-          "ewok.audio.setVolume"
-        ]
-      },
-      "actions": [
-        {
-          "key": "loadThemeCatalog",
-          "description": "Load installed EwokOS themes"
-        },
-        {
-          "key": "fetchResolvedTheme",
-          "description": "Resolve active theme tokens"
-        }
-      ]
-    },
-    {
-      "id": "os.widget.SettingsAppearance",
-      "type": "widget",
-      "name": "Appearance, Wallpaper & Dock Panes",
-      "entry": "widgets/AppearancePanes.tsx",
-      "dependsOn": [
-        "os.service.Settings"
-      ]
-    },
-    {
-      "id": "os.widget.SettingsConnectivity",
-      "type": "widget",
-      "name": "Wi-Fi, Bluetooth & About Panes",
-      "entry": "widgets/ConnectivityPanes.tsx",
-      "dependsOn": [
-        "os.service.Settings"
-      ]
-    },
-    {
-      "id": "os.widget.SettingsKeyboard",
-      "type": "widget",
-      "name": "Keyboard & IME Pane",
-      "entry": "widgets/KeyboardPane.tsx",
-      "dependsOn": [
-        "os.service.Settings"
-      ]
-    },
-    {
-      "id": "os.widget.SettingsSystem",
-      "type": "widget",
-      "name": "Display & General Panes",
-      "entry": "widgets/SystemPanes.tsx",
-      "dependsOn": [
-        "os.service.Settings"
-      ]
-    },
     {
       "id": "os.app.Settings",
       "type": "app",
       "shortId": "settings",
       "name": "Settings",
       "role": "app",
-      "entry": "app/App.tsx",
+      "entry": "Settings.tsx",
       "icon": "settings",
       "category": "system",
       "formFactors": [
@@ -125,6 +26,7 @@
       "dependsOn": [
         "os.service.Settings",
         "os.widget.SettingsAppearance",
+        "os.widget.SettingsApps",
         "os.widget.SettingsConnectivity",
         "os.widget.SettingsKeyboard",
         "os.widget.SettingsSystem"
@@ -141,6 +43,8 @@
         "host": [
           "ewok.fs.read",
           "ewok.fs.write",
+          "ewok.apps.list",
+          "ewok.entities.list",
           "ewok.display.info",
           "ewok.display.setMode",
           "ewok.display.setConfig",
@@ -160,6 +64,7 @@
           "ewok.session.info",
           "ewok.session.switchShell",
           "ewok.sys.launch",
+          "ewok.sys.exec",
           "ewok.wm.close",
           "ewok.wm.minimize",
           "ewok.wm.maximize",
@@ -188,13 +93,6 @@
           "ewok.ime.setSources"
         ]
       }
-    },
-    {
-      "id": "os.skill.Settings",
-      "type": "skill",
-      "name": "settings",
-      "entry": "skill/SKILL.md",
-      "description": "Configure EwokOS themes, wallpapers, dock/taskbar style, display resolution, Wi-Fi, Bluetooth, keyboard IME, and desktop/mobile shell switching."
     }
   ]
 }

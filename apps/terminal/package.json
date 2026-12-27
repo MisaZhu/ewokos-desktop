@@ -2,94 +2,15 @@
   "name": "@ewok/terminal",
   "version": "1.0.0",
   "description": "Native VT100/ANSI multi-tab terminal & PTY session service for EwokOS",
-  "files": [
-    "app/",
-    "service/",
-    "widgets/",
-    "skill/",
-    "bundle.nshb"
-  ],
+  "license": "MIT",
   "entities": [
-    {
-      "id": "os.service.Terminal",
-      "type": "service",
-      "name": "Terminal PTY Service",
-      "entry": "service/terminalService.ts",
-      "runtime": "hosted",
-      "singleton": true,
-      "description": "Headless EwokOS PTY session lifecycle manager (`ewok.term.*` + prompt/path formatting)",
-      "capabilities": {
-        "host": [
-          "ewok.term.spawn",
-          "ewok.term.write",
-          "ewok.term.resize",
-          "ewok.term.close",
-          "ewok.lifecycle.setKeepAlive"
-        ]
-      },
-      "actions": [
-        {
-          "key": "spawn",
-          "description": "Spawn a new /bin/shell PTY session with (cols, rows)"
-        },
-        {
-          "key": "write",
-          "description": "Send input bytes to a PTY session"
-        },
-        {
-          "key": "resize",
-          "description": "Resize PTY dimensions (cols, rows)"
-        },
-        {
-          "key": "close",
-          "description": "Terminate and close a PTY session"
-        }
-      ]
-    },
-    {
-      "id": "os.widget.Terminal",
-      "type": "widget",
-      "name": "Terminal Widget",
-      "entry": "widgets/terminal/TerminalWidget.tsx",
-      "dependsOn": [
-        "os.service.Terminal"
-      ],
-      "stateParams": [
-        {
-          "key": "activeTabId",
-          "type": "number"
-        },
-        {
-          "key": "tabCount",
-          "type": "number"
-        },
-        {
-          "key": "fontSize",
-          "type": "number"
-        }
-      ],
-      "controlParams": [
-        {
-          "key": "newTab",
-          "description": "Open a new terminal tab"
-        },
-        {
-          "key": "closeTab",
-          "description": "Close a terminal tab"
-        },
-        {
-          "key": "clear",
-          "description": "Clear active terminal screen"
-        }
-      ]
-    },
     {
       "id": "os.app.Terminal",
       "type": "app",
       "shortId": "terminal",
       "name": "Terminal",
       "role": "app",
-      "entry": "app/App.tsx",
+      "entry": "Terminal.tsx",
       "icon": "terminal",
       "category": "utilities",
       "formFactors": [
@@ -125,13 +46,6 @@
           "ewok.lifecycle.setKeepAlive"
         ]
       }
-    },
-    {
-      "id": "os.skill.Terminal",
-      "type": "skill",
-      "name": "terminal",
-      "entry": "skill/SKILL.md",
-      "description": "Manage multi-tab EwokOS /bin/shell PTY sessions in Terminal."
     }
   ]
 }

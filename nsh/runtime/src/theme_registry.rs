@@ -26,8 +26,66 @@ pub const MAX_EXTENDS_DEPTH: usize = 8;
 /// Maximum custom theme JSON size (256 KiB).
 pub const MAX_THEME_JSON_BYTES: usize = 256 * 1024;
 
+/// Normalizes a raw glass appearance mode (`dark` or `light`).
+pub fn normalize_glass_mode(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("light") => "light",
+        _ => "dark",
+    }
+}
+
+/// Validates a style identifier using the same strict grammar as theme IDs.
+pub fn is_valid_style_id(id: &str) -> bool {
+    is_valid_theme_id(id)
+}
+
+fn default_style_meta(id: &str) -> (String, String, i64) {
+    match id {
+        "dark" => ("Dark".to_string(), "Opaque Dark".to_string(), 10),
+        "light" => ("Light".to_string(), "Opaque Light".to_string(), 20),
+        "glass" => ("Glass".to_string(), "Frosted Acrylic".to_string(), 30),
+        "ar" => ("AR HUD".to_string(), "Optical Mono".to_string(), 40),
+        _ => {
+            let label = id
+                .split(['-', '_', '.'])
+                .filter(|s| !s.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut s = first.to_uppercase().to_string();
+                            s.push_str(chars.as_str());
+                            s
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (
+                if label.is_empty() {
+                    id.to_string()
+                } else {
+                    label
+                },
+                "Theme Style".to_string(),
+                100,
+            )
+        }
+    }
+}
+
 /// Glass tint presets matching `GLASS_TINTS` in `apps/shared/theme.ts` & `libdui`.
-fn resolve_glass_tint(id: &str) -> (&'static str, &'static str) {
+fn resolve_glass_tint(id: &str, is_light: bool) -> (&'static str, &'static str) {
+    if is_light {
+        return match id {
+            "glacier" => ("0x58E3EFFC", "#EBF3FD54"),
+            "aurora" => ("0x58E3F6F0", "#EBF8F454"),
+            "nebula" => ("0x58EFE8FC", "#F4EFFD54"),
+            "clear" => ("0x26F8FAFC", "#F8FAFC30"),
+            _ => ("0x5CEEF3FA", "#F4F7FC54"),
+        };
+    }
     match id {
         "glacier" => ("0x4C122A44", "#0E223A20"),
         "aurora" => ("0x4C102E2B", "#0B242120"),
@@ -745,7 +803,141 @@ fn extract_doc_tokens_pt(doc: &Map<String, Value>) -> BTreeMap<String, String> {
     out
 }
 
-/// Default logical-pt fallback tokens matching `macos-dark`.
+/// Extracts explicit per-style token overrides from `"styles"[style_key]` in logical `pt`.
+/// Supports both flat token maps (`"--bg-window": "#..."`) and structured style descriptors
+/// (`"label": "...", "sub": "...", "tokens": { "--bg-window": "#..." }`).
+fn extract_style_tokens_pt(doc: &Map<String, Value>, style_key: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let unit_is_pt = doc
+        .get("unit")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u == "pt");
+    let Some(styles) = doc.get("styles").and_then(Value::as_object) else {
+        return out;
+    };
+    let Some(entry) = styles.get(style_key).and_then(Value::as_object) else {
+        return out;
+    };
+    let mut push_map = |m: &Map<String, Value>| {
+        for (k, v) in m {
+            if !k.starts_with("--") {
+                continue;
+            }
+            let Some(raw) = v.as_str() else { continue };
+            if !unit_is_pt && is_v1_2x_token(k) {
+                if let Some(px2x) = parse_px_value(v) {
+                    let pt = ((px2x as f32) * 0.5).round() as i32;
+                    out.insert(k.clone(), format!("{pt}px"));
+                    continue;
+                }
+            }
+            out.insert(k.clone(), raw.to_string());
+        }
+    };
+    if let Some(nested) = entry.get("tokens").and_then(Value::as_object) {
+        push_map(nested);
+    }
+    push_map(entry);
+    out
+}
+
+/// Discovers the exact styles implemented by a theme across its inheritance chain.
+/// Themes fully own their styles — unimplemented styles are never synthesized or exposed.
+/// A `*-light` key whose base key also exists (e.g. `glass-light` with `glass`) is
+/// exposed as `hasLightMode: true` on the base style rather than a separate top-level style.
+fn collect_theme_styles(
+    chain_docs: &[Map<String, Value>],
+    base_tokens: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    let mut all_keys: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut meta_overrides: BTreeMap<String, (Option<String>, Option<String>, Option<i64>)> =
+        BTreeMap::new();
+
+    for doc in chain_docs.iter().rev() {
+        let Some(styles) = doc.get("styles").and_then(Value::as_object) else {
+            continue;
+        };
+        for (k, v) in styles {
+            if !is_valid_style_id(k) || !v.is_object() {
+                continue;
+            }
+            if seen.insert(k.clone()) {
+                all_keys.push(k.clone());
+            }
+            if let Some(obj) = v.as_object() {
+                let entry = meta_overrides.entry(k.clone()).or_insert((None, None, None));
+                if let Some(lbl) = obj.get("label").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    entry.0 = Some(lbl.to_string());
+                }
+                if let Some(sub) = obj.get("sub").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    entry.1 = Some(sub.to_string());
+                }
+                if let Some(ord) = obj.get("order").and_then(Value::as_i64) {
+                    entry.2 = Some(ord);
+                }
+            }
+        }
+    }
+
+    let key_set: HashSet<String> = all_keys.iter().cloned().collect();
+    let mut entries: Vec<(i64, usize, Value)> = Vec::new();
+
+    for (idx, id) in all_keys.iter().enumerate() {
+        // Hide `<base>-light` variant keys when `<base>` itself is a declared style.
+        if let Some(base_id) = id.strip_suffix("-light")
+            && key_set.contains(base_id)
+        {
+            continue;
+        }
+        let has_light_mode = key_set.contains(&format!("{id}-light"));
+
+        // Replay base + style tokens to compute accurate preview swatches & flags.
+        let mut preview = base_tokens.clone();
+        for doc in chain_docs.iter().rev() {
+            for (tk, tv) in extract_style_tokens_pt(doc, id) {
+                preview.insert(tk, tv);
+            }
+        }
+        let (def_label, def_sub, def_order) = default_style_meta(id);
+        let ov = meta_overrides.get(id);
+        let label = ov
+            .and_then(|o| o.0.clone())
+            .unwrap_or(def_label);
+        let sub = ov
+            .and_then(|o| o.1.clone())
+            .unwrap_or(def_sub);
+        let order = ov.and_then(|o| o.2).unwrap_or(def_order);
+        let is_light = tok_str(&preview, "--color-scheme", "dark") == "light";
+        let is_glass = tok_str(&preview, "--backdrop-style", "none") != "none";
+        let is_pixel = tok_str(&preview, "--display-color-mode", "none") != "none";
+        let chrome = tok_str(&preview, "--bg-titlebar", "#24272E");
+        let body = tok_str(&preview, "--bg-window", "#16171B");
+        let accent = tok_str(&preview, "--color-accent", "#0A84FF");
+
+        entries.push((
+            order,
+            idx,
+            json!({
+                "id": id,
+                "label": label,
+                "sub": sub,
+                "colorScheme": if is_light { "light" } else { "dark" },
+                "glass": is_glass,
+                "pixel": is_pixel,
+                "hasLightMode": has_light_mode,
+                "chrome": chrome,
+                "body": body,
+                "accent": accent,
+            }),
+        ));
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    entries.into_iter().map(|(_, _, v)| v).collect()
+}
+
+/// Default logical-pt fallback tokens matching `macos` (dark style).
 fn default_tokens_pt() -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     for &(k, v) in &[
@@ -837,6 +1029,7 @@ struct LoadedChain {
     id: String,
     builtin: bool,
     root_doc: Map<String, Value>,
+    chain_docs: Vec<Map<String, Value>>,
     merged_tokens: BTreeMap<String, String>,
 }
 
@@ -878,11 +1071,13 @@ fn load_theme_chain(base: &Path, id: &str) -> Option<LoadedChain> {
             merged.insert(k, v);
         }
     }
-    let root_doc = chain.into_iter().next()?.1;
+    let chain_docs: Vec<Map<String, Value>> = chain.into_iter().map(|(_, d)| d).collect();
+    let root_doc = chain_docs.first()?.clone();
     Some(LoadedChain {
         id: id.to_string(),
         builtin: root_builtin,
         root_doc,
+        chain_docs,
         merged_tokens: merged,
     })
 }
@@ -898,7 +1093,13 @@ fn tok_str<'a>(tokens: &'a BTreeMap<String, String>, key: &str, default: &'a str
     tokens.get(key).map(String::as_str).unwrap_or(default)
 }
 
-fn build_meta(id: &str, builtin: bool, doc: &Map<String, Value>, tokens: &BTreeMap<String, String>) -> Value {
+fn build_meta(
+    id: &str,
+    builtin: bool,
+    doc: &Map<String, Value>,
+    tokens: &BTreeMap<String, String>,
+    styles: &[Value],
+) -> Value {
     let label = doc
         .get("displayName")
         .and_then(Value::as_str)
@@ -957,6 +1158,7 @@ fn build_meta(id: &str, builtin: bool, doc: &Map<String, Value>, tokens: &BTreeM
         "dockStyle": dock_style,
         "allowAccentOverride": allow_accent,
         "extends": doc.get("extends").and_then(Value::as_str),
+        "styles": styles,
     })
 }
 
@@ -990,7 +1192,14 @@ pub fn list_themes_in(base: &Path) -> Vec<Value> {
     let mut items: Vec<(i64, bool, String, Value)> = Vec::new();
     for id in ids {
         if let Some(chain) = load_theme_chain(base, &id) {
-            let meta = build_meta(&chain.id, chain.builtin, &chain.root_doc, &chain.merged_tokens);
+            let styles = collect_theme_styles(&chain.chain_docs, &chain.merged_tokens);
+            let meta = build_meta(
+                &chain.id,
+                chain.builtin,
+                &chain.root_doc,
+                &chain.merged_tokens,
+                &styles,
+            );
             if meta.get("hidden").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
@@ -1010,29 +1219,136 @@ pub fn list_themes() -> Vec<Value> {
 /// Optional user overrides applied on top of a theme's resolved tokens.
 #[derive(Default, Clone, Debug)]
 pub struct ThemeResolvePrefs {
+    /// Core style (`dark`, `light`, `glass`, `ar`).
+    pub style: Option<String>,
+    /// Glass appearance mode when `style == "glass"` (`dark` or `light`).
+    pub glass_mode: Option<String>,
     /// Optional user accent hex override.
     pub accent: Option<String>,
-    /// Optional user glass backdrop style override (`frosted`, `liquid`, `solid`, `off`).
+    /// Optional user AR HUD optical tint override (`#RRGGBB`).
+    pub ar_tint: Option<String>,
+    /// Optional user glass backdrop style override (`acrylic`, `blur`).
     pub glass_style: Option<String>,
     /// Optional user glass blur radius override in pt.
     pub glass_radius: Option<i32>,
-    /// Optional user glass tint hex override (`#RRGGBBAA`).
+    /// Optional user glass tint preset override.
     pub glass_tint: Option<String>,
 }
 
-/// Resolves a theme by ID (falling back to `macos-dark` if unknown) and returns
-/// the unified payload consumed directly by `apps/shared/theme.ts` and `apps/desktop/theme.ts`.
+impl ThemeResolvePrefs {
+    /// Extracts theme/style resolution preferences from a JSON settings/RPC map.
+    pub fn from_json_map(map: &Map<String, Value>) -> Self {
+        Self {
+            style: map.get("style").and_then(Value::as_str).map(str::to_string),
+            glass_mode: map
+                .get("glassMode")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            accent: map.get("accent").and_then(Value::as_str).map(str::to_string),
+            ar_tint: map.get("arTint").and_then(Value::as_str).map(str::to_string),
+            glass_style: map
+                .get("glassStyle")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            glass_radius: map
+                .get("glassRadius")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32),
+            glass_tint: map
+                .get("glassTint")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        }
+    }
+}
+
+/// Resolves a `(theme, style, glassMode)` tuple (falling back to `macos` if unknown)
+/// and returns the unified payload consumed directly by `apps/shared/theme.ts` and `apps/desktop`.
 pub fn resolve_theme_in(base: &Path, theme_id: &str, prefs: &ThemeResolvePrefs) -> Value {
     let loaded = load_theme_chain(base, theme_id)
-        .or_else(|| load_theme_chain(base, "macos-dark"))
+        .or_else(|| load_theme_chain(base, "macos"))
         .unwrap_or_else(|| LoadedChain {
-            id: "macos-dark".to_string(),
+            id: "macos".to_string(),
             builtin: true,
             root_doc: Map::new(),
+            chain_docs: Vec::new(),
             merged_tokens: default_tokens_pt(),
         });
 
-    let t = &loaded.merged_tokens;
+    let theme_styles = collect_theme_styles(&loaded.chain_docs, &loaded.merged_tokens);
+    let req_style = prefs
+        .style
+        .as_deref()
+        .filter(|s| is_valid_style_id(s));
+
+    // Only apply styles actually implemented by this theme. If the requested style
+    // is a `<base>-light` variant (e.g. `glass-light`) whose base style declares
+    // `hasLightMode`, resolve it cleanly as `(base, glass_mode = "light")`.
+    let mut implied_light_variant = false;
+    let matched_style_entry = req_style
+        .and_then(|rs| {
+            if let Some(direct) = theme_styles
+                .iter()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(rs))
+            {
+                return Some(direct);
+            }
+            if let Some(base_id) = rs.strip_suffix("-light")
+                && let Some(base_entry) = theme_styles.iter().find(|e| {
+                    e.get("id").and_then(Value::as_str) == Some(base_id)
+                        && e.get("hasLightMode").and_then(Value::as_bool) == Some(true)
+                })
+            {
+                implied_light_variant = true;
+                return Some(base_entry);
+            }
+            None
+        })
+        .or_else(|| {
+            theme_styles
+                .iter()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some("dark"))
+        })
+        .or_else(|| theme_styles.first());
+
+    let resolved_style = matched_style_entry
+        .and_then(|e| e.get("id").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let has_light_variant = matched_style_entry
+        .and_then(|e| e.get("hasLightMode").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let req_glass_mode = if implied_light_variant {
+        "light"
+    } else {
+        normalize_glass_mode(prefs.glass_mode.as_deref())
+    };
+    let glass_mode = if has_light_variant && req_glass_mode == "light" {
+        "light"
+    } else {
+        "dark"
+    };
+    let effective_style_key = if !resolved_style.is_empty() && glass_mode == "light" && has_light_variant {
+        format!("{resolved_style}-light")
+    } else {
+        resolved_style.clone()
+    };
+
+    // Replay ancestor -> child: at each level, base `tokens` apply first, then
+    // that theme's own `styles[effective_style_key]` (if implemented).
+    let mut resolved_tokens = default_tokens_pt();
+    for doc in loaded.chain_docs.iter().rev() {
+        for (k, v) in extract_doc_tokens_pt(doc) {
+            resolved_tokens.insert(k, v);
+        }
+        if !effective_style_key.is_empty() {
+            for (k, v) in extract_style_tokens_pt(doc, &effective_style_key) {
+                resolved_tokens.insert(k, v);
+            }
+        }
+    }
+
+    let t = &resolved_tokens;
     let is_light = tok_str(t, "--color-scheme", "dark") == "light";
     let is_pixel = tok_str(t, "--display-color-mode", "none") != "none";
     let allow_accent = !is_pixel && tok_str(t, "--allow-accent-override", "true") != "false";
@@ -1052,7 +1368,7 @@ pub fn resolve_theme_in(base: &Path, theme_id: &str, prefs: &ThemeResolvePrefs) 
     let base_bd_style = tok_str(t, "--backdrop-style", "none");
     let is_glass = base_bd_style != "none";
     let (bd_style, bd_radius, bd_tint, bg_window) = if is_glass {
-        let style = match prefs.glass_style.as_deref() {
+        let bstyle = match prefs.glass_style.as_deref() {
             Some("blur") => "blur",
             Some("acrylic") => "acrylic",
             _ => base_bd_style,
@@ -1062,19 +1378,28 @@ pub fn resolve_theme_in(base: &Path, theme_id: &str, prefs: &ThemeResolvePrefs) 
             .filter(|&r| r >= 4)
             .unwrap_or_else(|| tok_px(t, "--backdrop-radius", 18).max(4));
         if let Some(gt_id) = prefs.glass_tint.as_deref() {
-            let (tint_argb, shell_bg) = resolve_glass_tint(gt_id);
+            let (tint_argb, shell_bg) = resolve_glass_tint(gt_id, is_light);
             (
-                style.to_string(),
+                bstyle.to_string(),
                 radius,
                 tint_argb.to_string(),
                 shell_bg.to_string(),
             )
         } else {
             (
-                style.to_string(),
+                bstyle.to_string(),
                 radius,
-                css_hex_to_argb_str(tok_str(t, "--backdrop-tint", "#0B101B58")),
-                tok_str(t, "--bg-window", "#0B101B24").to_string(),
+                css_hex_to_argb_str(tok_str(
+                    t,
+                    "--backdrop-tint",
+                    if is_light { "#EEF3FA5C" } else { "#0B101B58" },
+                )),
+                tok_str(
+                    t,
+                    "--bg-window",
+                    if is_light { "#F4F7FC54" } else { "#0B101B24" },
+                )
+                .to_string(),
             )
         }
     } else {
@@ -1188,11 +1513,14 @@ pub fn resolve_theme_in(base: &Path, theme_id: &str, prefs: &ThemeResolvePrefs) 
         "desktopTitle": tok_str(t, "--shell-desktop-title", "auto"),
     });
 
-    let meta = build_meta(&loaded.id, loaded.builtin, &loaded.root_doc, t);
+    let meta = build_meta(&loaded.id, loaded.builtin, &loaded.root_doc, t, &theme_styles);
 
     json!({
         "ok": true,
         "theme": loaded.id,
+        "style": resolved_style,
+        "glassMode": glass_mode,
+        "styles": theme_styles,
         "tokens": tokens_json,
         "chrome": chrome_json,
         "shell": shell_json,
@@ -1284,8 +1612,11 @@ pub fn validate_theme_json_in(
     if let Some(sv) = obj.get("schemaVersion").and_then(Value::as_u64)
         && sv != 1
         && sv != 2
+        && sv != 3
     {
-        errors.push(format!("Unsupported schemaVersion {sv} (supported: 1 or 2)"));
+        errors.push(format!(
+            "Unsupported schemaVersion {sv} (supported: 1, 2, or 3)"
+        ));
     }
 
     if let Some(ext) = obj.get("extends").and_then(Value::as_str)
@@ -1396,10 +1727,10 @@ pub fn validate_theme_json_in(
         };
     }
 
-    // Materialize a clean v2 disk JSON with `"unit": "pt"` and flat `"tokens"`
+    // Materialize a clean v3 disk JSON with `"unit": "pt"` and flat `"tokens"`
     // so C `libdui` + `deskd` and Rust/NSH load the exact same file.
     let mut disk = Map::new();
-    disk.insert("schemaVersion".into(), json!(2));
+    disk.insert("schemaVersion".into(), json!(3));
     disk.insert("id".into(), json!(id));
     disk.insert("name".into(), json!(id));
     let display_name = obj
@@ -1423,8 +1754,6 @@ pub fn validate_theme_json_in(
         && !ext.is_empty()
     {
         disk.insert("extends".into(), json!(ext));
-    } else {
-        disk.insert("extends".into(), json!("macos-dark"));
     }
     if let Some(seed) = obj.get("seed") {
         disk.insert("seed".into(), seed.clone());
@@ -1434,6 +1763,17 @@ pub fn validate_theme_json_in(
         tok_map.insert(k, Value::String(v));
     }
     disk.insert("tokens".into(), Value::Object(tok_map));
+    if let Some(styles) = obj.get("styles").and_then(Value::as_object) {
+        let mut clean_styles = Map::new();
+        for (sk, sv) in styles {
+            if is_valid_style_id(sk) && sv.is_object() {
+                clean_styles.insert(sk.clone(), sv.clone());
+            }
+        }
+        if !clean_styles.is_empty() {
+            disk.insert("styles".into(), Value::Object(clean_styles));
+        }
+    }
 
     ValidationReport {
         id,
@@ -1576,8 +1916,9 @@ mod tests {
 
     #[test]
     fn validates_ids_and_blocks_traversal() {
-        assert!(is_valid_theme_id("macos-dark"));
-        assert!(is_valid_theme_id("windows-11.dark_v2"));
+        assert!(is_valid_theme_id("macos"));
+        assert!(is_valid_theme_id("win11"));
+        assert!(is_valid_theme_id("custom.theme_v3"));
         assert!(!is_valid_theme_id(""));
         assert!(!is_valid_theme_id("../etc/passwd"));
         assert!(!is_valid_theme_id("foo/bar"));
@@ -1589,21 +1930,33 @@ mod tests {
     #[test]
     fn seed_derivation_install_resolve_and_uninstall_roundtrip() {
         let base = temp_dir("roundtrip");
-        // Seed a minimal built-in macos-dark base.
+        // Seed a minimal built-in macos base declaring dark + light + glass + glass-light.
         fs::write(
-            base.join("themes/macos-dark.json"),
-            r##"{"name":"macos-dark","displayName":"Dark","order":10,"tokens":{"--color-scheme":"dark","--bg-window":"#161619","--color-accent":"#0A84FF"}}"##,
+            base.join("themes/macos.json"),
+            r##"{
+                "schemaVersion": 3,
+                "unit": "pt",
+                "name": "macos",
+                "displayName": "macOS",
+                "order": 10,
+                "tokens": { "--color-scheme": "dark", "--bg-window": "#161619", "--color-accent": "#0A84FF" },
+                "styles": {
+                    "dark": { "--color-scheme": "dark", "--bg-window": "#161619" },
+                    "light": { "--color-scheme": "light", "--bg-window": "#F2F3F7" },
+                    "glass": { "--color-scheme": "dark", "--backdrop-style": "acrylic", "--bg-window": "#0B101B24" },
+                    "glass-light": { "--color-scheme": "light", "--backdrop-style": "acrylic", "--bg-window": "#F4F7FC54" }
+                }
+            }"##,
         )
         .unwrap();
 
-        // Install a tiny 10-line v2 seed theme with Windows right caption chrome.
+        // Install a custom v3 theme implementing ONLY `dark` + a future custom `eink` style.
         let custom = r##"{
-            "schemaVersion": 2,
+            "schemaVersion": 3,
             "id": "nord-win",
             "displayName": "Nord Fluent",
             "subtitle": "Arctic Blue",
             "author": "Creator",
-            "extends": "macos-dark",
             "seed": {
                 "colorScheme": "dark",
                 "surface": "#2E3440",
@@ -1611,37 +1964,106 @@ mod tests {
                 "text": "#ECEFF4"
             },
             "chrome": { "preset": "caption-right", "windowRadius": 8, "titlebarHeight": 32 },
-            "shell": { "dock": { "style": "full-taskbar", "indicator": "pill-bar" } }
+            "shell": { "dock": { "style": "full-taskbar", "indicator": "pill-bar" } },
+            "styles": {
+                "dark": {},
+                "eink": {
+                    "label": "E-Ink Paper",
+                    "sub": "High-Contrast Mono",
+                    "tokens": {
+                        "--color-scheme": "light",
+                        "--bg-window": "#F5F5F0",
+                        "--bg-titlebar": "#EAEAE2",
+                        "--text-primary": "#111111",
+                        "--color-accent": "#222222"
+                    }
+                }
+            }
         }"##;
 
         let inst = install_theme_in(&base, custom);
         assert_eq!(inst["ok"], true, "install failed: {inst}");
 
         // Rejects shadowing built-in id.
-        let shadow = custom.replace("nord-win", "macos-dark");
+        let shadow = custom.replace("nord-win", "macos");
         let shadow_res = install_theme_in(&base, &shadow);
         assert_eq!(shadow_res["ok"], false);
 
-        // Lists both built-in and custom theme.
+        // Lists both built-in and custom theme with each theme's OWN declared styles.
         let list = list_themes_in(&base);
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0]["id"], "macos-dark");
+        assert_eq!(list[0]["id"], "macos");
         assert_eq!(list[0]["builtin"], true);
+        let macos_styles: Vec<&str> = list[0]["styles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert_eq!(macos_styles, vec!["dark", "light", "glass"]);
+        assert_eq!(list[0]["styles"][2]["hasLightMode"], true);
+
         assert_eq!(list[1]["id"], "nord-win");
         assert_eq!(list[1]["builtin"], false);
         assert_eq!(list[1]["btnSide"], "right");
         assert_eq!(list[1]["btnStyle"], "caption");
+        let nord_styles: Vec<&str> = list[1]["styles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        // Only `dark` and `eink` are exposed — `light`, `glass`, `ar` are NOT faked.
+        assert_eq!(nord_styles, vec!["dark", "eink"]);
+        assert_eq!(list[1]["styles"][1]["label"], "E-Ink Paper");
 
-        // Resolves derived tokens + chrome + shell.
+        // Resolves `dark` with seed tokens preserved.
         let resolved = resolve_theme_in(&base, "nord-win", &ThemeResolvePrefs::default());
+        assert_eq!(resolved["style"], "dark");
         assert_eq!(resolved["tokens"]["--bg-window"], "#2E3440");
         assert_eq!(resolved["tokens"]["--color-accent"], "#88C0D0");
         assert_eq!(resolved["chrome"]["btnSide"], "right");
         assert_eq!(resolved["chrome"]["btnStyle"], "caption");
         assert_eq!(resolved["shell"]["dockStyle"], "full-taskbar");
 
+        // Resolves custom future style `eink` directly from theme declaration!
+        let eink = resolve_theme_in(
+            &base,
+            "nord-win",
+            &ThemeResolvePrefs { style: Some("eink".into()), ..Default::default() },
+        );
+        assert_eq!(eink["style"], "eink");
+        assert_eq!(eink["tokens"]["--bg-window"], "#F5F5F0");
+        assert_eq!(eink["tokens"]["--is-light"], true);
+        assert_eq!(eink["chrome"]["btnSide"], "right");
+
+        // Requesting an unimplemented style (`ar`) falls back cleanly to theme's default (`dark`).
+        let unimpl = resolve_theme_in(
+            &base,
+            "nord-win",
+            &ThemeResolvePrefs { style: Some("ar".into()), ..Default::default() },
+        );
+        assert_eq!(unimpl["style"], "dark");
+        assert_eq!(unimpl["tokens"]["--is-pixel"], false);
+        assert_eq!(unimpl["tokens"]["--bg-window"], "#2E3440");
+
+        // macos glass-light resolves cleanly because macos declared `glass-light`.
+        let glass_light = resolve_theme_in(
+            &base,
+            "macos",
+            &ThemeResolvePrefs {
+                style: Some("glass".into()),
+                glass_mode: Some("light".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(glass_light["style"], "glass");
+        assert_eq!(glass_light["glassMode"], "light");
+        assert_eq!(glass_light["tokens"]["--is-glass"], true);
+        assert_eq!(glass_light["tokens"]["--is-light"], true);
+
         // Cannot uninstall built-in; can uninstall user theme.
-        assert_eq!(uninstall_theme_in(&base, "macos-dark", false)["ok"], false);
+        assert_eq!(uninstall_theme_in(&base, "macos", false)["ok"], false);
         assert_eq!(uninstall_theme_in(&base, "nord-win", false)["ok"], true);
         assert_eq!(list_themes_in(&base).len(), 1);
 
@@ -1651,21 +2073,21 @@ mod tests {
     #[test]
     fn rejects_missing_close_button_and_low_contrast_warns() {
         let base = temp_dir("validate");
-        fs::write(base.join("themes/macos-dark.json"), r#"{"name":"macos-dark","tokens":{}}"#).unwrap();
+        fs::write(base.join("themes/macos.json"), r#"{"name":"macos","tokens":{}}"#).unwrap();
 
         let bad = r##"{
-            "schemaVersion": 2,
+            "schemaVersion": 3,
             "id": "no-close",
-            "extends": "macos-dark",
+            "extends": "macos",
             "tokens": { "--win-btn-order": "minimize,maximize" }
         }"##;
         let rep = validate_theme_json_in(&base, bad, true);
         assert!(!rep.errors.is_empty());
 
         let low_c = r##"{
-            "schemaVersion": 2,
+            "schemaVersion": 3,
             "id": "low-contrast",
-            "extends": "macos-dark",
+            "extends": "macos",
             "tokens": { "--bg-window": "#333333", "--text-primary": "#444444" }
         }"##;
         let rep2 = validate_theme_json_in(&base, low_c, true);

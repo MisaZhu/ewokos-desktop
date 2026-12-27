@@ -1,20 +1,62 @@
 // EwokOS Unified CSS Token Theme System (Single Source of Truth)
 //
-// Shared automatically across every NSH app via `./shared/theme`.
+// Two-tier layered architecture:
+//   - Theme (`macos`, `win11`, or custom user theme): structural identity
+//     (window chrome, caption buttons, dock/taskbar, corner radii, typography).
+//   - Style (`dark`, `light`, `glass`, `ar`): surface & optical appearance,
+//     supported by EVERY theme (plus `glassMode: "dark" | "light"` for Glass).
+//
+// Shared across every NSH app via `./shared/theme`.
 // Window chrome tokens (--win-radius, --win-titlebar-h, --win-border-w,
-// --win-pad-x, --traffic-size) match `deploy/themes/*.json` and `deskd` 1:1.
+// --win-pad-x, --traffic-size) match `etc/desk/themes/*.json` and `deskd` 1:1.
 
 import { host, signal } from "nsh";
 
-export type ThemeId =
-  | "macos-dark"
-  | "apple-light"
-  | "midnight-ocean"
-  | "emerald-noir"
-  | "prism-glass"
-  | "ar-green"
-  | "windows-11-dark"
-  | (string & {});
+export type ThemeId = "macos" | "win11" | (string & {});
+
+/** Open style identifier owned & declared by each theme's `styles` table. */
+export type StyleId = string;
+export type GlassMode = "dark" | "light";
+
+export interface StyleCatalogEntry {
+  readonly id: StyleId;
+  readonly label: string;
+  readonly sub: string;
+  readonly colorScheme: "dark" | "light";
+  readonly glass: boolean;
+  readonly pixel: boolean;
+  readonly hasLightMode?: boolean;
+  readonly chrome?: string;
+  readonly body?: string;
+  readonly accent?: string;
+}
+
+/** Fallback style descriptors for built-in themes before async `theme.list` completes. */
+export const BUILTIN_MACOS_STYLES: readonly StyleCatalogEntry[] = [
+  { id: "dark", label: "Dark", sub: "Opaque Dark", colorScheme: "dark", glass: false, pixel: false, hasLightMode: false, chrome: "#212126", body: "#161619", accent: "#0A84FF" },
+  { id: "light", label: "Light", sub: "Opaque Light", colorScheme: "light", glass: false, pixel: false, hasLightMode: false, chrome: "#E9EBF0", body: "#F2F3F7", accent: "#007AFF" },
+  { id: "glass", label: "Glass", sub: "Frosted Acrylic", colorScheme: "dark", glass: true, pixel: false, hasLightMode: true, chrome: "#1A2B48", body: "#0F1D33", accent: "#38BDF8" },
+  { id: "ar", label: "AR HUD", sub: "Optical Mono", colorScheme: "dark", glass: false, pixel: true, hasLightMode: false, chrome: "#041409", body: "#020804", accent: "#00FF41" },
+] as const;
+
+export const BUILTIN_WIN11_STYLES: readonly StyleCatalogEntry[] = [
+  { id: "dark", label: "Dark", sub: "Opaque Dark", colorScheme: "dark", glass: false, pixel: false, hasLightMode: false, chrome: "#202020", body: "#202020", accent: "#60CDFF" },
+  { id: "light", label: "Light", sub: "Opaque Light", colorScheme: "light", glass: false, pixel: false, hasLightMode: false, chrome: "#F3F3F3", body: "#F3F3F3", accent: "#0067C0" },
+  { id: "glass", label: "Glass", sub: "Frosted Acrylic", colorScheme: "dark", glass: true, pixel: false, hasLightMode: true, chrome: "#1C1C1C", body: "#141820", accent: "#60CDFF" },
+  { id: "ar", label: "AR HUD", sub: "Optical Mono", colorScheme: "dark", glass: false, pixel: true, hasLightMode: false, chrome: "#041409", body: "#020804", accent: "#00FF41" },
+] as const;
+
+export function normalizeStyle(raw?: string | null): StyleId {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return "dark";
+}
+
+export function normalizeGlassMode(raw?: string | null): GlassMode {
+  return raw === "light" ? "light" : "dark";
+}
 
 export interface ThemeCatalogEntry {
   readonly id: string;
@@ -36,6 +78,7 @@ export interface ThemeCatalogEntry {
   readonly dockStyle?: "floating-pill" | "full-taskbar";
   readonly allowAccentOverride?: boolean;
   readonly extends?: string | null;
+  readonly styles?: readonly StyleCatalogEntry[];
 }
 
 export interface ThemeChromeSpec {
@@ -67,6 +110,9 @@ export interface ThemeShellSpec {
 
 export interface ResolvedThemePayload {
   readonly theme: string;
+  readonly style?: StyleId;
+  readonly glassMode?: GlassMode;
+  readonly styles?: readonly StyleCatalogEntry[];
   readonly tokens: ThemeTokens;
   readonly chrome?: ThemeChromeSpec;
   readonly shell?: ThemeShellSpec;
@@ -78,6 +124,8 @@ export type GlassTintId = "obsidian" | "glacier" | "aurora" | "nebula" | "clear"
 
 export interface ThemePrefs {
   theme: string;
+  style: StyleId;
+  glassMode: GlassMode;
   accent: string;
   arTint?: string;
   glassStyle: GlassStyle;
@@ -121,26 +169,97 @@ export interface GlassTintSpec {
   readonly id: GlassTintId;
   readonly label: string;
   readonly argb: string;
+  readonly argbLight: string;
   readonly swatch: string;
   readonly shellBg: string;
+  readonly shellBgLight: string;
 }
 
 export const GLASS_TINTS: readonly GlassTintSpec[] = [
-  { id: "obsidian", label: "Obsidian", argb: "0x580B101B", swatch: "#162033", shellBg: "#0B101B24" },
-  { id: "glacier", label: "Glacier", argb: "0x4C122A44", swatch: "#2563EB", shellBg: "#0E223A20" },
-  { id: "aurora", label: "Aurora", argb: "0x4C102E2B", swatch: "#10B981", shellBg: "#0B242120" },
-  { id: "nebula", label: "Nebula", argb: "0x5423123A", swatch: "#8B5CF6", shellBg: "#1E103224" },
-  { id: "clear", label: "Clear", argb: "0x180F172A", swatch: "#64748B", shellBg: "#0B101B12" },
+  {
+    id: "obsidian",
+    label: "Obsidian",
+    argb: "0x580B101B",
+    argbLight: "0x5CEEF3FA",
+    swatch: "#162033",
+    shellBg: "#0B101B24",
+    shellBgLight: "#F4F7FC54",
+  },
+  {
+    id: "glacier",
+    label: "Glacier",
+    argb: "0x4C122A44",
+    argbLight: "0x54E4F0FF",
+    swatch: "#2563EB",
+    shellBg: "#0E223A20",
+    shellBgLight: "#EAF3FF4E",
+  },
+  {
+    id: "aurora",
+    label: "Aurora",
+    argb: "0x4C102E2B",
+    argbLight: "0x54E4F8F2",
+    swatch: "#10B981",
+    shellBg: "#0B242120",
+    shellBgLight: "#EAFBF54E",
+  },
+  {
+    id: "nebula",
+    label: "Nebula",
+    argb: "0x5423123A",
+    argbLight: "0x54F1EAFF",
+    swatch: "#8B5CF6",
+    shellBg: "#1E103224",
+    shellBgLight: "#F5F0FF4E",
+  },
+  {
+    id: "clear",
+    label: "Clear",
+    argb: "0x180F172A",
+    argbLight: "0x24FFFFFF",
+    swatch: "#64748B",
+    shellBg: "#0B101B12",
+    shellBgLight: "#FFFFFF34",
+  },
 ] as const;
 
 export const THEME_LIST: readonly ThemeCatalogEntry[] = [
-  { id: "macos-dark", label: "Dark", sub: "Graphite", builtin: true, removable: false, colorScheme: "dark", chrome: "#24272e", body: "#16171b", accent: "#0a84ff", glass: false, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
-  { id: "apple-light", label: "Light", sub: "Silver", builtin: true, removable: false, colorScheme: "light", chrome: "#eceef3", body: "#f5f6f8", accent: "#007aff", glass: false, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
-  { id: "midnight-ocean", label: "Midnight", sub: "Sapphire", builtin: true, removable: false, colorScheme: "dark", chrome: "#182740", body: "#0e1729", accent: "#38bdf8", glass: false, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
-  { id: "emerald-noir", label: "Emerald", sub: "Forest", builtin: true, removable: false, colorScheme: "dark", chrome: "#162a25", body: "#0d1a17", accent: "#34d399", glass: false, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
-  { id: "prism-glass", label: "Glass", sub: "Acrylic Blur", builtin: true, removable: false, colorScheme: "dark", chrome: "#1A2B48CC", body: "#0F1D3399", accent: "#38bdf8", glass: true, pixel: false, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: true },
-  { id: "ar-green", label: "AR Pixel", sub: "Green HUD", builtin: true, removable: false, colorScheme: "dark", chrome: "#001406", body: "#000000", accent: "#00FF41", glass: false, pixel: true, btnSide: "left", btnStyle: "traffic-light", dockStyle: "floating-pill", allowAccentOverride: false },
-  { id: "windows-11-dark", label: "Windows 11", sub: "Fluent Dark", builtin: true, removable: false, colorScheme: "dark", chrome: "#202020", body: "#1C1C1C", accent: "#60CDFF", glass: false, pixel: false, btnSide: "right", btnStyle: "caption", dockStyle: "full-taskbar", allowAccentOverride: true },
+  {
+    id: "macos",
+    label: "macOS",
+    sub: "Aqua · Dock",
+    builtin: true,
+    removable: false,
+    colorScheme: "dark",
+    chrome: "#24272E",
+    body: "#16171B",
+    accent: "#0A84FF",
+    glass: false,
+    pixel: false,
+    btnSide: "left",
+    btnStyle: "traffic-light",
+    dockStyle: "floating-pill",
+    allowAccentOverride: true,
+    styles: BUILTIN_MACOS_STYLES,
+  },
+  {
+    id: "win11",
+    label: "Windows 11",
+    sub: "Fluent · Taskbar",
+    builtin: true,
+    removable: false,
+    colorScheme: "dark",
+    chrome: "#202020",
+    body: "#1C1C1C",
+    accent: "#60CDFF",
+    glass: false,
+    pixel: false,
+    btnSide: "right",
+    btnStyle: "caption",
+    dockStyle: "full-taskbar",
+    allowAccentOverride: true,
+    styles: BUILTIN_WIN11_STYLES,
+  },
 ] as const;
 
 export const ACCENT_LIST = [
@@ -153,7 +272,9 @@ export const ACCENT_LIST = [
 ] as const;
 
 export const DEFAULT_THEME_PREFS: ThemePrefs = {
-  theme: "macos-dark",
+  theme: "macos",
+  style: "dark",
+  glassMode: "dark",
   accent: "#0a84ff",
   arTint: DEFAULT_AR_TINT,
   glassStyle: "acrylic",
@@ -161,7 +282,7 @@ export const DEFAULT_THEME_PREFS: ThemePrefs = {
   glassTint: "obsidian",
 };
 
-// Shared Prism-grade window geometry metrics in logical points (mirrors deploy/themes/*.json @ 2x)
+// Shared window geometry metrics in logical points (mirrors etc/desk/themes/*.json)
 export const WIN_METRICS = {
   "--win-radius": 10,
   "--win-titlebar-h": 28,
@@ -173,6 +294,15 @@ export const WIN_METRICS = {
   "--radius-card": 10,
   "--radius-control": 8,
   "--radius-pill": 10,
+} as const;
+
+export const WIN11_METRICS = {
+  ...WIN_METRICS,
+  "--win-radius": 8,
+  "--win-titlebar-h": 32,
+  "--radius-card": 6,
+  "--radius-control": 4,
+  "--radius-pill": 4,
 } as const;
 
 export interface ThemeTokens {
@@ -234,7 +364,16 @@ export interface ThemeTokens {
 }
 
 const resolvedThemeCache = new Map<string, ResolvedThemePayload>();
+const latestByTheme = new Map<string, ResolvedThemePayload>();
 const themeCacheVersion = signal<number>(0);
+
+function themeCacheKey(id: string, style?: StyleId, glassMode?: GlassMode): string {
+  const rawSt = typeof style === "string" ? style.trim() : "";
+  const isLightAlias = rawSt === "glass-light";
+  const st = isLightAlias ? "glass" : rawSt;
+  const gm = isLightAlias ? "light" : normalizeGlassMode(glassMode);
+  return `${id}::${st}::${gm}`;
+}
 
 export function registerResolvedTheme(raw: unknown): ResolvedThemePayload | null {
   if (!raw || typeof raw !== "object") return null;
@@ -242,26 +381,58 @@ export function registerResolvedTheme(raw: unknown): ResolvedThemePayload | null
   const id = typeof obj.theme === "string" && obj.theme ? obj.theme : "";
   const tokens = obj.tokens as ThemeTokens | undefined;
   if (!id || !tokens || typeof tokens !== "object") return null;
+  const style = typeof obj.style === "string" ? obj.style.trim() : "";
+  const glassMode = normalizeGlassMode(
+    typeof obj.glassMode === "string"
+      ? obj.glassMode
+      : tokens["--is-light"]
+        ? "light"
+        : "dark",
+  );
+  const meta = obj.meta as ThemeCatalogEntry | undefined;
+  const styles = Array.isArray(obj.styles)
+    ? (obj.styles as StyleCatalogEntry[])
+    : Array.isArray(meta?.styles)
+      ? meta.styles
+      : undefined;
   const payload: ResolvedThemePayload = {
     theme: id,
+    style,
+    glassMode,
+    styles,
     tokens,
     chrome: obj.chrome as ThemeChromeSpec | undefined,
     shell: obj.shell as ThemeShellSpec | undefined,
-    meta: obj.meta as ThemeCatalogEntry | undefined,
+    meta,
   };
-  resolvedThemeCache.set(id, payload);
+  resolvedThemeCache.set(themeCacheKey(id, style, glassMode), payload);
+  latestByTheme.set(id, payload);
   themeCacheVersion.set(themeCacheVersion() + 1);
   return payload;
 }
 
-export function getResolvedTheme(id: string): ResolvedThemePayload | undefined {
+export function getResolvedTheme(
+  id: string,
+  style?: StyleId,
+  glassMode?: GlassMode,
+): ResolvedThemePayload | undefined {
   // Read version signal so reactive views re-evaluate when async resolve completes.
   themeCacheVersion();
-  return resolvedThemeCache.get(id);
+  if (style !== undefined) {
+    return resolvedThemeCache.get(themeCacheKey(id, style, glassMode));
+  }
+  return latestByTheme.get(id);
 }
 
 export function evictResolvedTheme(id: string): void {
-  if (resolvedThemeCache.delete(id)) {
+  let removed = latestByTheme.delete(id);
+  for (const k of Array.from(resolvedThemeCache.keys())) {
+    if (k.startsWith(`${id}::`)) {
+      resolvedThemeCache.delete(k);
+      removed = true;
+    }
+  }
+  if (removed) {
     themeCacheVersion.set(themeCacheVersion() + 1);
   }
 }
@@ -284,14 +455,26 @@ export async function fetchResolvedTheme(
   prefs?: Partial<ThemePrefs>,
 ): Promise<ResolvedThemePayload | null> {
   try {
+    const reqStyle =
+      typeof prefs?.style === "string" ? prefs.style.trim() : DEFAULT_THEME_PREFS.style;
+    const reqGlassMode = normalizeGlassMode(prefs?.glassMode);
     const res = (await host.call("ewok.theme.resolve", {
       theme: id,
+      ...(reqStyle ? { style: reqStyle } : {}),
+      glassMode: reqGlassMode,
       ...(prefs?.accent ? { accent: prefs.accent } : {}),
+      ...(prefs?.arTint ? { arTint: prefs.arTint } : {}),
       ...(prefs?.glassStyle ? { glassStyle: prefs.glassStyle } : {}),
       ...(typeof prefs?.glassRadius === "number" ? { glassRadius: prefs.glassRadius } : {}),
       ...(prefs?.glassTint ? { glassTint: prefs.glassTint } : {}),
     })) as unknown;
-    return registerResolvedTheme(res);
+    const registered = registerResolvedTheme(res);
+    // Also alias under the requested `(id, reqStyle, reqGlassMode)` key when the
+    // backend fell back to the theme's own default style, preventing refetch loops.
+    if (registered && registered.style !== reqStyle) {
+      resolvedThemeCache.set(themeCacheKey(id, reqStyle, reqGlassMode), registered);
+    }
+    return registered;
   } catch {
     return null;
   }
@@ -301,15 +484,14 @@ export function glassTintById(id?: string): GlassTintSpec {
   return GLASS_TINTS.find((t) => t.id === id) ?? GLASS_TINTS[0];
 }
 
-function resolveAccent(theme: string, accent?: string): string {
-  // Monochrome green AR glasses HUD stays locked to single-wavelength phosphor green.
-  if (theme === "ar-green") return "#00FF41";
+function resolveAccent(theme: string, style: StyleId, isLight: boolean, accent?: string): string {
+  // Monochrome AR HUD stays locked to single-wavelength phosphor green
+  // (compositor arTint shifts the optical filter color on top).
+  if (style === "ar") return "#00FF41";
   if (accent && /^#[0-9a-fA-F]{6}$/.test(accent)) return accent;
-  if (theme === "apple-light") return "#007aff";
-  if (theme === "midnight-ocean" || theme === "prism-glass") return "#38bdf8";
-  if (theme === "emerald-noir") return "#34d399";
-  if (theme === "windows-11-dark") return "#60CDFF";
-  return "#0a84ff";
+  if (theme === "win11") return isLight ? "#0067C0" : "#60CDFF";
+  if (style === "glass") return isLight ? "#007AFF" : "#38BDF8";
+  return isLight ? "#007AFF" : "#0A84FF";
 }
 
 function hexWithAlpha(hex: string, aa: string): string {
@@ -331,9 +513,13 @@ function bestTextOnAccent(hex: string): string {
 
 export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
   const theme = prefs.theme ?? DEFAULT_THEME_PREFS.theme;
-  const cached = getResolvedTheme(theme);
+  const rawStyle = typeof prefs.style === "string" ? prefs.style.trim() : DEFAULT_THEME_PREFS.style;
+  const style = rawStyle === "glass-light" ? "glass" : rawStyle;
+  const glassMode = rawStyle === "glass-light" ? "light" : normalizeGlassMode(prefs.glassMode);
+  const cached = getResolvedTheme(theme, style, glassMode) ?? getResolvedTheme(theme);
   if (cached?.tokens) {
     const base = cached.tokens;
+    const isLight = base["--is-light"];
     const allowAccent =
       !base["--is-pixel"] && cached.meta?.allowAccentOverride !== false;
     const liveAccent =
@@ -356,13 +542,14 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
           : base["--backdrop-radius"];
       return {
         ...base,
-        "--bg-window": gt ? gt.shellBg : base["--bg-window"],
+        "--bg-window": gt ? (isLight ? gt.shellBgLight : gt.shellBg) : base["--bg-window"],
         "--bg-active": liveAccentSoft,
         "--color-accent": liveAccent,
         "--color-accent-soft": liveAccentSoft,
+        "--text-on-accent": bestTextOnAccent(liveAccent),
         "--backdrop-style": bStyle,
         "--backdrop-radius": bRad,
-        "--backdrop-tint": gt ? gt.argb : base["--backdrop-tint"],
+        "--backdrop-tint": gt ? (isLight ? gt.argbLight : gt.argb) : base["--backdrop-tint"],
       };
     }
 
@@ -378,62 +565,19 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
     return base;
   }
 
-  const accent = resolveAccent(theme, prefs.accent);
-  const accentSoft = hexWithAlpha(accent, "28");
+  // Local fallback before async `ewok.theme.resolve` completes
+  const isWin11 = theme === "win11";
+  const metrics = isWin11 ? WIN11_METRICS : WIN_METRICS;
+  const uiStyle: "macos" | "fluent" = isWin11 ? "fluent" : "macos";
+  const isLight = style === "light" || (style === "glass" && glassMode === "light");
+  const accent = resolveAccent(theme, style, isLight, prefs.accent);
+  const accentSoft = hexWithAlpha(accent, style === "ar" ? "2B" : "28");
+  const textOnAccent = style === "ar" ? "#020A04" : bestTextOnAccent(accent);
 
-  if (theme === "windows-11-dark") {
+  if (style === "ar") {
     return {
-      ...WIN_METRICS,
-      "--win-radius": 8,
-      "--win-titlebar-h": 32,
-      "--radius-card": 6,
-      "--radius-control": 4,
-      "--radius-pill": 4,
-      "--is-light": false,
-      "--is-glass": false,
-      "--is-pixel": false,
-      "--ui-style": "fluent",
-      "--bg-window": "#202020",
-      "--bg-titlebar": "#202020",
-      "--bg-sidebar": "#202020",
-      "--bg-inspector": "#202020",
-      "--bg-card": "#2B2B2B",
-      "--bg-surface": "#323232",
-      "--bg-control": "#383838",
-      "--bg-control-hover": "#424242",
-      "--bg-control-active": "#4C4C4C",
-      "--bg-field": "#1F1F1F",
-      "--bg-zebra": "#FFFFFF06",
-      "--bg-hover": "#FFFFFF0D",
-      "--bg-active": accentSoft,
-      "--bg-stage": "#121212",
-      "--border-outer": "#FFFFFF24",
-      "--border-inner": "#00000000",
-      "--border-hairline": "#FFFFFF12",
-      "--border-control": "#FFFFFF1C",
-      "--text-primary": "#FFFFFF",
-      "--text-secondary": "#D2D2D2",
-      "--text-muted": "#9E9E9E",
-      "--text-disabled": "#666666",
-      "--text-on-accent": "#000000",
-      "--color-accent": accent,
-      "--color-accent-soft": accentSoft,
-      "--color-success": "#6CCB5F",
-      "--color-success-soft": "#6CCB5F24",
-      "--color-warning": "#FCE100",
-      "--color-warning-soft": "#FCE10024",
-      "--color-danger": "#FF99A4",
-      "--color-danger-soft": "#FF99A424",
-      "--color-icon": "#F3F3F3",
-      "--backdrop-style": "none",
-      "--backdrop-radius": 0,
-      "--backdrop-tint": "0x00000000",
-    };
-  }
-
-  if (theme === "ar-green") {
-    return {
-      ...WIN_METRICS,
+      ...metrics,
+      "--ui-style": uiStyle,
       "--is-light": false,
       "--is-glass": false,
       "--is-pixel": true,
@@ -475,12 +619,57 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
     };
   }
 
-  if (theme === "prism-glass") {
+  if (style === "glass") {
     const gt = glassTintById(prefs.glassTint);
     const bStyle = prefs.glassStyle === "blur" ? "blur" : "acrylic";
     const bRad = typeof prefs.glassRadius === "number" && prefs.glassRadius >= 4 ? prefs.glassRadius : 18;
+    if (glassMode === "light") {
+      return {
+        ...metrics,
+        "--ui-style": uiStyle,
+        "--is-light": true,
+        "--is-glass": true,
+        "--is-pixel": false,
+        "--bg-window": gt.shellBgLight,
+        "--bg-titlebar": "#F5F7FCA8",
+        "--bg-sidebar": "#EFF2F990",
+        "--bg-inspector": "#F2F5FB8A",
+        "--bg-card": "#FFFFFF9E",
+        "--bg-surface": "#FFFFFF78",
+        "--bg-control": "#FFFFFF8A",
+        "--bg-control-hover": "#FFFFFFB8",
+        "--bg-control-active": "#FFFFFFD8",
+        "--bg-field": "#FFFFFFA6",
+        "--bg-zebra": "#00000006",
+        "--bg-hover": "#0000000C",
+        "--bg-active": accentSoft,
+        "--bg-stage": "#E4EAF354",
+        "--border-outer": "#00000028",
+        "--border-inner": "#FFFFFFC0",
+        "--border-hairline": "#00000018",
+        "--border-control": "#00000024",
+        "--text-primary": "#1A1C20",
+        "--text-secondary": "#4B505B",
+        "--text-muted": "#727885",
+        "--text-disabled": "#9BA1AE",
+        "--text-on-accent": textOnAccent,
+        "--color-accent": accent,
+        "--color-accent-soft": accentSoft,
+        "--color-success": isWin11 ? "#0F7B0F" : "#248A3D",
+        "--color-success-soft": "#248A3D1F",
+        "--color-warning": isWin11 ? "#9D5D00" : "#C96A00",
+        "--color-warning-soft": "#C96A001F",
+        "--color-danger": isWin11 ? "#C42B1C" : "#D70015",
+        "--color-danger-soft": "#D700151F",
+        "--color-icon": "#262930",
+        "--backdrop-style": bStyle,
+        "--backdrop-radius": bRad,
+        "--backdrop-tint": gt.argbLight,
+      };
+    }
     return {
-      ...WIN_METRICS,
+      ...metrics,
+      "--ui-style": uiStyle,
       "--is-light": false,
       "--is-glass": true,
       "--is-pixel": false,
@@ -506,14 +695,14 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
       "--text-secondary": "#CBD5E1",
       "--text-muted": "#94A3B8",
       "--text-disabled": "#64748B",
-      "--text-on-accent": "#FFFFFF",
+      "--text-on-accent": textOnAccent,
       "--color-accent": accent,
       "--color-accent-soft": accentSoft,
-      "--color-success": "#34D399",
+      "--color-success": isWin11 ? "#6CCB5F" : "#34D399",
       "--color-success-soft": "#34D39926",
-      "--color-warning": "#FBBF24",
+      "--color-warning": isWin11 ? "#FCE100" : "#FBBF24",
       "--color-warning-soft": "#FBBF2426",
-      "--color-danger": "#FB7185",
+      "--color-danger": isWin11 ? "#FF99A4" : "#FB7185",
       "--color-danger-soft": "#FB718526",
       "--color-icon": "#E2E8F0",
       "--backdrop-style": bStyle,
@@ -522,9 +711,54 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
     };
   }
 
-  if (theme === "apple-light") {
+  if (style === "light") {
+    if (isWin11) {
+      return {
+        ...metrics,
+        "--ui-style": "fluent",
+        "--is-light": true,
+        "--is-glass": false,
+        "--is-pixel": false,
+        "--bg-window": "#F3F3F3",
+        "--bg-titlebar": "#F3F3F3",
+        "--bg-sidebar": "#ECECEC",
+        "--bg-inspector": "#EFEFEF",
+        "--bg-card": "#FFFFFF",
+        "--bg-surface": "#F9F9F9",
+        "--bg-control": "#FFFFFF",
+        "--bg-control-hover": "#F0F0F0",
+        "--bg-control-active": "#E5E5E5",
+        "--bg-field": "#FFFFFF",
+        "--bg-zebra": "#00000005",
+        "--bg-hover": "#0000000A",
+        "--bg-active": accentSoft,
+        "--bg-stage": "#E8E8E8",
+        "--border-outer": "#00000024",
+        "--border-inner": "#FFFFFF00",
+        "--border-hairline": "#E5E5E5",
+        "--border-control": "#CCCCCC",
+        "--text-primary": "#1A1A1A",
+        "--text-secondary": "#5C5C5C",
+        "--text-muted": "#757575",
+        "--text-disabled": "#A6A6A6",
+        "--text-on-accent": textOnAccent,
+        "--color-accent": accent,
+        "--color-accent-soft": accentSoft,
+        "--color-success": "#0F7B0F",
+        "--color-success-soft": "#0F7B0F1F",
+        "--color-warning": "#9D5D00",
+        "--color-warning-soft": "#9D5D001F",
+        "--color-danger": "#C42B1C",
+        "--color-danger-soft": "#C42B1C1F",
+        "--color-icon": "#1A1A1A",
+        "--backdrop-style": "none",
+        "--backdrop-radius": 0,
+        "--backdrop-tint": "0x00000000",
+      };
+    }
     return {
-      ...WIN_METRICS,
+      ...metrics,
+      "--ui-style": "macos",
       "--is-light": true,
       "--is-glass": false,
       "--is-pixel": false,
@@ -550,7 +784,7 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
       "--text-secondary": "#515154",
       "--text-muted": "#7C7C84",
       "--text-disabled": "#A1A1AA",
-      "--text-on-accent": "#FFFFFF",
+      "--text-on-accent": textOnAccent,
       "--color-accent": accent,
       "--color-accent-soft": accentSoft,
       "--color-success": "#248A3D",
@@ -566,97 +800,56 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
     };
   }
 
-  if (theme === "midnight-ocean") {
+  // style === "dark"
+  if (isWin11) {
     return {
-      ...WIN_METRICS,
+      ...metrics,
+      "--ui-style": "fluent",
       "--is-light": false,
       "--is-glass": false,
       "--is-pixel": false,
-      "--bg-window": "#0D1526",
-      "--bg-titlebar": "#14213B",
-      "--bg-sidebar": "#111C33",
-      "--bg-inspector": "#101A2F",
-      "--bg-card": "#162440",
-      "--bg-surface": "#1D2F52",
-      "--bg-control": "#243963",
-      "--bg-control-hover": "#2E487A",
-      "--bg-control-active": "#36548D",
-      "--bg-field": "#0F1A30",
+      "--bg-window": "#202020",
+      "--bg-titlebar": "#202020",
+      "--bg-sidebar": "#1B1B1B",
+      "--bg-inspector": "#1D1D1D",
+      "--bg-card": "#2A2A2A",
+      "--bg-surface": "#323232",
+      "--bg-control": "#383838",
+      "--bg-control-hover": "#424242",
+      "--bg-control-active": "#4C4C4C",
+      "--bg-field": "#1F1F1F",
       "--bg-zebra": "#FFFFFF06",
-      "--bg-hover": "#FFFFFF0E",
+      "--bg-hover": "#FFFFFF0D",
       "--bg-active": accentSoft,
-      "--bg-stage": "#080E1B",
-      "--border-outer": "#020617AA",
-      "--border-inner": "#38BDF824",
-      "--border-hairline": "#233659",
-      "--border-control": "#2F4670",
-      "--text-primary": "#F0F7FF",
-      "--text-secondary": "#94ACC9",
-      "--text-muted": "#657D9E",
-      "--text-disabled": "#475E7E",
-      "--text-on-accent": "#FFFFFF",
+      "--bg-stage": "#121212",
+      "--border-outer": "#FFFFFF24",
+      "--border-inner": "#00000000",
+      "--border-hairline": "#FFFFFF12",
+      "--border-control": "#FFFFFF1C",
+      "--text-primary": "#FFFFFF",
+      "--text-secondary": "#D2D2D2",
+      "--text-muted": "#9E9E9E",
+      "--text-disabled": "#666666",
+      "--text-on-accent": textOnAccent,
       "--color-accent": accent,
       "--color-accent-soft": accentSoft,
-      "--color-success": "#34D399",
-      "--color-success-soft": "#34D39924",
-      "--color-warning": "#FBBF24",
-      "--color-warning-soft": "#FBBF2424",
-      "--color-danger": "#FB7185",
-      "--color-danger-soft": "#FB718524",
-      "--color-icon": "#CBD5E1",
+      "--color-success": "#6CCB5F",
+      "--color-success-soft": "#6CCB5F24",
+      "--color-warning": "#FCE100",
+      "--color-warning-soft": "#FCE10024",
+      "--color-danger": "#FF99A4",
+      "--color-danger-soft": "#FF99A424",
+      "--color-icon": "#F3F3F3",
       "--backdrop-style": "none",
       "--backdrop-radius": 0,
       "--backdrop-tint": "0x00000000",
     };
   }
 
-  if (theme === "emerald-noir") {
-    return {
-      ...WIN_METRICS,
-      "--is-light": false,
-      "--is-glass": false,
-      "--is-pixel": false,
-      "--bg-window": "#0C1714",
-      "--bg-titlebar": "#132621",
-      "--bg-sidebar": "#10201C",
-      "--bg-inspector": "#0F1D19",
-      "--bg-card": "#152924",
-      "--bg-surface": "#1C362F",
-      "--bg-control": "#224239",
-      "--bg-control-hover": "#2B5247",
-      "--bg-control-active": "#346356",
-      "--bg-field": "#0E1C18",
-      "--bg-zebra": "#FFFFFF06",
-      "--bg-hover": "#FFFFFF0E",
-      "--bg-active": accentSoft,
-      "--bg-stage": "#070F0D",
-      "--border-outer": "#020D0AAA",
-      "--border-inner": "#34D39924",
-      "--border-hairline": "#203B34",
-      "--border-control": "#2C4F45",
-      "--text-primary": "#ECFDF5",
-      "--text-secondary": "#90B5A8",
-      "--text-muted": "#608578",
-      "--text-disabled": "#436459",
-      "--text-on-accent": "#FFFFFF",
-      "--color-accent": accent,
-      "--color-accent-soft": accentSoft,
-      "--color-success": "#34D399",
-      "--color-success-soft": "#34D39924",
-      "--color-warning": "#FBBF24",
-      "--color-warning-soft": "#FBBF2424",
-      "--color-danger": "#FB7185",
-      "--color-danger-soft": "#FB718524",
-      "--color-icon": "#D1FAE5",
-      "--backdrop-style": "none",
-      "--backdrop-radius": 0,
-      "--backdrop-tint": "0x00000000",
-    };
-  }
-
-  // Default: macos-dark
+  // Default: macos + dark
   return {
-    ...WIN_METRICS,
+    ...metrics,
+    "--ui-style": "macos",
     "--is-light": false,
     "--is-glass": false,
     "--is-pixel": false,
@@ -682,7 +875,7 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
     "--text-secondary": "#A1A1AA",
     "--text-muted": "#71717A",
     "--text-disabled": "#52525B",
-    "--text-on-accent": "#FFFFFF",
+    "--text-on-accent": textOnAccent,
     "--color-accent": accent,
     "--color-accent-soft": accentSoft,
     "--color-success": "#30D158",
@@ -698,12 +891,15 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
   };
 }
 
-export async function applyWindowBackdrop(tokens: ThemeTokens, override?: {
-  style?: "acrylic" | "blur" | "none";
-  radius?: number;
-  tint?: string | number;
-  cornerRadius?: number;
-}) {
+export async function applyWindowBackdrop(
+  tokens: ThemeTokens,
+  override?: {
+    style?: "acrylic" | "blur" | "none";
+    radius?: number;
+    tint?: string | number;
+    cornerRadius?: number;
+  },
+) {
   const style = override?.style ?? tokens["--backdrop-style"];
   const radius = override?.radius ?? tokens["--backdrop-radius"];
   const tint = override?.tint ?? tokens["--backdrop-tint"];
@@ -737,11 +933,28 @@ export function createThemeStore(opts?: {
   const mergePrefs = (raw: Partial<ThemePrefs> | null | undefined): ThemePrefs => {
     const cur = prefsSig();
     if (!raw || typeof raw !== "object") return cur;
+    const rawStyle = typeof raw.style === "string" ? raw.style.trim() : cur.style;
+    const isGlassLightAlias = rawStyle === "glass-light";
     return {
       theme: typeof raw.theme === "string" && raw.theme ? raw.theme : cur.theme,
+      style: isGlassLightAlias ? "glass" : rawStyle,
+      glassMode: isGlassLightAlias
+        ? "light"
+        : raw.glassMode === "light" || raw.glassMode === "dark"
+          ? raw.glassMode
+          : cur.glassMode,
       accent: typeof raw.accent === "string" && raw.accent ? raw.accent : cur.accent,
-      glassStyle: raw.glassStyle === "blur" ? "blur" : raw.glassStyle === "acrylic" ? "acrylic" : cur.glassStyle,
-      glassRadius: typeof raw.glassRadius === "number" && raw.glassRadius >= 4 ? raw.glassRadius : cur.glassRadius,
+      arTint: typeof raw.arTint === "string" && raw.arTint ? raw.arTint : cur.arTint,
+      glassStyle:
+        raw.glassStyle === "blur"
+          ? "blur"
+          : raw.glassStyle === "acrylic"
+            ? "acrylic"
+            : cur.glassStyle,
+      glassRadius:
+        typeof raw.glassRadius === "number" && raw.glassRadius >= 4
+          ? raw.glassRadius
+          : cur.glassRadius,
       glassTint:
         raw.glassTint && GLASS_TINTS.some((g) => g.id === raw.glassTint)
           ? raw.glassTint
@@ -801,11 +1014,11 @@ export function createThemeStore(opts?: {
       readText("/tmp/desk-theme.txt"),
     ]);
 
-    let etcTheme: string | undefined;
+    let etcBoot: Partial<ThemePrefs> | null = null;
     if (etcThemeText) {
       try {
-        const parsed = JSON.parse(etcThemeText) as { theme?: string };
-        if (typeof parsed.theme === "string" && parsed.theme) etcTheme = parsed.theme;
+        const parsed = JSON.parse(etcThemeText) as Partial<ThemePrefs>;
+        if (parsed && typeof parsed === "object") etcBoot = parsed;
       } catch {}
     }
 
@@ -828,7 +1041,7 @@ export function createThemeStore(opts?: {
     // Priority (lowest -> highest): boot theme.json < saved settings.json
     // < live RAM /tmp/desk-settings.json < live RAM /tmp/desk-theme.txt
     const merged = mergePrefs({
-      ...(etcTheme ? { theme: etcTheme } : {}),
+      ...(etcBoot ?? {}),
       ...(saved ?? {}),
       ...(live ?? {}),
       ...(liveTheme ? { theme: liveTheme } : {}),
@@ -847,7 +1060,7 @@ export function createThemeStore(opts?: {
     }
     const next = mergePrefs(raw);
     commit(next);
-    if (!raw.resolvedTheme && !getResolvedTheme(next.theme)) {
+    if (!raw.resolvedTheme && !getResolvedTheme(next.theme, next.style, next.glassMode)) {
       void fetchResolvedTheme(next.theme, next).then((res) => {
         if (res) commit(prefsSig());
       });
