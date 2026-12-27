@@ -506,7 +506,7 @@ $(EWOK_OUT)/cpuboost: $(call ewok_objs,sbin/cpuboost) | $(EWOK_OUT)
 
 TCC_SRCS = $(wildcard bin/tcc/*.c)
 TCC_OBJS = $(patsubst %.c,$(EWOK_OBJ)/%.o,$(TCC_SRCS))
-$(TCC_OBJS): $(EWOK_OBJ)/bin/tcc/%.o: bin/tcc/%.c $(wildcard bin/tcc/*.h bin/tcc/*.inc) $(BOARD_MK)
+$(TCC_OBJS): $(EWOK_OBJ)/bin/tcc/%.o: bin/tcc/%.c $(wildcard bin/tcc/*.h bin/tcc/*.inc) $(wildcard $(BOARD_MK))
 	@mkdir -p $(dir $@)
 	$(EWOK_CC) $(EWOK_CFLAGS) -Wno-sign-compare -Wno-implicit-fallthrough -Wno-missing-field-initializers -Wno-unused-variable -DEWOK_TCC_BSP_LIBS='$(BOARD_TCC_BSP_LIBS)' -Ibin/tcc -c $< -o $@
 

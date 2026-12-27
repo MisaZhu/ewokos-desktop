@@ -1190,6 +1190,23 @@ static void touch_synth_pointer(int32_t x, int32_t y, uint8_t state) {
     handle_mouse_event(&m);
 }
 
+/* Touch-native windows receive raw touch and no synthetic pointer, but the
+ * cursor glyph should still track the finger so the user can see where touch
+ * lands (otherwise the cursor appears frozen while only titlebar drags move
+ * it). Move the pointer position and hover window WITHOUT dispatching motion
+ * or button events: the app already gets the raw touch stream, so injecting
+ * mouse events too would double-drive it. */
+static void touch_follow_cursor(int32_t x, int32_t y) {
+    int32_t oldx = g_ptr_x, oldy = g_ptr_y;
+    if (x == oldx && y == oldy)
+        return;
+    g_ptr_x = x;
+    g_ptr_y = y;
+    pointer_update_hover(false, oldx, oldy, 0, 0);
+    damage_cursor(oldx, oldy);
+    damage_cursor(x, y);
+}
+
 void handle_touch_frame(const touch_mt_evt_t* frame) {
     if (frame == NULL || g_w <= 0 || g_h <= 0)
         return;
@@ -1257,6 +1274,8 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
                         }
                         touch_send_raw(target, DESK_EVT_TOUCH_DOWN, slot, s->id,
                                 sx, sy, DESK_PRESSURE_MAX);
+                        if (g_touch_primary_slot == slot)
+                            touch_follow_cursor(sx, sy);
                         if (count_active_touch_slots() == 1 &&
                                 g_touch_primary_slot == slot &&
                                 target->type == DESK_WIN_TYPE_NORMAL &&
@@ -1322,6 +1341,8 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
                     } else if (win_wants_raw_touch(s->target)) {
                         touch_send_raw(s->target, DESK_EVT_TOUCH_MOTION, slot, s->id,
                                 sx, sy, DESK_PRESSURE_MAX);
+                        if (g_touch_primary_slot == slot)
+                            touch_follow_cursor(sx, sy);
                     } else if (g_touch_primary_slot == slot) {
                         touch_synth_pointer(sx, sy, MOUSE_STATE_MOVE);
                     }
@@ -1369,6 +1390,8 @@ void handle_touch_frame(const touch_mt_evt_t* frame) {
                 touch_synth_pointer(s->x, s->y, MOUSE_STATE_UP);
             } else if (win_wants_raw_touch(s->target)) {
                 touch_send_raw(s->target, DESK_EVT_TOUCH_UP, slot, s->id, s->x, s->y, 0);
+                if (g_touch_primary_slot == slot)
+                    touch_follow_cursor(s->x, s->y);
             } else if (g_touch_primary_slot == slot) {
                 touch_synth_pointer(s->x, s->y, MOUSE_STATE_UP);
             }
@@ -1481,6 +1504,11 @@ static int kbd_dev_read(int fd, kbd_slot_state_t* slots, keyb_evt_t* evts, uint8
                     break;
                 }
             }
+            if (ks == NULL) {
+                /* All 6 diff slots are busy (more than 6 keys held at once);
+                   this key has no slot and is dropped. */
+                slog("deskd: KBD slot-full drop key=0x%02x rd=%d\n", key, rd);
+            }
         }
         if (ks != NULL)
             ks->state = KEYB_STATE_PRESS;
@@ -1531,16 +1559,46 @@ static int kbd_dev_read(int fd, kbd_slot_state_t* slots, keyb_evt_t* evts, uint8
     return (int)n;
 }
 
-void* kbd_thread(void* arg) {
+/*
+ * Keyboard events flow reader -> queue -> consumer.
+ *
+ * The READER thread owns the /dev/keyb* fds and diffs them with the same
+ * cadence xim_none uses under xserverd: it never takes g_lock, so the
+ * compositor can never delay a key read. The old single-thread design read
+ * keys and delivered them under g_lock in the same loop, so every busy
+ * compositor frame (a terminal redrawing after each keystroke, e.g.) stalled
+ * the reads: with /dev/keyb0's live-snapshot protocol a keystroke that
+ * elapsed entirely during such a stall was gone before the next read --
+ * whole letters lost under fast typing. Splitting the lock-free reader from
+ * the g_lock consumer removes that coupling; the consumer drains the queue
+ * at its own pace.
+ */
+#define KBD_EVT_QUEUE_MAX 64
+typedef struct {
+    keyb_evt_t evt;
+    uint8_t dev;   /* /dev/keybN index the event came from */
+} kbd_queued_evt_t;
+typedef struct {
+    kbd_queued_evt_t evts[KBD_EVT_QUEUE_MAX];
+    int count;
+    bool open_changed;   /* reader detected a change in the open fd set */
+    bool any_open;       /* reader's latest fd-set state */
+} kbd_reader_state_t;
+static kbd_reader_state_t _kbd_rd;
+static pthread_mutex_t _kbd_q_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void* kbd_reader_thread(void* arg) {
     (void)arg;
     int fds[4] = { -1, -1, -1, -1 };
     kbd_slot_state_t dev_slots[4][KEYB_EVT_MAX];
     memset(dev_slots, 0, sizeof(dev_slots));
-    uint64_t last_probe_ms = 0;
-    uint32_t idle_loops = 0;
+    /* local held tracking, only for pacing the read loop */
     bool held[4][256];
     memset(held, 0, sizeof(held));
     int n_held = 0;
+    uint64_t last_probe_ms = 0;
+    uint32_t idle_loops = 0;
+
     for (;;) {
         uint64_t now_ms = kernel_tic_ms(0);
         if (last_probe_ms == 0 || (now_ms - last_probe_ms) >= 4000u) {
@@ -1560,15 +1618,14 @@ void* kbd_thread(void* arg) {
                 if (fds[i] >= 0)
                     any_open = true;
             }
-            if (any_open != g_has_hw_keyboard) {
-                pthread_mutex_lock(&g_lock);
-                g_has_hw_keyboard = any_open;
-                if (!any_open)
-                    g_hw_keyboard_active = false;
-                ime_push_text_input_state();
-                pthread_mutex_unlock(&g_lock);
+            pthread_mutex_lock(&_kbd_q_lock);
+            if (any_open != _kbd_rd.any_open) {
+                _kbd_rd.any_open = any_open;
+                _kbd_rd.open_changed = true;
             }
+            pthread_mutex_unlock(&_kbd_q_lock);
         }
+
         bool got = false;
         struct pollfd pfds[4];
         nfds_t npfds = 0;
@@ -1581,36 +1638,129 @@ void* kbd_thread(void* arg) {
 
             keyb_evt_t evs[KEYB_EVT_MAX];
             int n = kbd_dev_read(fds[i], dev_slots[i], evs, KEYB_EVT_MAX);
-            if (n > 0) {
-                got = true;
-                idle_loops = 0;
-                pthread_mutex_lock(&g_lock);
-                if (g_power_state == DESK_POWER_OFF)
-                    set_display_power(DESK_POWER_ON, 1);
-                for (int k = 0; k < n; k++)
-                    handle_key_event(&evs[k]);
-                pthread_mutex_unlock(&g_lock);
-                for (int k = 0; k < n; k++) {
-                    bool down = (evs[k].state == KEYB_STATE_PRESS);
-                    if (held[i][evs[k].key] != down) {
-                        held[i][evs[k].key] = down;
-                        n_held += down ? 1 : -1;
-                    }
+            if (n <= 0)
+                continue;
+            got = true;
+            idle_loops = 0;
+            pthread_mutex_lock(&_kbd_q_lock);
+            for (int k = 0; k < n; k++) {
+                if (_kbd_rd.count >= KBD_EVT_QUEUE_MAX) {
+                    /* consumer is KBD_EVT_QUEUE_MAX events behind: keep the
+                       newest, drop the oldest */
+                    slog("deskd: KBD queue full, dropped oldest\n");
+                    memmove(_kbd_rd.evts, _kbd_rd.evts + 1,
+                            (KBD_EVT_QUEUE_MAX - 1) * sizeof(kbd_queued_evt_t));
+                    _kbd_rd.count = KBD_EVT_QUEUE_MAX - 1;
+                }
+                _kbd_rd.evts[_kbd_rd.count].evt = evs[k];
+                _kbd_rd.evts[_kbd_rd.count].dev = (uint8_t)i;
+                _kbd_rd.count++;
+            }
+            pthread_mutex_unlock(&_kbd_q_lock);
+            for (int k = 0; k < n; k++) {
+                bool down = (evs[k].state == KEYB_STATE_PRESS);
+                if (held[i][evs[k].key] != down) {
+                    held[i][evs[k].key] = down;
+                    n_held += down ? 1 : -1;
                 }
             }
         }
+
         if (!got) {
             if (n_held == 0 && npfds > 0) {
-                /* Nothing down on any keyboard: sleep in drivers until press. */
+                /* Nothing down on any keyboard: park on the fds until a
+                   press or the 100ms probe tick. */
                 if (poll(pfds, npfds, 100) < 0)
                     usleep(16000u);
-            } else if (g_power_state == DESK_POWER_OFF) {
-                usleep(50000u);
+            } else if (npfds == 0) {
+                usleep(16000u);
             } else {
+                /* Keys held: the snapshot stays readable, so poll() would
+                   return immediately forever; pace with sleeps instead. */
                 if (idle_loops < 300u) idle_loops++;
                 uint32_t slp = (idle_loops < 125u) ? 2000u : 16000u;
                 usleep(slp);
             }
+        }
+    }
+    return NULL;
+}
+
+void* kbd_thread(void* arg) {
+    (void)arg;
+    pthread_t rd;
+    if (pthread_create(&rd, NULL, kbd_reader_thread, NULL) == 0)
+        pthread_detach(rd);
+
+    bool held[4][256];
+    memset(held, 0, sizeof(held));
+    int n_held = 0;
+    uint32_t idle_loops = 0;
+
+    for (;;) {
+        /* drain whatever the lock-free reader has queued */
+        kbd_queued_evt_t batch[KBD_EVT_QUEUE_MAX];
+        int n = 0;
+        bool open_changed = false;
+        bool any_open = true;
+        pthread_mutex_lock(&_kbd_q_lock);
+        while (_kbd_rd.count > 0 && n < (int)KBD_EVT_QUEUE_MAX) {
+            batch[n] = _kbd_rd.evts[0];
+            memmove(_kbd_rd.evts, _kbd_rd.evts + 1,
+                    (size_t)(_kbd_rd.count - 1) * sizeof(kbd_queued_evt_t));
+            _kbd_rd.count--;
+            n++;
+        }
+        if (_kbd_rd.open_changed) {
+            open_changed = true;
+            any_open = _kbd_rd.any_open;
+            _kbd_rd.open_changed = false;
+        }
+        pthread_mutex_unlock(&_kbd_q_lock);
+
+        if (open_changed) {
+            pthread_mutex_lock(&g_lock);
+            if (any_open != g_has_hw_keyboard) {
+                g_has_hw_keyboard = any_open;
+                if (!any_open)
+                    g_hw_keyboard_active = false;
+                ime_push_text_input_state();
+            }
+            pthread_mutex_unlock(&g_lock);
+        }
+
+        if (n > 0) {
+            idle_loops = 0;
+            pthread_mutex_lock(&g_lock);
+            if (g_power_state == DESK_POWER_OFF)
+                set_display_power(DESK_POWER_ON, 1);
+            for (int k = 0; k < n; k++)
+                handle_key_event(&batch[k].evt);
+            pthread_mutex_unlock(&g_lock);
+            for (int k = 0; k < n; k++) {
+                bool down = (batch[k].evt.state == KEYB_STATE_PRESS);
+                uint8_t dev = batch[k].dev;
+                if (held[dev][batch[k].evt.key] != down) {
+                    held[dev][batch[k].evt.key] = down;
+                    n_held += down ? 1 : -1;
+                }
+            }
+            continue;   /* keep draining while there is work */
+        }
+
+        if (n_held == 0) {
+            /* No keys down: the reader owns the fds, so poll the local
+               queue on a short cadence instead of blocking on the nodes. */
+            if (g_power_state == DESK_POWER_OFF)
+                usleep(50000u);
+            else
+                usleep(10000u);
+        } else if (g_power_state == DESK_POWER_OFF) {
+            usleep(50000u);
+        } else {
+            if (idle_loops < 300u) idle_loops++;
+            uint32_t slp = (idle_loops < 125u) ? 2000u : 16000u;
+            usleep(slp);
         }
     }
     return NULL;
