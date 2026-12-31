@@ -234,7 +234,12 @@ void desk_wm_policy_default(desk_wm_policy_t* p) {
 uint32_t desk_policy_effective_flags(const desk_wm_policy_t* policy,
         uint32_t win_type, uint32_t req_flags) {
     uint32_t f = req_flags & DESK_WIN_FLAG_CLIENT_MASK;
-    if (win_type == DESK_WIN_TYPE_DESKTOP || win_type == DESK_WIN_TYPE_WIDGET ||
+    if (win_type == DESK_WIN_TYPE_WIDGET) {
+        /* Desktop widgets have no window titlebar or min/max chrome, but may
+         * opt into interactive border/corner resizing via DESK_WIN_FLAG_RESIZABLE. */
+        f &= ~(DESK_WIN_FLAG_DECORATED |
+               DESK_WIN_FLAG_MAXIMIZABLE | DESK_WIN_FLAG_MINIMIZABLE);
+    } else if (win_type == DESK_WIN_TYPE_DESKTOP ||
             win_type == DESK_WIN_TYPE_PANEL || win_type == DESK_WIN_TYPE_TOOLTIP ||
             win_type == DESK_WIN_TYPE_NOTIFICATION) {
         f &= ~(DESK_WIN_FLAG_DECORATED | DESK_WIN_FLAG_RESIZABLE |

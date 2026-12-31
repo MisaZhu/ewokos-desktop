@@ -169,10 +169,68 @@ void desk_widget_style_from_theme(uint32_t close_color, uint32_t shadow_color,
         out->grip_col      = 0x6E1E293Bu;
         out->shadow_col    = 0x36000000u;
     }
-    out->close_fill    = close_base;
-    out->close_pressed = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
-    out->close_ring    = dark_scheme ? 0x40000000u : 0x34000000u;
-    out->close_glyph   = 0xE64D0000u;
+    out->close_fill        = close_base;
+    out->close_hover       = close_base;
+    out->close_pressed     = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+    out->close_ring        = dark_scheme ? 0x40000000u : 0x34000000u;
+    out->close_glyph       = 0xE64D0000u;
+    out->close_glyph_hover = 0xE64D0000u;
+    out->bar_style         = DESK_WIDGET_BAR_MACOS;
+    out->bar_radius        = 0; /* 0 = full macOS capsule (bar.h / 2) */
+}
+
+void desk_widget_style_apply_chrome(desk_widget_style_t* style,
+        uint8_t btn_style, int32_t widget_radius,
+        uint32_t close_hover_bg, uint32_t close_hover_fg, uint32_t btn_fg,
+        bool dark_scheme, bool is_glass) {
+    if (style == NULL)
+        return;
+
+    if (btn_style == 1u) {
+        /* Windows 11 Fluent style: crisp 6px rounded bar (or sharp 0px for AR HUD),
+         * neutral translucent surface, subtle 1px specular border, and Fluent
+         * rounded-square 'x' button with #C42B1C crimson hover fill. */
+        uint32_t hov = ((close_hover_bg & 0x00FFFFFFu) != 0u)
+                ? (close_hover_bg | 0xFF000000u) : 0xFFC42B1Cu;
+        uint32_t hov_fg = ((close_hover_fg & 0x00FFFFFFu) != 0u)
+                ? (close_hover_fg | 0xFF000000u) : 0xFFFFFFFFu;
+        uint32_t fg = ((btn_fg & 0x00FFFFFFu) != 0u)
+                ? (btn_fg | 0xFF000000u)
+                : (dark_scheme ? 0xFFF5F5F5u : 0xFF1A1A1Au);
+        uint32_t hr = ((hov >> 16) & 0xFFu) * 82u / 100u;
+        uint32_t hg = ((hov >> 8) & 0xFFu) * 82u / 100u;
+        uint32_t hb = (hov & 0xFFu) * 82u / 100u;
+
+        style->bar_style = DESK_WIDGET_BAR_FLUENT;
+        style->bar_radius = (widget_radius <= 0) ? 0 : w_clamp(widget_radius / 2, 4, 6);
+        if (dark_scheme) {
+            style->bg_fill      = is_glass ? 0xCC1C2028u : 0xEB2C2C2Cu;
+            style->border_outer = 0x66000000u;
+            style->border_inner = 0x26FFFFFFu;
+            style->grip_col     = 0x72FFFFFFu;
+            style->shadow_col   = 0x44000000u;
+        } else {
+            style->bg_fill      = 0xF0F9F9F9u;
+            style->border_outer = 0x28000000u;
+            style->border_inner = 0xCCFFFFFFu;
+            style->grip_col     = 0x601A1A1Au;
+            style->shadow_col   = 0x2C000000u;
+        }
+        style->close_fill        = dark_scheme ? 0x18FFFFFFu : 0x12000000u;
+        style->close_hover       = hov;
+        style->close_pressed     = 0xFF000000u | (hr << 16) | (hg << 8) | hb;
+        style->close_ring        = 0u;
+        style->close_glyph       = (fg & 0x00FFFFFFu) | 0xD8000000u;
+        style->close_glyph_hover = hov_fg;
+    } else {
+        style->bar_style = DESK_WIDGET_BAR_MACOS;
+        style->bar_radius = (widget_radius == 0) ? 0 : 0; /* capsule pill unless pixel */
+        if (widget_radius == 0) {
+            /* Pixel / AR HUD mode: crisp rectangular bar even on macOS theme. */
+            style->bar_style = DESK_WIDGET_BAR_FLUENT;
+            style->bar_radius = 0;
+        }
+    }
 }
 
 void desk_widget_draw_bar(gfx_t* fb,
@@ -191,37 +249,85 @@ void desk_widget_draw_bar(gfx_t* fb,
         return;
 
     const desk_rect_t* b = &layout->bar;
-    int32_t pill_r = b->h / 2;
+    bool is_fluent = (style->bar_style == DESK_WIDGET_BAR_FLUENT);
+    int32_t pill_r = is_fluent
+            ? w_clamp(style->bar_radius, 0, b->h / 2)
+            : (style->bar_radius > 0 ? w_min(style->bar_radius, b->h / 2) : b->h / 2);
 
-    /* 1. Soft ambient shadow outside the slim pill bar. */
+    /* 1. Soft ambient shadow outside the slim bar. */
     dui_draw_shadow_outside_rrect(fb, b->x, b->y, b->w, b->h, pill_r,
             DESK_WIDGET_SHADOW_BLUR, DESK_WIDGET_SHADOW_DY, style->shadow_col);
 
-    /* 2. Frosted translucent pill fill + crisp outer/inner hairline rims. */
+    /* 2. Translucent fill + crisp outer/inner hairline rims. */
     dui_draw_rrect_fill(fb, b->x, b->y, b->w, b->h, pill_r, style->bg_fill);
     dui_draw_rrect_outline(fb, b->x, b->y, b->w, b->h, pill_r, 1, style->border_outer);
-    if (b->w > 4 && b->h > 4 && pill_r > 1) {
+    if (b->w > 4 && b->h > 4) {
+        int32_t inner_r = pill_r > 1 ? pill_r - 1 : 0;
         dui_draw_rrect_outline(fb, b->x + 1, b->y + 1, b->w - 2, b->h - 2,
-                pill_r - 1, 1, style->border_inner);
+                inner_r, 1, style->border_inner);
     }
 
-    /* 3. Slim horizontal grab-handle pill centered in the drag region left of close. */
+    /* 3. Slim horizontal grab-handle centered in the drag region left of close. */
     int32_t drag_x0 = b->x + 12;
     int32_t drag_x1 = layout->close_cx - layout->close_r - 9;
     int32_t drag_avail = drag_x1 - drag_x0;
     if (drag_avail >= 16) {
         int32_t grip_w = w_clamp((drag_avail * 68) / 100, 16, 48);
-        int32_t grip_h = 3;
+        int32_t grip_h = is_fluent ? 2 : 3;
         int32_t grip_x = drag_x0 + (drag_avail - grip_w) / 2;
         int32_t grip_y = b->y + (b->h - grip_h) / 2;
-        dui_draw_rrect_fill(fb, grip_x, grip_y, grip_w, grip_h, 1, style->grip_col);
+        dui_draw_rrect_fill(fb, grip_x, grip_y, grip_w, grip_h, is_fluent ? 0 : 1,
+                style->grip_col);
     }
 
-    /* 4. Right-side circular close button with crisp AA circle + concentric ring + 'x'. */
+    /* 4. Right-side close button:
+     *    - Fluent (Win11): rounded-square caption button with #C42B1C hover highlight
+     *    - macOS: circular traffic-light close button with concentric ring */
+    if (is_fluent) {
+        int32_t btn_sz = layout->close_r * 2 + 2;
+        int32_t bx = layout->close_cx - btn_sz / 2;
+        int32_t by = layout->close_cy - btn_sz / 2;
+        int32_t br = pill_r > 0 ? w_min(4, pill_r) : 0;
+        uint32_t bfill = close_pressed ? style->close_pressed
+                : (close_hover ? style->close_hover : style->close_fill);
+        if ((bfill >> 24) > 0u) {
+            dui_draw_rrect_fill(fb, bx, by, btn_sz, btn_sz, br, bfill);
+        }
+        uint32_t gcol = (close_hover || close_pressed)
+                ? style->close_glyph_hover : style->close_glyph;
+        uint32_t glyph_rgb = gcol & 0x00FFFFFFu;
+        uint32_t glyph_a_base = gcol >> 24;
+        float cx = (float)layout->close_cx;
+        float cy = (float)layout->close_cy;
+        float arm = (float)layout->close_r * 0.44f;
+        float stroke = 0.72f;
+        int32_t x0 = w_max(cx0, bx);
+        int32_t y0 = w_max(cy0, by);
+        int32_t x1 = w_min(cx1, bx + btn_sz);
+        int32_t y1 = w_min(cy1, by + btn_sz);
+        for (int32_t py = y0; py < y1; py++) {
+            float ly = ((float)py + 0.5f) - cy;
+            uint32_t* row = fb->px + (uint32_t)py * (uint32_t)fb->stride_px;
+            for (int32_t px = x0; px < x1; px++) {
+                float lx = ((float)px + 0.5f) - cx;
+                float d1 = w_sd_seg(lx, ly, -arm, -arm, arm, arm) - stroke;
+                float d2 = w_sd_seg(lx, ly,  arm, -arm, -arm, arm) - stroke;
+                float gd = wf_min(d1, d2);
+                float gcov = wf_clamp(0.5f - gd, 0.0f, 1.0f);
+                if (gcov > 0.0f) {
+                    uint32_t ga = (uint32_t)((float)glyph_a_base * gcov + 0.5f);
+                    row[px] = w_blend_px(row[px], glyph_rgb | (ga << 24));
+                }
+            }
+        }
+        return;
+    }
+
     float cx = (float)layout->close_cx;
     float cy = (float)layout->close_cy;
     float rad = (float)layout->close_r;
-    uint32_t fill = close_pressed ? style->close_pressed : style->close_fill;
+    uint32_t fill = close_pressed ? style->close_pressed
+            : (close_hover ? style->close_hover : style->close_fill);
     uint32_t fill_a = (close_hover || close_pressed) ? 255u : 228u;
     fill = (fill & 0x00FFFFFFu) | (fill_a << 24);
 

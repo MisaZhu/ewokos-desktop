@@ -221,6 +221,24 @@ fn decode_source(
     })
 }
 
+/// Decodes a local image file (PNG/JPEG/GIF/WebP) into tightly packed `0xAARRGGBB` pixels.
+/// Used by portable OS ABI backends (Linux/macOS/BSD) to render wallpapers without C libpng/libjpeg.
+pub fn decode_file_argb(path: &str) -> Option<(u32, u32, Vec<u32>)> {
+    let raw = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&raw).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    let bytes = img.into_raw();
+    let mut argb = Vec::with_capacity((width as usize).saturating_mul(height as usize));
+    for px in bytes.chunks_exact(4) {
+        let a = u32::from(px[3]);
+        let r = u32::from(px[0]);
+        let g = u32::from(px[1]);
+        let b = u32::from(px[2]);
+        argb.push((a << 24) | (r << 16) | (g << 8) | b);
+    }
+    Some((width, height, argb))
+}
+
 #[cfg(feature = "svg")]
 fn looks_like_svg(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(256)];

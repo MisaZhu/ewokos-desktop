@@ -38,6 +38,22 @@ bool desk_fx_apply_backdrop_from_wp(uint32_t* fb_px, int32_t stride_px,
 /* Invalidate the cached blurred wallpaper (e.g. mode switch / desktop change). */
 void desk_fx_wp_invalidate(void);
 
+/* Build a world-space 4x downsampled 2-pass blurred copy of full-screen ARGB
+ * buffer `src_px` into caller-provided `blur_out` (size ((src_w+3)>>2) *
+ * ((src_h+3)>>2) uint32_t). Used by interactive drag under-layer caching. */
+bool desk_fx_build_blur_buf(const uint32_t* src_px, int32_t src_stride_px,
+        int32_t src_w, int32_t src_h, uint32_t radius,
+        uint32_t* blur_out, int32_t* out_dw, int32_t* out_dh);
+
+/* Apply backdrop blur/acrylic using a pre-blurred 4x world-space buffer
+ * `blur_buf` (blur_dw x blur_dh) built by desk_fx_build_blur_buf(). */
+void desk_fx_apply_backdrop_from_buf(uint32_t* fb_px, int32_t stride_px,
+        int32_t fb_w, int32_t fb_h,
+        int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
+        int32_t rx, int32_t ry, int32_t rw, int32_t rh,
+        uint32_t style, uint32_t tint_argb, int32_t corner_radius,
+        const uint32_t* blur_buf, int32_t blur_dw, int32_t blur_dh);
+
 /* Release all cached blur scratch and blurred wallpaper heap buffers (called
  * when no mapped glass windows are present or theme switches away from glass). */
 void desk_fx_release_caches(void);

@@ -965,6 +965,7 @@ fn default_tokens_pt() -> BTreeMap<String, String> {
         ("--win-btn-close-hover-bg", "#C42B1C"),
         ("--win-btn-close-hover-fg", "#FFFFFF"),
         ("--radius-card", "10px"),
+        ("--radius-widget", "22px"),
         ("--radius-control", "8px"),
         ("--radius-pill", "10px"),
         ("--bg-window", "#161619"),
@@ -1420,6 +1421,7 @@ pub fn resolve_theme_in(base: &Path, theme_id: &str, prefs: &ThemeResolvePrefs) 
     let win_titlebar_h = tok_px(t, "--title-h", 28).clamp(22, 64);
     let win_border_w = tok_px(t, "--win-border", 1).clamp(0, 4);
     let radius_card = tok_px(t, "--radius-card", 10).clamp(0, 24);
+    let radius_widget = tok_px(t, "--radius-widget", radius_card).clamp(0, 32);
     let radius_control = tok_px(t, "--radius-control", 8).clamp(0, 20);
     let radius_pill = tok_px(t, "--radius-pill", 10).clamp(0, 24);
 
@@ -1436,6 +1438,7 @@ pub fn resolve_theme_in(base: &Path, theme_id: &str, prefs: &ThemeResolvePrefs) 
     tm.insert("--traffic-size".into(), json!(12));
     tm.insert("--traffic-gap".into(), json!(8));
     tm.insert("--radius-card".into(), json!(radius_card));
+    tm.insert("--radius-widget".into(), json!(radius_widget));
     tm.insert("--radius-control".into(), json!(radius_control));
     tm.insert("--radius-pill".into(), json!(radius_pill));
     tm.insert("--bg-window".into(), json!(bg_window));
@@ -1493,6 +1496,7 @@ pub fn resolve_theme_in(base: &Path, theme_id: &str, prefs: &ThemeResolvePrefs) 
         "titleAlign": tok_str(t, "--win-title-align", "center"),
         "titlebarHeight": win_titlebar_h,
         "windowRadius": win_radius,
+        "widgetRadius": radius_widget,
     });
 
     let shell_json = json!({
@@ -1912,6 +1916,43 @@ mod tests {
         fs::create_dir_all(p.join("themes")).unwrap();
         fs::create_dir_all(p.join("user-themes")).unwrap();
         p
+    }
+
+    #[test]
+    fn resolves_theme_linked_widget_radius_for_macos_win11_and_ar() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../etc/desk");
+        let macos = resolve_theme_in(
+            &base,
+            "macos",
+            &ThemeResolvePrefs {
+                style: Some("dark".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(macos["tokens"]["--radius-widget"], 22);
+        assert_eq!(macos["chrome"]["widgetRadius"], 22);
+
+        let win11 = resolve_theme_in(
+            &base,
+            "win11",
+            &ThemeResolvePrefs {
+                style: Some("dark".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(win11["tokens"]["--radius-widget"], 8);
+        assert_eq!(win11["chrome"]["widgetRadius"], 8);
+
+        let win11_ar = resolve_theme_in(
+            &base,
+            "win11",
+            &ThemeResolvePrefs {
+                style: Some("ar".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(win11_ar["tokens"]["--radius-widget"], 0);
+        assert_eq!(win11_ar["chrome"]["widgetRadius"], 0);
     }
 
     #[test]

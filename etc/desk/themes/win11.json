@@ -61,6 +61,7 @@
     "--traffic-mono": "false",
 
     "--radius-card": "6px",
+    "--radius-widget": "8px",
     "--radius-control": "4px",
     "--radius-pill": "4px",
 
@@ -347,6 +348,7 @@
     },
     "ar": {
       "--color-scheme": "dark",
+      "--radius-widget": "0px",
       "--traffic-mono": "true",
       "--allow-accent-override": "false",
       "--color-accent": "#00FF41",

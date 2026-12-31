@@ -536,3 +536,42 @@ fn run_self_test() -> c_int {
     }
     0
 }
+
+/// Portable C FFI image decoder for non-EwokOS ABI layers (Linux/macOS/BSD).
+/// Allocates an ARGB8888 pixel buffer owned by Rust; free with `nsh_free_image_argb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_decode_image_argb(
+    path: *const c_char,
+    out_w: *mut i32,
+    out_h: *mut i32,
+) -> *mut u32 {
+    if path.is_null() || out_w.is_null() || out_h.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(p) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Some((w, h, mut buf)) = nsh_platform_ewokos::decode_file_argb(p) else {
+        return std::ptr::null_mut();
+    };
+    buf.shrink_to_fit();
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    unsafe {
+        *out_w = w as i32;
+        *out_h = h as i32;
+    }
+    ptr
+}
+
+/// Frees a pixel buffer returned by `nsh_decode_image_argb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_free_image_argb(ptr: *mut u32, w: i32, h: i32) {
+    if ptr.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let len = (w as usize).saturating_mul(h as usize);
+    unsafe {
+        let _ = Vec::from_raw_parts(ptr, len, len);
+    }
+}

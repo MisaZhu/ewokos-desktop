@@ -9,6 +9,8 @@
 
 #ifdef __ewokos__
 #include <ewoksys/proc.h>
+#else
+#include <signal.h>
 #endif
 
 static int32_t read_zygote_pid(void) {
@@ -40,15 +42,20 @@ bool ewok_zygote_launch(const char* app_path, const char* app_id_override) {
             ewok_write_ready_file(req_path, body, (size_t)n)) {
 #ifdef __ewokos__
             proc_wakeup_by(zpid, EWOK_ZYGOTE_WAKE_TOKEN);
+#else
+            (void)kill((pid_t)zpid, SIGUSR1);
 #endif
             return true;
         }
     }
 
     /* Fallback: fork + exec /bin/nsh <app_path> directly */
-#ifdef __ewokos__
+#if defined(__ewokos__) || defined(EWOK_HAVE_LIBDESK)
     int pid = fork();
     if (pid == 0) {
+#ifndef __ewokos__
+        (void)setsid();
+#endif
         char* argv[3];
         argv[0] = (char*)"/bin/nsh";
         argv[1] = (char*)app_path;
@@ -65,9 +72,12 @@ bool ewok_zygote_launch(const char* app_path, const char* app_id_override) {
 
 bool ewok_native_launch(const char* bin_path) {
     if (!bin_path || !bin_path[0] || !ewok_file_exists(bin_path)) return false;
-#ifdef __ewokos__
+#if defined(__ewokos__) || defined(EWOK_HAVE_LIBDESK)
     int pid = fork();
     if (pid == 0) {
+#ifndef __ewokos__
+        (void)setsid();
+#endif
         char* argv[2];
         argv[0] = (char*)bin_path;
         argv[1] = NULL;

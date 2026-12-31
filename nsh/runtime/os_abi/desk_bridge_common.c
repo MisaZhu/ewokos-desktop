@@ -1,0 +1,1284 @@
+/* desk_bridge_common.c — 100% OS-agnostic C FFI bridge for `nsh-ewokos-runtime`.
+ *
+ * Implements all Desk Protocol v1.3 (`libdesk`), 2D rendering/font (`libdui`),
+ * and PAL (`libplatform` / `desk_os`) bindings shared unchanged across every
+ * target OS (EwokOS, Linux, macOS, BSD, Fuchsia, ...).
+ *
+ * OS-specific runtime hooks (VFS listing, wallpaper decode, PTY terminal,
+ * hardware telemetry, BSD/kernel sockets, exec) live in `os_abi/<os>/`.
+ */
+#include <errno.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <desk/client.h>
+#include <desk/desk.h>
+#include <desk_os/desk_os.h>
+#include <dui/desk_simd.h>
+#include <dui/dui_draw.h>
+#include <dui/font.h>
+#include <gfx.h>
+
+#if !defined(DESK_OS_EWOKOS)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+/* Optional wallpaper cache size hook provided by the OS backend. */
+extern uint64_t ewok_os_bg_cache_bytes(void);
+
+/* ---- Logging, Time, Atomic Ready Files & Process Liveness ----------------- */
+
+void ewok_klog_write(const uint8_t* ptr, size_t len) {
+    if (ptr == NULL || len == 0) return;
+    char buf[512];
+    size_t pos = 0;
+    while (pos < len) {
+        size_t chunk = len - pos;
+        if (chunk > sizeof(buf) - 1u) chunk = sizeof(buf) - 1u;
+        memcpy(buf, ptr + pos, chunk);
+        buf[chunk] = '\0';
+        desk_os_log("%s", buf);
+        pos += chunk;
+    }
+}
+
+uint64_t ewok_time_us(void) {
+    return desk_os_time_us();
+}
+
+void ewok_sleep_ms(uint32_t ms) {
+    desk_os_sleep_ms(ms);
+}
+
+int32_t ewok_write_ready_file(const char* path, const uint8_t* data, size_t len) {
+    return (desk_os_write_ready_file(path, data, len) == 0) ? 0 : -1;
+}
+
+int32_t ewok_pid_alive(int32_t pid) {
+    return desk_os_pid_alive(pid) ? 1 : 0;
+}
+
+void ewok_mem_stat(uint64_t out[5]) {
+    if (out == NULL) return;
+    desk_os_heap_info_t h;
+    desk_os_heap_stat(&h);
+    out[0] = (uint64_t)h.blocks;
+    out[1] = (uint64_t)h.free_blocks;
+    out[2] = (uint64_t)h.used_kb * 1024u;
+    out[3] = (uint64_t)h.free_kb * 1024u;
+    out[4] = ewok_os_bg_cache_bytes();
+}
+
+/* ---- Desk Connection & Display -------------------------------------------- */
+
+void* ewok_desk_connect_ex(const char* dev_path, uint32_t flags) {
+    return (void*)desk_connect_ex(dev_path, flags);
+}
+
+void* ewok_desk_connect(const char* dev_path) {
+    return ewok_desk_connect_ex(dev_path, 0u);
+}
+
+void ewok_desk_disconnect(void* conn) {
+    if (conn != NULL)
+        desk_disconnect((desk_conn_t*)conn);
+}
+
+typedef struct {
+    uint32_t index;
+    uint32_t width;
+    uint32_t height;
+    uint32_t scale;
+    uint32_t refresh_hz;
+    uint32_t rotation;
+    uint32_t shape_type;
+    int32_t  shape_radius;
+    int32_t  safe_x;
+    int32_t  safe_y;
+    int32_t  safe_w;
+    int32_t  safe_h;
+} ewok_display_info_t;
+
+int32_t ewok_desk_get_display(void* conn, uint32_t index, ewok_display_info_t* out) {
+    if (conn == NULL || out == NULL) return -1;
+    desk_display_t d;
+    memset(&d, 0, sizeof(d));
+    int32_t rc = desk_get_display((desk_conn_t*)conn, index, &d);
+    if (rc != DESK_OK) return rc;
+    desk_rect_t safe;
+    desk_display_safe_rect(&d, &safe);
+    out->index        = d.index;
+    out->width        = d.width;
+    out->height       = d.height;
+    out->scale        = d.scale;
+    out->refresh_hz   = d.refresh_hz;
+    out->rotation     = (uint32_t)d.rotation;
+    out->shape_type   = (uint32_t)d.shape.type;
+    out->shape_radius = (int32_t)d.shape.radius;
+    out->safe_x       = safe.x;
+    out->safe_y       = safe.y;
+    out->safe_w       = safe.w;
+    out->safe_h       = safe.h;
+    return DESK_OK;
+}
+
+int32_t ewok_desk_set_display_mode(void* conn, uint32_t index, uint32_t width, uint32_t height) {
+    if (conn == NULL) return -1;
+    return desk_set_display_mode((desk_conn_t*)conn, index, width, height);
+}
+
+int32_t ewok_desk_set_display_config(void* conn, uint32_t index, uint32_t change_mask,
+                                     uint32_t rotation, uint32_t scale) {
+    if (conn == NULL) return -1;
+    return desk_set_display_config((desk_conn_t*)conn, index, change_mask,
+                                   (desk_rotation_t)rotation, scale);
+}
+
+int32_t ewok_desk_set_theme(void* conn, uint32_t flags, uint32_t color_scheme,
+                            uint32_t accent_argb, const char* theme_name) {
+    if (conn == NULL) return -1;
+    return desk_set_theme((desk_conn_t*)conn, flags, theme_name, color_scheme, accent_argb);
+}
+
+int32_t ewok_desk_get_theme(void* conn, uint32_t* out_gen, uint32_t* out_scheme,
+                            uint32_t* out_accent, uint8_t* out_name, uint32_t name_cap) {
+    if (conn == NULL) return -1;
+    desk_rep_get_theme_t rep;
+    memset(&rep, 0, sizeof(rep));
+    int32_t rc = desk_get_theme((desk_conn_t*)conn, &rep);
+    if (rc != DESK_OK) return rc;
+    if (out_gen)    *out_gen    = rep.generation;
+    if (out_scheme) *out_scheme = rep.color_scheme;
+    if (out_accent) *out_accent = rep.accent_argb;
+    if (out_name && name_cap > 0u) {
+        size_t n = strnlen(rep.theme_name, sizeof(rep.theme_name));
+        if (n >= name_cap) n = name_cap - 1u;
+        memcpy(out_name, rep.theme_name, n);
+        out_name[n] = '\0';
+        return (int32_t)n; /* Rust uses the return value as the name length */
+    }
+    return DESK_OK;
+}
+
+int32_t ewok_desk_set_insets(void* conn, uint32_t index, uint32_t flags,
+                             int32_t top, int32_t bottom, int32_t left, int32_t right,
+                             int32_t kb_h, uint32_t kb_anim_ms) {
+    if (conn == NULL) return -1;
+    return desk_set_insets((desk_conn_t*)conn, index, flags,
+                           top, bottom, left, right, kb_h, kb_anim_ms);
+}
+
+int32_t ewok_desk_set_wm_policy(void* conn, uint32_t mode, uint32_t flags,
+                                int32_t min_x, int32_t min_y, int32_t min_w, int32_t min_h) {
+    if (conn == NULL) return -1;
+    desk_rect_t r = { min_x, min_y, min_w, min_h };
+    return desk_set_wm_policy((desk_conn_t*)conn, mode, flags,
+                              (flags & DESK_WM_POLICY_FLAG_HAS_MIN_TARGET) ? &r : NULL);
+}
+
+int32_t ewok_desk_win_set_min_target(void* conn, int32_t win_id,
+                                     int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (conn == NULL) return -1;
+    desk_rect_t r = { x, y, w, h };
+    return desk_win_set_min_target((desk_conn_t*)conn, win_id, &r);
+}
+
+static uint32_t g_next_grab_id = 1u;
+
+int32_t ewok_desk_gesture_grab(void* conn, uint32_t kind, uint32_t fingers, uint32_t* out_grab_id) {
+    if (conn == NULL) return -1;
+    uint32_t gid = g_next_grab_id++;
+    if (gid == 0u) gid = g_next_grab_id++;
+    int32_t rc = desk_gesture_grab((desk_conn_t*)conn, kind, fingers, true, gid);
+    if (rc == DESK_OK && out_grab_id != NULL) *out_grab_id = gid;
+    return rc;
+}
+
+int32_t ewok_desk_gesture_ungrab(void* conn, uint32_t grab_id) {
+    if (conn == NULL) return -1;
+    return desk_gesture_grab((desk_conn_t*)conn, 0u, 0u, false, grab_id);
+}
+
+int32_t ewok_desk_gesture_handoff(void* conn, int32_t win_id, uint32_t kind,
+                                  int32_t start_x, int32_t start_y) {
+    if (conn == NULL) return -1;
+    return desk_gesture_handoff((desk_conn_t*)conn, win_id, kind, start_x, start_y);
+}
+
+int32_t ewok_desk_inject_key(void* conn, uint32_t keycode, uint32_t pressed,
+                             uint32_t modifiers, uint32_t ascii) {
+    if (conn == NULL) return -1;
+    return desk_inject_input((desk_conn_t*)conn, DESK_INJECT_KEY, 0u,
+                             (int32_t)keycode, (int32_t)pressed,
+                             (int32_t)modifiers, (int32_t)ascii);
+}
+
+int32_t ewok_desk_ime_commit(void* conn, int32_t win_id, const uint8_t* utf8, uint32_t len) {
+    if (conn == NULL) return -1;
+    return desk_ime_commit((desk_conn_t*)conn, win_id, (const char*)utf8, len);
+}
+
+int32_t ewok_desk_ime_preedit(void* conn, int32_t win_id, const uint8_t* utf8,
+                              uint32_t len, int32_t cursor_begin, int32_t cursor_end) {
+    if (conn == NULL) return -1;
+    return desk_ime_preedit((desk_conn_t*)conn, win_id, (const char*)utf8,
+                            len, cursor_begin, cursor_end);
+}
+
+int32_t ewok_desk_ime_set_active(void* conn, uint32_t active, uint32_t flags) {
+    if (conn == NULL) return -1;
+    return desk_ime_set_active((desk_conn_t*)conn, active != 0u, flags);
+}
+
+int32_t ewok_desk_text_input_state(void* conn, int32_t win_id, uint32_t active,
+                                   uint32_t purpose, int32_t cx, int32_t cy,
+                                   int32_t cw, int32_t ch) {
+    if (conn == NULL) return -1;
+    return desk_text_input_state((desk_conn_t*)conn, win_id, active != 0u,
+                                 purpose, cx, cy, cw, ch);
+}
+
+int32_t ewok_desk_key_grab(void* conn, uint32_t keycode, uint32_t modifiers,
+                           uint32_t enable, uint32_t grab_id) {
+    if (conn == NULL) return -1;
+    return desk_key_grab((desk_conn_t*)conn, keycode, modifiers, enable != 0u, grab_id);
+}
+
+typedef struct {
+    uint32_t g2d_available;
+    uint32_t gpu_version;
+    uint32_t clock_hz;
+    uint32_t pgl_3d_available;
+    uint32_t caps_mask;
+    uint32_t max_subsurfaces;
+    uint32_t active_subsurfaces;
+    uint32_t server_version;
+    uint32_t caps_hi;
+    uint32_t compositor_fps;
+} ewok_gpu_info_t;
+
+int32_t ewok_desk_query_gpu(void* conn, ewok_gpu_info_t* out) {
+    if (conn == NULL || out == NULL) return -1;
+    memset(out, 0, sizeof(*out));
+    const desk_rep_hello_t* hi = desk_hello_reply((desk_conn_t*)conn);
+    if (hi != NULL) {
+        out->server_version = hi->server_version;
+        out->caps_mask      = hi->server_caps;
+        out->caps_hi        = hi->server_caps_hi;
+    }
+    desk_rep_query_gpu_t rep;
+    memset(&rep, 0, sizeof(rep));
+    int32_t rc = desk_query_gpu((desk_conn_t*)conn, &rep);
+    if (rc != DESK_OK) return rc;
+    out->g2d_available      = rep.g2d_available;
+    out->gpu_version        = rep.gpu_version;
+    out->clock_hz           = rep.clock_hz;
+    out->pgl_3d_available   = rep.pgl_3d_available;
+    out->caps_mask          = rep.caps_mask;
+    out->max_subsurfaces    = rep.max_subsurfaces;
+    out->active_subsurfaces = rep.active_subsurfaces;
+    out->compositor_fps     = rep.compositor_fps;
+    return DESK_OK;
+}
+
+/* ---- Surfaces ------------------------------------------------------------- */
+
+typedef struct {
+    desk_surface_t raw;
+} ewok_surface_handle_t;
+
+typedef struct {
+    void*     handle;
+    int32_t   id;
+    uint32_t  width;
+    uint32_t  height;
+    uint32_t  stride;
+    uint32_t  double_buffered;
+    uint32_t* pixels;
+} ewok_surface_info_t;
+
+int32_t ewok_desk_surface_create(void* conn, uint32_t w, uint32_t h, uint32_t flags,
+                                 ewok_surface_info_t* out) {
+    if (conn == NULL || out == NULL) return -1;
+    ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)calloc(1, sizeof(*hnd));
+    if (hnd == NULL) return DESK_ERR_NOMEM;
+    int32_t rc = desk_surface_create((desk_conn_t*)conn, w, h, flags, &hnd->raw);
+    if (rc != DESK_OK) {
+        free(hnd);
+        return rc;
+    }
+    out->handle          = (void*)hnd;
+    out->id              = hnd->raw.id;
+    out->width           = hnd->raw.width;
+    out->height          = hnd->raw.height;
+    out->stride          = hnd->raw.stride;
+    out->double_buffered = (hnd->raw.bufs[1] != NULL) ? 1u : 0u;
+    out->pixels          = (uint32_t*)hnd->raw.pixels;
+    return DESK_OK;
+}
+
+int32_t ewok_desk_surface_commit(void* conn, void* surf_handle,
+                                 const int32_t* rects_xywh, uint32_t rect_count,
+                                 uint32_t** out_pixels) {
+    if (conn == NULL || surf_handle == NULL) return -1;
+    ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)surf_handle;
+    desk_rect_t rects[DESK_DAMAGE_MAX];
+    uint32_t n = rect_count > DESK_DAMAGE_MAX ? DESK_DAMAGE_MAX : rect_count;
+    for (uint32_t i = 0; i < n && rects_xywh != NULL; i++) {
+        rects[i].x = rects_xywh[i * 4 + 0];
+        rects[i].y = rects_xywh[i * 4 + 1];
+        rects[i].w = rects_xywh[i * 4 + 2];
+        rects[i].h = rects_xywh[i * 4 + 3];
+    }
+    int32_t rc = desk_surface_commit((desk_conn_t*)conn, &hnd->raw,
+                                     (n > 0u && rects_xywh != NULL) ? rects : NULL, n);
+    if (out_pixels != NULL)
+        *out_pixels = (uint32_t*)hnd->raw.pixels;
+    return rc;
+}
+
+int32_t ewok_desk_surface_destroy(void* conn, void* surf_handle) {
+    if (surf_handle == NULL) return DESK_OK;
+    ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)surf_handle;
+    int32_t rc = (conn != NULL) ? desk_surface_destroy((desk_conn_t*)conn, &hnd->raw) : DESK_OK;
+    free(hnd);
+    return rc;
+}
+
+int32_t ewok_desk_surface_scroll_blit(void* surf_handle,
+                                      int32_t x, int32_t y, int32_t w, int32_t h,
+                                      int32_t dy) {
+    if (surf_handle == NULL || w <= 0 || h <= 0 || dy == 0) return -1;
+    ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)surf_handle;
+    desk_surface_t* s = &hnd->raw;
+    if (!s->used || s->pixels == NULL || s->stride < (uint32_t)s->width * 4u)
+        return -1;
+    if (x < 0 || y < 0 || x + w > (int32_t)s->width || y + h > (int32_t)s->height)
+        return -1;
+    int32_t abs_dy = dy > 0 ? dy : -dy;
+    if (abs_dy >= h) return -1;
+
+    uint32_t stride_px = s->stride / 4u;
+    uint32_t* dst = (uint32_t*)s->pixels;
+    const uint32_t* src = (s->bufs[1] != NULL)
+        ? (const uint32_t*)s->bufs[s->draw_idx ^ 1u]
+        : (const uint32_t*)dst;
+    if (src == NULL) return -1;
+
+    int32_t rows = h - abs_dy;
+    size_t row_bytes = (size_t)w * 4u;
+    if (src != dst) {
+        int32_t src_y0 = dy > 0 ? (y + dy) : y;
+        int32_t dst_y0 = dy > 0 ? y : (y - dy);
+        for (int32_t r = 0; r < rows; r++) {
+            const uint32_t* sr = src + (size_t)(src_y0 + r) * stride_px + (size_t)x;
+            uint32_t* dr = dst + (size_t)(dst_y0 + r) * stride_px + (size_t)x;
+            desk_simd_memcpy(dr, sr, row_bytes);
+        }
+    } else if (dy > 0) {
+        for (int32_t r = 0; r < rows; r++) {
+            const uint32_t* sr = src + (size_t)(y + dy + r) * stride_px + (size_t)x;
+            uint32_t* dr = dst + (size_t)(y + r) * stride_px + (size_t)x;
+            desk_simd_memcpy(dr, sr, row_bytes);
+        }
+    } else {
+        for (int32_t r = rows - 1; r >= 0; r--) {
+            const uint32_t* sr = src + (size_t)(y + r) * stride_px + (size_t)x;
+            uint32_t* dr = dst + (size_t)(y - dy + r) * stride_px + (size_t)x;
+            desk_simd_memcpy(dr, sr, row_bytes);
+        }
+    }
+    return 0;
+}
+
+/* ---- Windows -------------------------------------------------------------- */
+
+typedef struct {
+    int32_t  win_id;
+    int32_t  surface_id;
+    int32_t  x;
+    int32_t  y;
+    int32_t  w;
+    int32_t  h;
+    uint32_t state;
+    uint32_t flags;
+    uint32_t epoch;
+} ewok_win_conf_t;
+
+static void copy_conf(const desk_win_configure_t* src, ewok_win_conf_t* dst) {
+    dst->win_id     = src->win_id;
+    dst->surface_id = src->surface_id;
+    dst->x          = src->x;
+    dst->y          = src->y;
+    dst->w          = src->width;
+    dst->h          = src->height;
+    dst->state      = src->state;
+    dst->flags      = src->flags;
+    dst->epoch      = src->epoch;
+}
+
+int32_t ewok_desk_win_create(void* conn, void* surf_handle,
+                             uint32_t type, uint32_t flags, int32_t x, int32_t y,
+                             const char* title, const char* app_id,
+                             ewok_win_conf_t* out_conf) {
+    if (conn == NULL || surf_handle == NULL || out_conf == NULL) return -1;
+    ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)surf_handle;
+    desk_win_configure_t c;
+    memset(&c, 0, sizeof(c));
+    int32_t rc = desk_win_create((desk_conn_t*)conn, &hnd->raw,
+                                 type, flags, x, y, title, app_id, &c);
+    if (rc == DESK_OK) copy_conf(&c, out_conf);
+    return rc;
+}
+
+int32_t ewok_desk_win_destroy(void* conn, int32_t win_id) {
+    return desk_win_destroy((desk_conn_t*)conn, win_id);
+}
+
+int32_t ewok_desk_win_show(void* conn, int32_t win_id, uint8_t show) {
+    return desk_win_show_ex((desk_conn_t*)conn, win_id, (uint32_t)show);
+}
+
+int32_t ewok_desk_win_set_title(void* conn, int32_t win_id, const char* title) {
+    return desk_win_set_title((desk_conn_t*)conn, win_id, title);
+}
+
+int32_t ewok_desk_win_set_flags(void* conn, int32_t win_id, uint32_t flags) {
+    return desk_win_set_flags((desk_conn_t*)conn, win_id, flags);
+}
+
+int32_t ewok_desk_win_set_state(void* conn, int32_t win_id, uint32_t state) {
+    return desk_win_set_state((desk_conn_t*)conn, win_id, state);
+}
+
+int32_t ewok_desk_win_set_surface(void* conn, int32_t win_id, int32_t surface_id) {
+    return desk_win_set_surface((desk_conn_t*)conn, win_id, surface_id);
+}
+
+int32_t ewok_desk_win_set_geometry(void* conn, int32_t win_id,
+                                   int32_t x, int32_t y, int32_t w, int32_t h) {
+    return desk_win_set_geometry((desk_conn_t*)conn, win_id, x, y, w, h);
+}
+
+int32_t ewok_desk_win_set_strut(void* conn, int32_t win_id, uint32_t edge, int32_t size) {
+    return desk_win_set_strut((desk_conn_t*)conn, win_id, edge, size);
+}
+
+int32_t ewok_desk_win_raise(void* conn, int32_t win_id) {
+    return desk_win_raise((desk_conn_t*)conn, win_id);
+}
+
+int32_t ewok_desk_win_activate(void* conn, int32_t win_id) {
+    return desk_win_activate((desk_conn_t*)conn, win_id);
+}
+
+int32_t ewok_desk_win_request_focus(void* conn, int32_t win_id) {
+    return desk_win_request_focus((desk_conn_t*)conn, win_id);
+}
+
+int32_t ewok_desk_win_request_close(void* conn, int32_t win_id) {
+    return desk_win_request_close((desk_conn_t*)conn, win_id);
+}
+
+int32_t ewok_desk_win_set_cursor(void* conn, int32_t win_id, uint32_t cursor_id) {
+    return desk_win_set_cursor((desk_conn_t*)conn, win_id, cursor_id);
+}
+
+int32_t ewok_desk_win_interactive_move(void* conn, int32_t win_id) {
+    return desk_win_interactive_move((desk_conn_t*)conn, win_id);
+}
+
+int32_t ewok_desk_win_interactive_resize(void* conn, int32_t win_id, uint32_t edges) {
+    return desk_win_interactive_resize((desk_conn_t*)conn, win_id, edges);
+}
+
+int32_t ewok_desk_win_ack_configure(void* conn, int32_t win_id, uint32_t epoch) {
+    return desk_win_ack_configure((desk_conn_t*)conn, win_id, epoch);
+}
+
+int32_t ewok_desk_win_set_size_hints(void* conn, int32_t win_id,
+                                     int32_t min_w, int32_t min_h,
+                                     int32_t max_w, int32_t max_h,
+                                     int32_t step_w, int32_t step_h) {
+    return desk_win_set_size_hints((desk_conn_t*)conn, win_id,
+                                   min_w, min_h, max_w, max_h, step_w, step_h);
+}
+
+int32_t ewok_desk_win_set_backdrop(void* conn, int32_t win_id,
+                                   uint32_t style, uint32_t radius,
+                                   uint32_t tint_argb, uint32_t corner_radius) {
+    return desk_win_set_backdrop((desk_conn_t*)conn, win_id,
+                                 style, radius, tint_argb, corner_radius);
+}
+
+int32_t ewok_desk_win_set_transform(void* conn, int32_t win_id, uint32_t flags,
+                                    int32_t tx, int32_t ty,
+                                    int32_t scale_x, int32_t scale_y,
+                                    uint32_t opacity, uint32_t duration_ms) {
+    return desk_win_set_transform((desk_conn_t*)conn, win_id, flags,
+                                  tx, ty, scale_x, scale_y, opacity, duration_ms);
+}
+
+int32_t ewok_desk_win_set_regions(void* conn, int32_t win_id, uint32_t flags,
+                                  const int32_t* opaque_xywh, uint32_t opaque_count,
+                                  const int32_t* input_xywh, uint32_t input_count) {
+    desk_rect_t opq[DESK_REGION_MAX];
+    desk_rect_t inp[DESK_REGION_MAX];
+    if (opaque_count > DESK_REGION_MAX) opaque_count = DESK_REGION_MAX;
+    if (input_count > DESK_REGION_MAX) input_count = DESK_REGION_MAX;
+    for (uint32_t i = 0; i < opaque_count && opaque_xywh != NULL; i++) {
+        opq[i].x = opaque_xywh[i * 4 + 0];
+        opq[i].y = opaque_xywh[i * 4 + 1];
+        opq[i].w = opaque_xywh[i * 4 + 2];
+        opq[i].h = opaque_xywh[i * 4 + 3];
+    }
+    for (uint32_t i = 0; i < input_count && input_xywh != NULL; i++) {
+        inp[i].x = input_xywh[i * 4 + 0];
+        inp[i].y = input_xywh[i * 4 + 1];
+        inp[i].w = input_xywh[i * 4 + 2];
+        inp[i].h = input_xywh[i * 4 + 3];
+    }
+    return desk_win_set_regions((desk_conn_t*)conn, win_id, flags,
+                                opaque_xywh ? opq : NULL, opaque_count,
+                                input_xywh ? inp : NULL, input_count);
+}
+
+int32_t ewok_desk_set_display_power(void* conn, uint32_t display_index, uint32_t state) {
+    return desk_set_display_power((desk_conn_t*)conn, display_index, state);
+}
+
+/* Portable zero-copy live capture blit via desk_capture_map/unmap (works on
+ * EwokOS shmat AND POSIX SCM_RIGHTS mmap). */
+static desk_conn_t*    s_cap_conn   = NULL;
+static int32_t         s_cap_shm_id = -1;
+static uint32_t        s_cap_bytes  = 0u;
+static const uint32_t* s_cap_ptr    = NULL;
+
+void ewok_desk_capture_release(void) {
+    if (s_cap_ptr != NULL) {
+        desk_capture_unmap(s_cap_conn, (void*)s_cap_ptr, s_cap_bytes);
+        s_cap_ptr = NULL;
+    }
+    s_cap_conn   = NULL;
+    s_cap_shm_id = -1;
+    s_cap_bytes  = 0u;
+}
+
+int32_t ewok_desk_capture_blit(void* conn, void* surf_handle,
+                               int32_t target_win_id,
+                               int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                               int32_t radius, uint8_t include_cursor) {
+    if (conn == NULL || surf_handle == NULL || dw <= 0 || dh <= 0)
+        return -1;
+    ewok_surface_handle_t* hnd = (ewok_surface_handle_t*)surf_handle;
+    uint32_t* dst_px = (uint32_t*)hnd->raw.pixels;
+    if (dst_px == NULL) return -1;
+    int32_t sw = (int32_t)hnd->raw.width;
+    int32_t sh = (int32_t)hnd->raw.height;
+    int32_t dstride = (int32_t)(hnd->raw.stride / 4u);
+
+    desk_rep_capture_frame_t rep;
+    memset(&rep, 0, sizeof(rep));
+    uint32_t cflags = include_cursor ? DESK_CAPTURE_INCLUDE_CURSOR : 0u;
+    int32_t rc = desk_capture_frame((desk_conn_t*)conn, target_win_id, 0,
+                                    cflags, (uint32_t)dw, (uint32_t)dh, &rep);
+    if (rc != DESK_OK || rep.shm_id <= 0 || rep.width == 0 || rep.height == 0)
+        return rc != DESK_OK ? rc : -1;
+
+    uint32_t want_bytes = rep.stride * rep.height;
+    if (rep.shm_id != s_cap_shm_id || s_cap_ptr == NULL ||
+        s_cap_conn != (desk_conn_t*)conn || want_bytes > s_cap_bytes) {
+        ewok_desk_capture_release();
+        const uint32_t* p = (const uint32_t*)desk_capture_map((desk_conn_t*)conn, &rep);
+        if (p == NULL) return -1;
+        s_cap_conn   = (desk_conn_t*)conn;
+        s_cap_shm_id = rep.shm_id;
+        s_cap_bytes  = want_bytes;
+        s_cap_ptr    = p;
+    }
+
+    int32_t cw = (int32_t)rep.width;
+    int32_t ch = (int32_t)rep.height;
+    int32_t cstride = (int32_t)(rep.stride / 4u);
+    int32_t ox = dx + (dw - cw) / 2;
+    int32_t oy = dy + (dh - ch) / 2;
+    int32_t r = radius > 0 ? radius : 0;
+    if (r > dw / 2) r = dw / 2;
+    if (r > dh / 2) r = dh / 2;
+    int32_t r2 = r * r;
+
+    int32_t y0 = dy < 0 ? 0 : dy;
+    int32_t y1 = dy + dh > sh ? sh : dy + dh;
+    int32_t x0 = dx < 0 ? 0 : dx;
+    int32_t x1 = dx + dw > sw ? sw : dx + dw;
+
+    for (int32_t y = y0; y < y1; y++) {
+        uint32_t* drow = dst_px + (size_t)y * (size_t)dstride;
+        int32_t ly = y - dy;
+        int32_t cy = y - oy;
+        const uint32_t* srow = (cy >= 0 && cy < ch)
+                ? (s_cap_ptr + (size_t)cy * (size_t)cstride) : NULL;
+        for (int32_t x = x0; x < x1; x++) {
+            int32_t lx = x - dx;
+            if (r > 0) {
+                int32_t cx = (lx < r) ? (r - 1 - lx) : (lx >= dw - r ? (lx - (dw - r)) : 0);
+                int32_t ry = (ly < r) ? (r - 1 - ly) : (ly >= dh - r ? (ly - (dh - r)) : 0);
+                if (cx > 0 && ry > 0 && cx * cx + ry * ry > r2)
+                    continue;
+            }
+            int32_t sx = x - ox;
+            if (srow != NULL && sx >= 0 && sx < cw) {
+                drow[x] = srow[sx] | 0xFF000000u;
+            } else {
+                drow[x] = 0xFF080B12u;
+            }
+        }
+    }
+    return DESK_OK;
+}
+
+int32_t ewok_desk_pointer_grab(void* conn, int32_t win_id, uint8_t enable) {
+    return desk_pointer_grab((desk_conn_t*)conn, win_id, enable != 0);
+}
+
+int32_t ewok_desk_win_subscribe(void* conn, uint8_t enable, uint32_t filter) {
+    return desk_win_subscribe((desk_conn_t*)conn, enable != 0, filter);
+}
+
+typedef struct {
+    int32_t  win_id;
+    uint32_t type;
+    uint32_t state;
+    uint32_t flags;
+    int32_t  x;
+    int32_t  y;
+    int32_t  w;
+    int32_t  h;
+    uint32_t z;
+    uint8_t  focused;
+    uint8_t  mapped;
+    uint8_t  _pad[2];
+} ewok_win_info_t;
+
+int32_t ewok_desk_win_list(void* conn, uint32_t filter,
+                           ewok_win_info_t* out, uint32_t cap, uint32_t* out_total) {
+    if (conn == NULL || out == NULL || cap == 0) return -1;
+    desk_win_info_t tmp[64];
+    uint32_t n = cap > 64 ? 64 : cap;
+    uint32_t total = 0;
+    int32_t rc = desk_win_list((desk_conn_t*)conn, 0, n, filter, tmp, n, &total);
+    if (rc != DESK_OK) return rc;
+    uint32_t got = total < n ? total : n;
+    for (uint32_t i = 0; i < got; i++) {
+        out[i].win_id  = tmp[i].win_id;
+        out[i].type    = tmp[i].type;
+        out[i].state   = tmp[i].state;
+        out[i].flags   = tmp[i].flags;
+        out[i].x       = tmp[i].x;
+        out[i].y       = tmp[i].y;
+        out[i].w       = tmp[i].w;
+        out[i].h       = tmp[i].h;
+        out[i].z       = tmp[i].z;
+        out[i].focused = tmp[i].focused ? 1 : 0;
+        out[i].mapped  = tmp[i].mapped ? 1 : 0;
+        out[i]._pad[0] = out[i]._pad[1] = 0;
+    }
+    if (out_total != NULL) *out_total = total;
+    return (int32_t)got;
+}
+
+int32_t ewok_desk_win_get_text(void* conn, int32_t win_id, uint32_t field,
+                               uint8_t* out, uint32_t cap) {
+    if (conn == NULL || out == NULL || cap == 0) return -1;
+    uint32_t len = 0;
+    int32_t rc = desk_win_get_text((desk_conn_t*)conn, win_id, field, (char*)out, cap, &len);
+    if (rc != DESK_OK) return -1;
+    return (int32_t)(len < cap ? len : cap - 1);
+}
+
+/* ---- Events --------------------------------------------------------------- */
+
+typedef struct {
+    uint16_t type;
+    uint16_t flags;
+    int32_t  win_id;
+    int32_t  i0;
+    int32_t  i1;
+    int32_t  i2;
+    int32_t  i3;
+    uint32_t u0;
+    uint32_t u1;
+    uint32_t u2;
+    uint32_t u3;
+    uint32_t text_len;
+    uint8_t  text[64];
+} ewok_desk_event_t;
+
+static void flatten_event(const desk_event_t* src, ewok_desk_event_t* dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->type  = src->hdr.type;
+    dst->flags = src->hdr.flags;
+    switch (src->hdr.type) {
+    case DESK_EVT_POINTER_ENTER:
+        dst->win_id = src->u.pointer_enter.win_id;
+        dst->i0     = src->u.pointer_enter.x;
+        dst->i1     = src->u.pointer_enter.y;
+        break;
+    case DESK_EVT_POINTER_LEAVE:
+        dst->win_id = src->u.win_simple.win_id;
+        break;
+    case DESK_EVT_POINTER_MOTION:
+        dst->win_id = src->u.pointer_motion.win_id;
+        dst->i0     = src->u.pointer_motion.x;
+        dst->i1     = src->u.pointer_motion.y;
+        dst->i2     = src->u.pointer_motion.dx;
+        dst->i3     = src->u.pointer_motion.dy;
+        dst->u2     = src->u.pointer_motion.modifiers;
+        break;
+    case DESK_EVT_POINTER_BUTTON:
+        dst->win_id = src->u.pointer_button.win_id;
+        dst->i0     = src->u.pointer_button.x;
+        dst->i1     = src->u.pointer_button.y;
+        dst->u0     = src->u.pointer_button.button;
+        dst->u1     = src->u.pointer_button.buttons;
+        dst->u2     = src->u.pointer_button.modifiers;
+        break;
+    case DESK_EVT_POINTER_AXIS:
+        dst->win_id = src->u.pointer_axis.win_id;
+        dst->i0     = src->u.pointer_axis.x;
+        dst->i1     = src->u.pointer_axis.y;
+        dst->i2     = src->u.pointer_axis.value;
+        dst->u0     = src->u.pointer_axis.axis;
+        dst->u2     = src->u.pointer_axis.modifiers;
+        break;
+    case DESK_EVT_KEY_PRESS:
+    case DESK_EVT_KEY_RELEASE:
+        dst->win_id = src->u.key.win_id;
+        dst->u0     = src->u.key.keycode;
+        dst->u2     = src->u.key.modifiers;
+        dst->u3     = src->u.key.repeat;
+        break;
+    case DESK_EVT_TEXT_INPUT:
+        dst->win_id   = src->u.text_input.win_id;
+        dst->text_len = src->u.text_input.len <= 64 ? src->u.text_input.len : 64;
+        memcpy(dst->text, src->u.text_input.text, dst->text_len);
+        break;
+    case DESK_EVT_IME_PREEDIT:
+        dst->win_id   = src->u.ime_preedit.win_id;
+        dst->i0       = src->u.ime_preedit.cursor_begin;
+        dst->i1       = src->u.ime_preedit.cursor_end;
+        dst->text_len = src->u.ime_preedit.len <= 64 ? src->u.ime_preedit.len : 64;
+        if (dst->text_len > 0)
+            memcpy(dst->text, src->u.ime_preedit.text, dst->text_len);
+        break;
+    case DESK_EVT_GLOBAL_KEY:
+        dst->u0       = src->u.global_key.keycode;
+        dst->u1       = src->u.global_key.pressed;
+        dst->u2       = src->u.global_key.modifiers;
+        dst->u3       = src->u.global_key.grab_id;
+        break;
+    case DESK_EVT_TEXT_INPUT_STATE:
+        dst->win_id   = src->u.text_input_state.win_id;
+        dst->u0       = src->u.text_input_state.active;
+        dst->u1       = src->u.text_input_state.purpose;
+        dst->u2       = src->u.text_input_state.flags;
+        dst->i0       = src->u.text_input_state.cursor_x;
+        dst->i1       = src->u.text_input_state.cursor_y;
+        dst->i2       = src->u.text_input_state.cursor_w;
+        dst->i3       = src->u.text_input_state.cursor_h;
+        break;
+    case DESK_EVT_IME_KEY:
+        dst->win_id   = src->u.ime_key.win_id;
+        dst->u0       = src->u.ime_key.keycode;
+        dst->u1       = src->u.ime_key.pressed;
+        dst->u2       = src->u.ime_key.modifiers;
+        dst->u3       = src->u.ime_key.ascii;
+        break;
+    case DESK_EVT_WIN_CONFIGURE:
+        dst->win_id = src->u.win_configure.conf.win_id;
+        dst->i0     = src->u.win_configure.conf.x;
+        dst->i1     = src->u.win_configure.conf.y;
+        dst->i2     = src->u.win_configure.conf.width;
+        dst->i3     = src->u.win_configure.conf.height;
+        dst->u0     = src->u.win_configure.conf.state;
+        dst->u1     = src->u.win_configure.conf.flags;
+        dst->u2     = src->u.win_configure.conf.epoch;
+        break;
+    case DESK_EVT_WIN_CLOSE:
+    case DESK_EVT_WIN_FOCUS_IN:
+    case DESK_EVT_WIN_FOCUS_OUT:
+        dst->win_id = src->u.win_simple.win_id;
+        dst->u0     = src->u.win_simple.value;
+        break;
+    case DESK_EVT_WIN_STATE:
+        dst->win_id = src->u.win_state.win_id;
+        dst->u0     = src->u.win_state.state;
+        dst->u1     = src->u.win_state.epoch;
+        break;
+    case DESK_EVT_FRAME_DONE:
+        dst->win_id = src->u.frame_done.win_id;
+        dst->u0     = src->u.frame_done.frame_id;
+        dst->u1     = src->u.frame_done.presentation_us;
+        break;
+    case DESK_EVT_WIN_INFO:
+        dst->win_id = src->u.win_info.info.win_id;
+        dst->u0     = src->u.win_info.kind;
+        break;
+    case DESK_EVT_DISPLAY_CHANGED:
+        dst->u0     = src->u.display_changed.changed_mask;
+        dst->i0     = (int32_t)src->u.display_changed.width;
+        dst->i1     = (int32_t)src->u.display_changed.height;
+        dst->u1     = src->u.display_changed.scale;
+        dst->u2     = (uint32_t)src->u.display_changed.rotation;
+        break;
+    case DESK_EVT_THEME_CHANGED:
+        dst->u0     = src->u.theme_changed.generation;
+        dst->u1     = src->u.theme_changed.color_scheme;
+        dst->u2     = src->u.theme_changed.accent_argb;
+        break;
+    case DESK_EVT_DISPLAY_POWER:
+        dst->u0     = src->u.display_power.display_index;
+        dst->u1     = src->u.display_power.power_state;
+        dst->u2     = src->u.display_power.reason;
+        break;
+    case DESK_EVT_INSETS_CHANGED:
+        dst->i0     = src->u.insets_changed.safe_top;
+        dst->i1     = src->u.insets_changed.safe_bottom;
+        dst->i2     = src->u.insets_changed.safe_left;
+        dst->i3     = src->u.insets_changed.safe_right;
+        dst->u0     = (uint32_t)(src->u.insets_changed.keyboard_height > 0
+                            ? src->u.insets_changed.keyboard_height : 0);
+        dst->u1     = src->u.insets_changed.keyboard_anim_ms;
+        dst->u2     = src->u.insets_changed.flags;
+        break;
+    case DESK_EVT_WIN_LIFECYCLE:
+        dst->win_id = src->u.win_lifecycle.win_id;
+        dst->u0     = src->u.win_lifecycle.state;
+        dst->u1     = src->u.win_lifecycle.reason;
+        break;
+    case DESK_EVT_TOUCH_DOWN:
+    case DESK_EVT_TOUCH_MOTION:
+    case DESK_EVT_TOUCH_UP:
+    case DESK_EVT_TOUCH_CANCEL:
+        dst->win_id = src->u.touch.win_id;
+        dst->i0     = src->u.touch.x;
+        dst->i1     = src->u.touch.y;
+        dst->i2     = src->u.touch.slot;
+        dst->i3     = src->u.touch.id;
+        dst->u0     = src->u.touch.pressure;
+        break;
+    case DESK_EVT_GESTURE:
+        dst->win_id = src->u.gesture.win_id;
+        dst->i0     = src->u.gesture.x;
+        dst->i1     = src->u.gesture.y;
+        dst->i2     = src->u.gesture.dx;
+        dst->i3     = src->u.gesture.dy;
+        dst->u0     = src->u.gesture.kind;
+        dst->u1     = src->u.gesture.fingers;
+        dst->u2     = desk_gesture_meta_phase(src->u.gesture.reserved);
+        dst->u3     = desk_gesture_meta_grab_id(src->u.gesture.reserved);
+        break;
+    default:
+        break;
+    }
+}
+
+int32_t ewok_desk_wait_event(void* conn, ewok_desk_event_t* out, int32_t timeout_ms) {
+    if (conn == NULL || out == NULL) return -1;
+    desk_event_t ev;
+    int rc = desk_wait_event((desk_conn_t*)conn, &ev, (int)timeout_ms);
+    if (rc == 1) flatten_event(&ev, out);
+    return (int32_t)rc;
+}
+
+int32_t ewok_desk_peek_event(void* conn, ewok_desk_event_t* out) {
+    if (conn == NULL || out == NULL) return 0;
+    desk_event_t ev;
+    if (!desk_peek_event((desk_conn_t*)conn, &ev)) return 0;
+    flatten_event(&ev, out);
+    return 1;
+}
+
+/* ---- libdui 2D Drawing & Font Rasterization ------------------------------- */
+
+static bool g_font_ready = false;
+
+static dui_font_t* ensure_dui_font(int32_t role) {
+    if (!g_font_ready) {
+        g_font_ready = true;
+        (void)dui_font_init();
+    }
+    dui_font_role_t r = (role == 1) ? DUI_FONT_ROLE_MONO
+                      : (role == 2) ? DUI_FONT_ROLE_TITLE
+                                    : DUI_FONT_ROLE_UI;
+    dui_font_t* f = dui_font_role(r);
+    return f != NULL ? f : dui_font_role(DUI_FONT_ROLE_DEFAULT);
+}
+
+void ewok_dui_clear(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes, uint32_t argb) {
+    if (pixels == NULL || w <= 0 || h <= 0) return;
+    uint32_t stride_px = stride_bytes / 4u;
+    if (stride_px == (uint32_t)w) {
+        desk_simd_fill32(pixels, argb, (size_t)w * (size_t)h);
+        return;
+    }
+    for (int32_t y = 0; y < h; y++) {
+        desk_simd_fill32(pixels + (size_t)y * stride_px, argb, (size_t)w);
+    }
+}
+
+void ewok_dui_clear_rect(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes,
+                         int32_t x, int32_t y, int32_t rw, int32_t rh, uint32_t argb) {
+    if (pixels == NULL || w <= 0 || h <= 0 || rw <= 0 || rh <= 0) return;
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t y0 = y < 0 ? 0 : y;
+    int32_t x1 = (x + rw > w) ? w : (x + rw);
+    int32_t y1 = (y + rh > h) ? h : (y + rh);
+    if (x0 >= x1 || y0 >= y1) return;
+    uint32_t stride_px = stride_bytes / 4u;
+    size_t span = (size_t)(x1 - x0);
+    for (int32_t py = y0; py < y1; py++) {
+        desk_simd_fill32(pixels + (size_t)py * stride_px + (size_t)x0, argb, span);
+    }
+}
+
+static bool s_rclip_active = false;
+static int32_t s_rclip_x = 0, s_rclip_y = 0, s_rclip_w = 0, s_rclip_h = 0, s_rclip_r = 0;
+
+void ewok_dui_set_clip(int32_t x, int32_t y, int32_t w, int32_t h) {
+    dui_draw_set_clip(x, y, w, h);
+}
+
+void ewok_dui_clear_clip(void) {
+    s_rclip_active = false;
+    dui_draw_clear_clip();
+}
+
+void ewok_dui_set_clip_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r) {
+    if (w > 0 && h > 0 && r > 0) {
+        s_rclip_active = true;
+        s_rclip_x = x;
+        s_rclip_y = y;
+        s_rclip_w = w;
+        s_rclip_h = h;
+        s_rclip_r = r;
+    } else {
+        s_rclip_active = false;
+    }
+    dui_draw_set_clip_rrect(x, y, w, h, r);
+}
+
+void ewok_dui_clear_clip_rrect(void) {
+    s_rclip_active = false;
+    dui_draw_clear_clip_rrect();
+}
+
+void ewok_dui_fill_rrect(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes,
+                         int32_t x, int32_t y, int32_t rw, int32_t rh,
+                         int32_t radius, uint32_t argb) {
+    if (pixels == NULL || w <= 0 || h <= 0 || rw <= 0 || rh <= 0) return;
+    gfx_t g;
+    gfx_init(&g, pixels, (uint32_t)w, (uint32_t)h, stride_bytes);
+    dui_draw_rrect_fill(&g, x, y, rw, rh, radius > 0 ? radius : 0, argb);
+}
+
+void ewok_dui_gradient(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes,
+                       int32_t x, int32_t y, int32_t rw, int32_t rh,
+                       int32_t radius, uint32_t c0, uint32_t c1, uint8_t horizontal) {
+    if (pixels == NULL || w <= 0 || h <= 0 || rw <= 0 || rh <= 0) return;
+    gfx_t g;
+    gfx_init(&g, pixels, (uint32_t)w, (uint32_t)h, stride_bytes);
+    dui_draw_gradient(&g, x, y, rw, rh, radius > 0 ? radius : 0, c0, c1, horizontal ? 1 : 0);
+}
+
+void ewok_dui_stroke_rrect(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes,
+                           int32_t x, int32_t y, int32_t rw, int32_t rh,
+                           int32_t radius, int32_t thickness, uint32_t argb) {
+    if (pixels == NULL || w <= 0 || h <= 0 || rw <= 0 || rh <= 0 || thickness <= 0) return;
+    gfx_t g;
+    gfx_init(&g, pixels, (uint32_t)w, (uint32_t)h, stride_bytes);
+    dui_draw_rrect_outline(&g, x, y, rw, rh, radius > 0 ? radius : 0, thickness, argb);
+}
+
+void ewok_dui_shadow(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes,
+                     int32_t x, int32_t y, int32_t rw, int32_t rh,
+                     int32_t radius, int32_t blur, int32_t dx, int32_t dy, uint32_t argb) {
+    if (pixels == NULL || w <= 0 || h <= 0 || rw <= 0 || rh <= 0 || blur <= 0) return;
+    gfx_t g;
+    gfx_init(&g, pixels, (uint32_t)w, (uint32_t)h, stride_bytes);
+    dui_draw_shadow(&g, x + dx, y, rw, rh, radius > 0 ? radius : 0, blur, dy, argb);
+}
+
+void ewok_dui_draw_text(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes,
+                        int32_t x, int32_t y, int32_t box_w, int32_t box_h,
+                        uint8_t has_box_w, uint8_t has_box_h,
+                        uint32_t argb, int32_t size,
+                        uint8_t bold, uint8_t align, uint8_t vcenter, int32_t role,
+                        uint8_t has_clip, int32_t cx, int32_t cy, int32_t cw, int32_t ch,
+                        const char* text) {
+    if (pixels == NULL || text == NULL || text[0] == 0 || w <= 0 || h <= 0) return;
+    gfx_t g;
+    gfx_init(&g, pixels, (uint32_t)w, (uint32_t)h, stride_bytes);
+    dui_font_t* f = ensure_dui_font(role);
+    int32_t px = size < 8 ? 8 : size;
+    dui_align_t al = align == 1 ? DUI_ALIGN_CENTER
+                   : align == 2 ? DUI_ALIGN_RIGHT
+                                : DUI_ALIGN_LEFT;
+    if (has_box_w) {
+        int32_t bh = has_box_h ? box_h : dui_font_height(f, px);
+        dui_text_draw_box_styled(&g, f, px, x, y, box_w, bh, text, argb,
+                                 bold != 0, al, vcenter != 0,
+                                 has_clip != 0, cx, cy, cw, ch);
+    } else {
+        dui_text_draw_styled(&g, f, px, x, y, text, argb,
+                             bold != 0, has_clip != 0, cx, cy, cw, ch);
+    }
+}
+
+static inline float bridge_rrect_sdf(float px, float py,
+        float x, float y, float w, float h, float r) {
+    float hw = w * 0.5f, hh = h * 0.5f;
+    float cx = x + hw, cy = y + hh;
+    float rr = r < (hw < hh ? hw : hh) ? r : (hw < hh ? hw : hh);
+    float qx = (px >= cx ? px - cx : cx - px) - (hw - rr);
+    float qy = (py >= cy ? py - cy : cy - py) - (hh - rr);
+    float ox = qx > 0.0f ? qx : 0.0f;
+    float oy = qy > 0.0f ? qy : 0.0f;
+    float outside = sqrtf(ox * ox + oy * oy);
+    float inside = (qx > qy ? qx : qy);
+    if (inside > 0.0f) inside = 0.0f;
+    return outside + inside - rr;
+}
+
+static inline uint32_t bridge_blend_argb_cov(uint32_t dst, const uint8_t* sp, uint32_t cov256) {
+    uint32_t sa = ((uint32_t)sp[0] * cov256) >> 8;
+    if (sa == 0u) return dst;
+    uint32_t sr = sp[1], sg = sp[2], sb = sp[3];
+    if (sa >= 255u) return 0xFF000000u | (sr << 16) | (sg << 8) | sb;
+    uint32_t da = dst >> 24;
+    uint32_t inv = 255u - sa;
+    uint32_t dr = (dst >> 16) & 0xFFu, dg = (dst >> 8) & 0xFFu, db = dst & 0xFFu;
+    if (da == 255u) {
+        uint32_t r = sr * sa + dr * inv + 128u; r = (r + (r >> 8)) >> 8;
+        uint32_t g = sg * sa + dg * inv + 128u; g = (g + (g >> 8)) >> 8;
+        uint32_t b = sb * sa + db * inv + 128u; b = (b + (b >> 8)) >> 8;
+        return 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+    uint32_t oa = sa + ((da * inv + 128u) >> 8);
+    if (oa == 0u) return 0u;
+    uint32_t r = (sr * sa * 255u + dr * da * inv + (oa * 255u) / 2u) / (oa * 255u);
+    uint32_t g = (sg * sa * 255u + dg * da * inv + (oa * 255u) / 2u) / (oa * 255u);
+    uint32_t b = (sb * sa * 255u + db * da * inv + (oa * 255u) / 2u) / (oa * 255u);
+    if (r > 255u) r = 255u;
+    if (g > 255u) g = 255u;
+    if (b > 255u) b = 255u;
+    return (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
+void ewok_dui_blit_argb(uint32_t* pixels, int32_t w, int32_t h, uint32_t stride_bytes,
+                        const uint8_t* src_argb, int32_t sw, int32_t sh,
+                        int32_t dx, int32_t dy,
+                        uint8_t has_clip, int32_t cx, int32_t cy, int32_t cw, int32_t ch) {
+    if (pixels == NULL || src_argb == NULL || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
+    int32_t stride_px = (int32_t)(stride_bytes / 4u);
+    int32_t cx0 = has_clip ? (cx < 0 ? 0 : cx) : 0;
+    int32_t cy0 = has_clip ? (cy < 0 ? 0 : cy) : 0;
+    int32_t cx1 = has_clip ? (cx + cw > w ? w : cx + cw) : w;
+    int32_t cy1 = has_clip ? (cy + ch > h ? h : cy + ch) : h;
+
+    int32_t x0 = dx < cx0 ? (cx0 - dx) : 0;
+    int32_t y0 = dy < cy0 ? (cy0 - dy) : 0;
+    int32_t x1 = (dx + sw > cx1) ? (cx1 - dx) : sw;
+    int32_t y1 = (dy + sh > cy1) ? (cy1 - dy) : sh;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    if (!s_rclip_active) {
+        size_t span = (size_t)(x1 - x0);
+        for (int32_t j = y0; j < y1; j++) {
+            uint32_t* drow = pixels + (size_t)(dy + j) * (size_t)stride_px + (size_t)(dx + x0);
+            const uint8_t* srow = src_argb + ((size_t)j * (size_t)sw + (size_t)x0) * 4u;
+            desk_simd_blend_argb_bytes(drow, srow, span);
+        }
+        return;
+    }
+
+    float rfx = (float)s_rclip_x, rfy = (float)s_rclip_y;
+    float rfw = (float)s_rclip_w, rfh = (float)s_rclip_h, rfr = (float)s_rclip_r;
+    int32_t dst_x0 = dx + x0, dst_x1 = dx + x1;
+    for (int32_t j = y0; j < y1; j++) {
+        int32_t py = dy + j;
+        uint32_t* drow = pixels + (size_t)py * (size_t)stride_px;
+        const uint8_t* srow = src_argb + ((size_t)j * (size_t)sw) * 4u;
+        int32_t is0 = dst_x0, is1 = dst_x1;
+        dui_rrect_inner_span(py, s_rclip_x, s_rclip_y, s_rclip_w, s_rclip_h, s_rclip_r, 1, &is0, &is1);
+        if (is0 < dst_x0) is0 = dst_x0;
+        if (is0 > dst_x1) is0 = dst_x1;
+        if (is1 > dst_x1) is1 = dst_x1;
+        if (is1 < is0) is1 = is0;
+
+        for (int32_t px = dst_x0; px < is0; px++) {
+            float d = bridge_rrect_sdf((float)px + 0.5f, (float)py + 0.5f, rfx, rfy, rfw, rfh, rfr);
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            uint32_t cov256 = (uint32_t)(cov * 256.0f + 0.5f);
+            drow[px] = bridge_blend_argb_cov(drow[px], srow + (size_t)(px - dx) * 4u, cov256);
+        }
+        if (is1 > is0) {
+            desk_simd_blend_argb_bytes(drow + is0, srow + (size_t)(is0 - dx) * 4u, (size_t)(is1 - is0));
+        }
+        for (int32_t px = is1; px < dst_x1; px++) {
+            float d = bridge_rrect_sdf((float)px + 0.5f, (float)py + 0.5f, rfx, rfy, rfw, rfh, rfr);
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            uint32_t cov256 = (uint32_t)(cov * 256.0f + 0.5f);
+            drow[px] = bridge_blend_argb_cov(drow[px], srow + (size_t)(px - dx) * 4u, cov256);
+        }
+    }
+}
+
+/* ---- Portable Subsurface Control Channel (via desk_os_shm) ---------------- */
+
+#define EWOK_SUB_CTL_MAGIC 0x44535542u /* "DSUB" */
+#define EWOK_SUB_CTL_SIZE  4096u
+
+typedef struct {
+    uint32_t magic;
+    volatile uint32_t cmd_seq;
+    volatile uint32_t cmd_ack;
+    volatile uint32_t status_seq;
+    char cmd_buf[512];
+    char status_buf[3072];
+} ewok_sub_ctl_shm_t;
+
+typedef struct {
+    bool          used;
+    desk_os_shm_t shm;
+#if !defined(DESK_OS_EWOKOS)
+    int32_t       id;
+    void*         ptr;
+    char          path[96];
+#endif
+} sub_ctl_slot_t;
+
+static sub_ctl_slot_t g_sub_ctls[16];
+
+void* ewok_sub_ctl_create(int32_t* out_shm_id) {
+    if (out_shm_id == NULL) return NULL;
+    *out_shm_id = -1;
+    for (int i = 0; i < 16; i++) {
+        if (g_sub_ctls[i].used) continue;
+#if defined(DESK_OS_EWOKOS)
+        if (desk_os_shm_alloc(EWOK_SUB_CTL_SIZE, &g_sub_ctls[i].shm) != 0)
+            return NULL;
+        g_sub_ctls[i].used = true;
+        memset(g_sub_ctls[i].shm.ptr, 0, EWOK_SUB_CTL_SIZE);
+        ewok_sub_ctl_shm_t* ctl = (ewok_sub_ctl_shm_t*)g_sub_ctls[i].shm.ptr;
+        ctl->magic = EWOK_SUB_CTL_MAGIC;
+        __sync_synchronize();
+        *out_shm_id = g_sub_ctls[i].shm.id;
+        return g_sub_ctls[i].shm.ptr;
+#else
+        static uint32_t s_sub_seq = 0u;
+        int32_t id = -1;
+        char path[96];
+        int fd = -1;
+        /* O_EXCL: never follow a planted symlink or reuse a live channel. */
+        for (int attempt = 0; attempt < 256 && fd < 0; attempt++) {
+            id = (int32_t)((((uint32_t)getpid() & 0x3FFFFFu) << 8) | ((++s_sub_seq) & 0xFFu));
+            snprintf(path, sizeof(path), "/tmp/desk-sub-ctl-%d.shm", (int)id);
+            fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0 && errno != EEXIST) break;
+        }
+        if (fd < 0) return NULL;
+        if (ftruncate(fd, (off_t)EWOK_SUB_CTL_SIZE) != 0) {
+            close(fd);
+            unlink(path);
+            return NULL;
+        }
+        void* p = mmap(NULL, EWOK_SUB_CTL_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED || p == NULL) {
+            unlink(path);
+            return NULL;
+        }
+        memset(p, 0, EWOK_SUB_CTL_SIZE);
+        ewok_sub_ctl_shm_t* ctl = (ewok_sub_ctl_shm_t*)p;
+        ctl->magic = EWOK_SUB_CTL_MAGIC;
+        __sync_synchronize();
+        g_sub_ctls[i].used = true;
+        g_sub_ctls[i].id = id;
+        g_sub_ctls[i].ptr = p;
+        strncpy(g_sub_ctls[i].path, path, sizeof(g_sub_ctls[i].path) - 1u);
+        g_sub_ctls[i].path[sizeof(g_sub_ctls[i].path) - 1u] = '\0';
+        *out_shm_id = id;
+        return p;
+#endif
+    }
+    return NULL;
+}
+
+int32_t ewok_sub_ctl_send_cmd(void* ptr, const char* cmd) {
+    if (ptr == NULL || cmd == NULL) return -1;
+    ewok_sub_ctl_shm_t* ctl = (ewok_sub_ctl_shm_t*)ptr;
+    if (ctl->magic != EWOK_SUB_CTL_MAGIC) return -1;
+    size_t n = strlen(cmd);
+    if (n >= sizeof(ctl->cmd_buf)) n = sizeof(ctl->cmd_buf) - 1u;
+    memcpy(ctl->cmd_buf, cmd, n);
+    ctl->cmd_buf[n] = '\0';
+    __sync_synchronize();
+    ctl->cmd_seq++;
+    return 0;
+}
+
+int32_t ewok_sub_ctl_read_status(void* ptr, char* out, uint32_t cap) {
+    if (ptr == NULL || out == NULL || cap < 2u) return -1;
+    ewok_sub_ctl_shm_t* ctl = (ewok_sub_ctl_shm_t*)ptr;
+    if (ctl->magic != EWOK_SUB_CTL_MAGIC) return -1;
+    for (int tries = 0; tries < 8; tries++) {
+        uint32_t s1 = ctl->status_seq;
+        if (s1 == 0u || (s1 & 1u) != 0u) continue;
+        __sync_synchronize();
+        size_t n = strnlen(ctl->status_buf, sizeof(ctl->status_buf) - 1u);
+        if (n >= cap) n = cap - 1u;
+        memcpy(out, ctl->status_buf, n);
+        out[n] = '\0';
+        __sync_synchronize();
+        uint32_t s2 = ctl->status_seq;
+        if (s1 == s2) return (int32_t)n;
+    }
+    return -1;
+}
+
+void ewok_sub_ctl_destroy(int32_t shm_id, void* ptr) {
+    for (int i = 0; i < 16; i++) {
+#if defined(DESK_OS_EWOKOS)
+        if (g_sub_ctls[i].used && (g_sub_ctls[i].shm.ptr == ptr || g_sub_ctls[i].shm.id == shm_id)) {
+            desk_os_shm_free(&g_sub_ctls[i].shm);
+            g_sub_ctls[i].used = false;
+            return;
+        }
+#else
+        if (g_sub_ctls[i].used && (g_sub_ctls[i].ptr == ptr || g_sub_ctls[i].id == shm_id)) {
+            if (g_sub_ctls[i].ptr != NULL) {
+                munmap(g_sub_ctls[i].ptr, EWOK_SUB_CTL_SIZE);
+                g_sub_ctls[i].ptr = NULL;
+            }
+            if (g_sub_ctls[i].path[0] != '\0') {
+                unlink(g_sub_ctls[i].path);
+                g_sub_ctls[i].path[0] = '\0';
+            }
+            g_sub_ctls[i].id = -1;
+            g_sub_ctls[i].used = false;
+            return;
+        }
+#endif
+    }
+}

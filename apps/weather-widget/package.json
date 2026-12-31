@@ -68,8 +68,8 @@
       ],
       "window": {
         "title": "Weather",
-        "width": 340,
-        "height": 340
+        "width": 212,
+        "height": 212
       },
       "capabilities": {
         "windows": true

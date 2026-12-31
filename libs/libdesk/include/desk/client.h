@@ -138,6 +138,9 @@ int32_t desk_inject_input(desk_conn_t* c, uint32_t kind, uint32_t flags,
 int32_t desk_capture_frame(desk_conn_t* c, int32_t target_win_id,
         uint32_t display_index, uint32_t flags, uint32_t max_w, uint32_t max_h,
         desk_rep_capture_frame_t* out);
+/* Portable capture SHM mapping helpers (works on EwokOS shmat and POSIX SCM_RIGHTS). */
+void* desk_capture_map(desk_conn_t* c, const desk_rep_capture_frame_t* rep);
+void  desk_capture_unmap(desk_conn_t* c, void* ptr, uint32_t size);
 
 /* ---- v1.3 theme RPC, shell WM policy & insets ----------------------------- */
 int32_t desk_set_theme(desk_conn_t* c, uint32_t flags, const char* theme_name,

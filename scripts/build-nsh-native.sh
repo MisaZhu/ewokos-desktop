@@ -76,8 +76,8 @@ fi
 echo "[nsh-native] cargo build --release --target aarch64-unknown-linux-musl (features: $FEATURES)"
 CC_aarch64_unknown_linux_musl="$EWOK_CC" \
 AR_aarch64_unknown_linux_musl="$EWOK_AR" \
-CFLAGS_aarch64_unknown_linux_musl="-march=armv8-a -I$EWOK_SDK/include -D__ewokos__=1 -mno-outline-atomics -include $COMPAT_H" \
-BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-unknown-linux-musl -I$EWOK_SDK/include -isystem $GCC_INC -isystem $NEWLIB_INC -D__ewokos__=1" \
+CFLAGS_aarch64_unknown_linux_musl="-march=armv8-a -I$EWOK_SDK/include -D__ewokos__=1 -DDESK_OS_EWOKOS=1 -mno-outline-atomics -include $COMPAT_H" \
+BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-unknown-linux-musl -I$EWOK_SDK/include -isystem $GCC_INC -isystem $NEWLIB_INC -D__ewokos__=1 -DDESK_OS_EWOKOS=1" \
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$ROOT/nsh/runtime/ewok_abi/rust_cdylib_linker.sh" \
 RUSTFLAGS="-C linker-flavor=ld.lld -C link-arg=--unresolved-symbols=ignore-all -C link-arg=--allow-shlib-undefined -C target-feature=-crt-static -C panic=abort -C relocation-model=pic --cfg rustix_use_libc" \
 cargo build --release --target aarch64-unknown-linux-musl -p nsh-ewokos-runtime --lib --no-default-features --features "$FEATURES"
@@ -88,6 +88,7 @@ if [ "${FORCE_NSH:-0}" != "1" ] && [ -x "$NSH_BIN" ]; then
         "$RUST_LIB" \
         "$OUT_DIR/libdesk.a" \
         "$OUT_DIR/libdui.a" \
+        "$OUT_DIR/libplatform.a" \
         "$ROOT/nsh/runtime/ewok_abi/main_entry.c" \
         "$ROOT/nsh/runtime/ewok_abi/musl_shim.c" \
         "$ROOT/nsh/runtime/ewok_abi/desk_bridge.c" \
@@ -120,10 +121,11 @@ for f in main_entry musl_shim desk_bridge term_bridge; do
         -march=armv8-a -Wall -Wextra -fPIC \
         -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
         -Wno-unused-parameter -mno-outline-atomics -std=gnu11 \
-        -D__ewokos__=1 -DARCH_BOOST -DWOLFSSL_USER_SETTINGS -O3 \
+        -D__ewokos__=1 -DDESK_OS_EWOKOS=1 -DARCH_BOOST -DWOLFSSL_USER_SETTINGS -O3 \
         -I"$EWOK_SDK/include" \
         -I"$ROOT/libs/protocol/include" \
         -I"$ROOT/libs/protocol/include/desk" \
+        -I"$ROOT/libs/platform/include" \
         -I"$ROOT/libs/libdesk/include" \
         -I"$ROOT/libs/libdui/include" \
         -c "$ROOT/nsh/runtime/ewok_abi/$f.c" \
@@ -139,6 +141,7 @@ echo "[nsh-native] linking $OUT_DIR/nsh"
     "$OUT_DIR/libnsh_ewokos_runtime_ewok.a" \
     "$OUT_DIR/libdesk.a" \
     "$OUT_DIR/libdui.a" \
+    "$OUT_DIR/libplatform.a" \
     -L"$EWOK_SDK/lib" \
     -lwolfssl -lsocket -ldisplayman -ldisplay -lgraph -lfont -lfreetype -liconbuf \
     -lg2dclient -lpng -ljpeg -lgif -ltga -lsvg -lz -lopenlibm -lkeyb -lmouse \

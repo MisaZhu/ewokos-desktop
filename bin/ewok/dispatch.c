@@ -126,7 +126,7 @@ const ewok_cmd_t EWOK_COMMANDS[] = {
     /* system */
     { "system info",    "Show EwokOS version, uptime & counts",    "ewok system info [--json]",                NULL, 0, false, cmd_system_info },
     { "system procs",   "List running kernel processes",           "ewok system procs [--json]",               NULL, 0, false, cmd_system_procs },
-    { "system display", "Show primary display geometry & scale",   "ewok system display [--json]",             NULL, 0, false, cmd_system_display },
+    { "system display", "Show or set primary display geometry",    "ewok system display [--mode WxH] [--json]", NULL, 0, false, cmd_system_display },
 
     /* help */
     { "help", "Show command help or machine-readable --schema",    "ewok help [path...] [--schema]",           NULL, 0, false, cmd_help }

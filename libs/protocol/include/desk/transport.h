@@ -44,10 +44,24 @@
 extern "C" {
 #endif
 
-/* Device node mounted by deskd. */
+/* Device node mounted by deskd on EwokOS (vdevice transport binding). */
 #define DESK_DEV_PATH            "/dev/desk"
 
-/* fcntl command ids (vdevice fcntl cmd space). */
+/* Default Unix-domain stream socket path & env override for POSIX/Linux/BSD/macOS
+ * transport bindings. Wire payloads (desk_msg_hdr_t + POD bodies) are identical
+ * to EwokOS; shared memory & wakeup handles travel as SCM_RIGHTS ancillary FDs
+ * attached to the corresponding reply frame (falling back to named SHM when an
+ * OS transport carries no ancillary FDs). */
+#define DESK_SOCK_PATH           "/run/desk/desk.sock"
+#define DESK_SOCK_ENV            "DESK_SOCKET"
+#define DESK_TRANSPORT_MAX_FDS   4u
+
+/* Private transport-only request code used on stream-socket bindings to fetch
+ * desk_evt_ring_info_t (+ ancillary [ring_fd, wake_fd]) without allocating a
+ * Desk Protocol v1.x wire opcode. Never sent on EwokOS vdevice bindings. */
+#define DESK_TRANSPORT_REQ_GET_EVT_RING  0x7FF0u
+
+/* fcntl command ids (EwokOS vdevice fcntl cmd space). */
 #define DESK_CNTL_CALL           0x1000  /* in: request msg, out: reply msg */
 #define DESK_CNTL_GET_EVT_RING   0x1001  /* out: desk_evt_ring_info_t */
 #define DESK_CNTL_GET_EVT_NODE   0x1002  /* out: one int32 evt_node (vfs_block token) */

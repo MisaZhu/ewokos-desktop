@@ -482,14 +482,14 @@ pub fn dispatch_service(
             let (short_s, long_s) = if w < h { (w, h) } else { (h, w) };
             if short_s < 320
                 || long_s < 480
-                || w > 3840
-                || h > 3840
-                || (w as u64) * (h as u64) > (3840u64 * 2160u64)
+                || w > 5120
+                || h > 5120
+                || (w as u64) * (h as u64) > (5120u64 * 2880u64)
             {
                 return ServiceOutcome {
                     reply: Ok(json!({
                         "ok": false,
-                        "error": format!("resolution {w}x{h} out of range (max 3840x3840, <= 4K pixels)"),
+                        "error": format!("resolution {w}x{h} out of range (max 5120x5120, <= 5K pixels)"),
                     })),
                     action: None,
                 };

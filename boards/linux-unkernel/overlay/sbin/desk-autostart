@@ -1,0 +1,41 @@
+#!/bin/sh
+# /sbin/desk-autostart — Non-blocking background launcher invoked from /etc/inittab
+# on Unkernel Linux. Starts EwokOS Desk (/drivers/deskd + /sbin/deskhold + /bin/nsh)
+# automatically whenever /dev/fb0 is attached by the Unkernel display host.
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin:/drivers"
+export HOME="/root"
+export DESK_SOCKET="/run/desk/desk.sock"
+
+# Only auto-launch GUI compositor when a framebuffer device is present
+# (unless DESK_HEADLESS=1 is explicitly requested).
+if [ ! -c /dev/fb0 ] && [ "${DESK_HEADLESS:-0}" != "1" ]; then
+    exit 0
+fi
+
+mkdir -p /run/desk /tmp/nsh.zygote.d /tmp/nsh.capture.d /tmp/nsh-procs /tmp/nsh-ctrl
+chmod 1777 /tmp /run/desk /tmp/nsh.zygote.d /tmp/nsh.capture.d /tmp/nsh-procs /tmp/nsh-ctrl 2>/dev/null || true
+
+(
+    rm -f "$DESK_SOCKET"
+    /drivers/deskd >/tmp/deskd.log 2>&1 &
+    DESKD_PID=$!
+
+    i=0
+    while [ "$i" -lt 100 ]; do
+        if [ -S "$DESK_SOCKET" ]; then
+            chmod 666 "$DESK_SOCKET" 2>/dev/null || true
+            break
+        fi
+        if ! kill -0 "$DESKD_PID" 2>/dev/null; then
+            echo "desk-autostart: /drivers/deskd exited early (see /tmp/deskd.log)" >>/tmp/deskhold.log
+            exit 1
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+
+    if [ -S "$DESK_SOCKET" ]; then
+        exec /sbin/deskhold >/tmp/deskhold.log 2>&1
+    fi
+) </dev/null >/dev/null 2>&1 &
+exit 0

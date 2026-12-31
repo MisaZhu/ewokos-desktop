@@ -232,7 +232,7 @@ impl DeskSurfaceSlot {
             slot.resize_surface(desk, cw, ch);
         }
 
-        if matches!(role, Role::Normal | Role::Dialog) {
+        if matches!(role, Role::Normal | Role::Dialog | Role::Widget) {
             let s = ui_scale.clamp(0.5, 3.0);
             let min_w = surface
                 .attributes
@@ -828,7 +828,18 @@ pub fn desk_type_and_flags(surface: &Surface) -> (u32, u32) {
             flags |= win_flag::NO_FOCUS | win_flag::SKIP_TASKBAR | win_flag::POSITION_FIXED;
         }
         Role::Widget => {
+            let fixed_size = match (a.min_size, a.max_size) {
+                (Some(Some(min)), Some(Some(max))) => {
+                    (min.width.0 - max.width.0).abs() < 0.5
+                        && (min.height.0 - max.height.0).abs() < 0.5
+                }
+                _ => false,
+            };
+            let resizable = a.resizable.unwrap_or(true) && !fixed_size;
             flags |= win_flag::SKIP_TASKBAR;
+            if resizable {
+                flags |= win_flag::RESIZABLE;
+            }
             if a.focusable.unwrap_or(true) {
                 flags |= win_flag::TAKE_FOCUS;
             } else {
@@ -901,5 +912,58 @@ pub fn parse_win_state(state: &str) -> u32 {
         "maximized" => win_state::MAXIMIZED,
         "fullscreen" => win_state::FULLSCREEN,
         _ => win_state::NORMAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::ROOT_ID;
+    use nsh_core::desktop::{WindowAttributes, WindowKind, WindowLevel};
+    use nsh_core::geometry::{Points, Size};
+
+    fn widget_surface(mut attrs: WindowAttributes) -> Surface {
+        attrs.level = Some(WindowLevel::DesktopIcon);
+        Surface {
+            sid: 1,
+            root: ROOT_ID,
+            id: "w".into(),
+            default_title: "w".into(),
+            parent: None,
+            kind: WindowKind::Normal,
+            attributes: attrs,
+            position: None,
+            centered: false,
+            size: (200, 200),
+            visible: true,
+            background: None,
+            last_frame: None,
+        }
+    }
+
+    #[test]
+    fn widget_surface_is_transparent_and_resizable_by_default() {
+        let s = widget_surface(WindowAttributes::default());
+        assert!(s.transparent());
+        let (kind, flags) = desk_type_and_flags(&s);
+        assert_eq!(kind, win_type::WIDGET);
+        assert_ne!(flags & win_flag::RESIZABLE, 0);
+        assert_ne!(flags & win_flag::SKIP_TASKBAR, 0);
+    }
+
+    #[test]
+    fn widget_surface_honors_non_resizable_and_fixed_size() {
+        let mut non_res_attrs = WindowAttributes::default();
+        non_res_attrs.resizable = Some(false);
+        let non_res = widget_surface(non_res_attrs);
+        let (_, flags) = desk_type_and_flags(&non_res);
+        assert_eq!(flags & win_flag::RESIZABLE, 0);
+
+        let mut fixed_attrs = WindowAttributes::default();
+        fixed_attrs.min_size = Some(Some(Size::new(Points(200.0), Points(200.0))));
+        fixed_attrs.max_size = Some(Some(Size::new(Points(200.0), Points(200.0))));
+        let fixed = widget_surface(fixed_attrs);
+        let (_, fixed_flags) = desk_type_and_flags(&fixed);
+        assert_eq!(fixed_flags & win_flag::RESIZABLE, 0);
     }
 }

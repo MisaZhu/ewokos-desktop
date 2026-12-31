@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef __ewokos__
+#ifdef EWOK_HAVE_LIBDESK
 #include <desk/client.h>
 #endif
 
@@ -43,7 +43,7 @@ int cmd_desktop_info(const ewok_ctx_t* ctx) {
     char theme_name[64] = "mac";
     uint32_t color_scheme = 0, accent = 0;
 
-#ifdef __ewokos__
+#ifdef EWOK_HAVE_LIBDESK
     desk_conn_t* dc = desk_connect(NULL);
     if (dc) {
         desk_display_t di;
@@ -150,7 +150,7 @@ int cmd_desktop_theme(const ewok_ctx_t* ctx) {
         char err_buf[192] = {0};
         bool ok = ewok_shell_call(req.data, 1500, &sh_rc, err_buf, sizeof(err_buf));
         jbuf_free(&req);
-#ifdef __ewokos__
+#ifdef EWOK_HAVE_LIBDESK
         if (!ok) {
             desk_conn_t* dc = desk_connect(NULL);
             if (dc) {
@@ -179,7 +179,7 @@ int cmd_desktop_theme(const ewok_ctx_t* ctx) {
     /* get */
     char theme_name[64] = "mac";
     uint32_t scheme = 0;
-#ifdef __ewokos__
+#ifdef EWOK_HAVE_LIBDESK
     desk_conn_t* dc = desk_connect(NULL);
     if (dc) {
         desk_rep_get_theme_t th;

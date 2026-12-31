@@ -291,6 +291,24 @@ static void test_scale_rotation_and_wm_policy(void) {
     uint32_t df = desk_policy_effective_flags(&pol, DESK_WIN_TYPE_NORMAL, req);
     CHECK((df & DESK_WIN_FLAG_DECORATED) != 0u);
 
+    /* Desktop widgets strip titlebar/min/max chrome but preserve RESIZABLE when requested */
+    uint32_t wf = desk_policy_effective_flags(
+            &pol, DESK_WIN_TYPE_WIDGET,
+            DESK_WIN_FLAG_DECORATED | DESK_WIN_FLAG_RESIZABLE |
+            DESK_WIN_FLAG_MAXIMIZABLE | DESK_WIN_FLAG_MINIMIZABLE |
+            DESK_WIN_FLAG_TAKE_FOCUS);
+    CHECK((wf & DESK_WIN_FLAG_DECORATED) == 0u);
+    CHECK((wf & DESK_WIN_FLAG_MAXIMIZABLE) == 0u);
+    CHECK((wf & DESK_WIN_FLAG_MINIMIZABLE) == 0u);
+    CHECK((wf & DESK_WIN_FLAG_RESIZABLE) != 0u);
+    /* Fixed-size widgets (RESIZABLE omitted) stay non-resizable */
+    uint32_t wf_fixed = desk_policy_effective_flags(
+            &pol, DESK_WIN_TYPE_WIDGET, DESK_WIN_FLAG_TAKE_FOCUS);
+    CHECK((wf_fixed & DESK_WIN_FLAG_RESIZABLE) == 0u);
+    /* Panels & desktop surfaces still strip RESIZABLE */
+    uint32_t pf = desk_policy_effective_flags(&pol, DESK_WIN_TYPE_PANEL, req);
+    CHECK((pf & DESK_WIN_FLAG_RESIZABLE) == 0u);
+
     pol.mode = DESK_WM_POLICY_MOBILE;
     uint32_t mf = desk_policy_effective_flags(&pol, DESK_WIN_TYPE_NORMAL, req);
     CHECK((mf & DESK_WIN_FLAG_DECORATED) == 0u);

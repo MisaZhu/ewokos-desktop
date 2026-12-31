@@ -18,12 +18,18 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <pthread.h>
 
+#if defined(DESK_OS_EWOKOS)
 #include <ewoksys/klog.h>
+#include <g2dclient/g2dclient.h>
+#else
+#define MINIMP3_IMPLEMENTATION
+#endif
 #include <jpeglib.h>
 #include <minimp3/minimp3.h>
-#include <g2dclient/g2dclient.h>
 
+#include <desk_os/desk_os.h>
 #include "desk.h"
 #include "desk/client.h"
 #include "dui/desk_simd.h"
@@ -116,38 +122,45 @@ static void mem_skip_input_data(j_decompress_ptr cinfo, long num_bytes) {
 
 static void mem_term_source(j_decompress_ptr cinfo) { (void)cinfo; }
 
-/* Persistent libjpeg-turbo decompress context: eliminates 120 Hz malloc/free
- * of Huffman tables & IDCT state, and decodes JCS_EXT_BGRA (little-endian
- * ARGB8888) directly into the swapchain surface with zero intermediate copies. */
-static struct jpeg_decompress_struct g_jdec;
-static quiet_jerr_t g_jerr;
-static bool g_jdec_ready = false;
+/* Thread-local libjpeg-turbo decompress context: eliminates per-frame
+ * malloc/free of Huffman tables & IDCT state, and decodes JCS_EXT_BGRA
+ * (little-endian ARGB8888) directly into the target buffer with zero copies. */
+typedef struct {
+    struct jpeg_decompress_struct cinfo;
+    quiet_jerr_t jerr;
+    bool ready;
+    uint32_t* row_buf; /* 8 * 1920 pixels, lazily allocated on non-1:1 resize */
+} jdec_ctx_t;
 
-static void jdec_shutdown(void) {
-    if (g_jdec_ready) {
-        jpeg_destroy_decompress(&g_jdec);
-        g_jdec_ready = false;
+static jdec_ctx_t g_main_jdec;
+
+static void jdec_ctx_shutdown(jdec_ctx_t* ctx) {
+    if (ctx->ready) {
+        jpeg_destroy_decompress(&ctx->cinfo);
+        ctx->ready = false;
     }
+    free(ctx->row_buf);
+    ctx->row_buf = NULL;
 }
 
-static bool decode_jpeg_to_argb(const uint8_t* jpg, size_t len,
+static bool decode_jpeg_to_argb_ctx(jdec_ctx_t* ctx, const uint8_t* jpg, size_t len,
         uint32_t* dst, uint32_t dst_w, uint32_t dst_h) {
     mem_src_mgr_t src;
 
-    if (!g_jdec_ready) {
-        g_jdec.err = jpeg_std_error(&g_jerr.pub);
-        g_jerr.pub.error_exit = jerr_exit;
-        g_jerr.pub.output_message = jerr_output;
-        if (setjmp(g_jerr.env)) {
-            jpeg_destroy_decompress(&g_jdec);
-            g_jdec_ready = false;
+    if (!ctx->ready) {
+        ctx->cinfo.err = jpeg_std_error(&ctx->jerr.pub);
+        ctx->jerr.pub.error_exit = jerr_exit;
+        ctx->jerr.pub.output_message = jerr_output;
+        if (setjmp(ctx->jerr.env)) {
+            jpeg_destroy_decompress(&ctx->cinfo);
+            ctx->ready = false;
             return false;
         }
-        jpeg_create_decompress(&g_jdec);
-        g_jdec_ready = true;
+        jpeg_create_decompress(&ctx->cinfo);
+        ctx->ready = true;
     } else {
-        if (setjmp(g_jerr.env)) {
-            jpeg_abort_decompress(&g_jdec);
+        if (setjmp(ctx->jerr.env)) {
+            jpeg_abort_decompress(&ctx->cinfo);
             return false;
         }
     }
@@ -161,37 +174,43 @@ static bool decode_jpeg_to_argb(const uint8_t* jpg, size_t len,
     src.pub.bytes_in_buffer = len;
     src.data = jpg;
     src.len = len;
-    g_jdec.src = &src.pub;
+    ctx->cinfo.src = &src.pub;
 
-    jpeg_read_header(&g_jdec, TRUE);
-    g_jdec.out_color_space = JCS_EXT_BGRA;
-    g_jdec.dct_method = JDCT_IFAST;
-    g_jdec.do_fancy_upsampling = FALSE;
-    g_jdec.do_block_smoothing = FALSE;
-    jpeg_start_decompress(&g_jdec);
+    jpeg_read_header(&ctx->cinfo, TRUE);
+    ctx->cinfo.out_color_space = JCS_EXT_BGRA;
+    ctx->cinfo.dct_method = JDCT_IFAST;
+    ctx->cinfo.do_fancy_upsampling = FALSE;
+    ctx->cinfo.do_block_smoothing = FALSE;
+    jpeg_start_decompress(&ctx->cinfo);
 
-    uint32_t jw = g_jdec.output_width;
-    uint32_t jh = g_jdec.output_height;
+    uint32_t jw = ctx->cinfo.output_width;
+    uint32_t jh = ctx->cinfo.output_height;
 
     /* Zero-copy direct decode fast path when JPEG fits exact surface dimensions */
     if (jw == dst_w && jh == dst_h) {
-        while (g_jdec.output_scanline < jh) {
+        while (ctx->cinfo.output_scanline < jh) {
             JSAMPROW rowp[16];
-            uint32_t y = g_jdec.output_scanline;
+            uint32_t y = ctx->cinfo.output_scanline;
             uint32_t want = jh - y;
             if (want > 16u) want = 16u;
             for (uint32_t k = 0; k < want; k++)
                 rowp[k] = (JSAMPROW)(dst + (size_t)(y + k) * (size_t)dst_w);
-            (void)jpeg_read_scanlines(&g_jdec, rowp, want);
+            (void)jpeg_read_scanlines(&ctx->cinfo, rowp, want);
         }
-        jpeg_finish_decompress(&g_jdec);
+        jpeg_finish_decompress(&ctx->cinfo);
         return true;
     }
 
-    static uint32_t row_buf[8][1920];
     if (jw > 1920u) {
-        jpeg_abort_decompress(&g_jdec);
+        jpeg_abort_decompress(&ctx->cinfo);
         return false;
+    }
+    if (ctx->row_buf == NULL) {
+        ctx->row_buf = (uint32_t*)malloc(8u * 1920u * sizeof(uint32_t));
+        if (ctx->row_buf == NULL) {
+            jpeg_abort_decompress(&ctx->cinfo);
+            return false;
+        }
     }
 
     uint32_t copy_w = (jw < dst_w) ? jw : dst_w;
@@ -206,25 +225,358 @@ static bool decode_jpeg_to_argb(const uint8_t* jpg, size_t len,
     }
 
     uint32_t y = 0;
-    while (g_jdec.output_scanline < jh) {
+    while (ctx->cinfo.output_scanline < jh) {
         JSAMPROW rowp[8];
-        uint32_t want = jh - g_jdec.output_scanline;
+        uint32_t want = jh - ctx->cinfo.output_scanline;
         if (want > 8u) want = 8u;
-        for (uint32_t k = 0; k < want; k++) rowp[k] = (JSAMPROW)row_buf[k];
-        JDIMENSION got = jpeg_read_scanlines(&g_jdec, rowp, want);
+        for (uint32_t k = 0; k < want; k++)
+            rowp[k] = (JSAMPROW)(ctx->row_buf + (size_t)k * 1920u);
+        JDIMENSION got = jpeg_read_scanlines(&ctx->cinfo, rowp, want);
         for (JDIMENSION k = 0; k < got; k++, y++) {
             if (y < copy_h) {
                 uint32_t* out = dst + (size_t)(oy + y) * (size_t)dst_w;
                 if (ox > 0) desk_simd_fill32(out, 0xFF000000u, ox);
-                desk_simd_memcpy(out + ox, row_buf[k], (size_t)copy_w * 4u);
+                desk_simd_memcpy(out + ox, ctx->row_buf + (size_t)k * 1920u, (size_t)copy_w * 4u);
                 if (ox + copy_w < dst_w)
                     desk_simd_fill32(out + ox + copy_w, 0xFF000000u, dst_w - ox - copy_w);
             }
         }
     }
 
-    jpeg_finish_decompress(&g_jdec);
+    jpeg_finish_decompress(&ctx->cinfo);
     return true;
+}
+
+static bool decode_jpeg_to_argb(const uint8_t* jpg, size_t len,
+        uint32_t* dst, uint32_t dst_w, uint32_t dst_h) {
+    return decode_jpeg_to_argb_ctx(&g_main_jdec, jpg, len, dst, dst_w, dst_h);
+}
+
+/* 2-worker / 3-slot parallel MJPEG pre-decoder for high-FPS (>= 45 fps)
+ * RAM-buffered clips. Eliminates the single-core libjpeg bottleneck on
+ * quad-core targets (e.g. Raspberry Pi Zero 2 W: ~9 ms/frame per core ->
+ * 2 cores decode > 200 fps, keeping 120 fps clips locked at 120 fps). */
+#define VDEC_WORKERS 2
+#define VDEC_SLOTS   3
+
+enum {
+    VDEC_SLOT_EMPTY    = 0,
+    VDEC_SLOT_DECODING = 1,
+    VDEC_SLOT_READY    = 2,
+    VDEC_SLOT_COPYING  = 3
+};
+
+typedef struct {
+    uint32_t* pixels;
+    uint32_t  frame_idx;
+    uint32_t  gen;
+    int       state;
+} vdec_slot_t;
+
+typedef struct {
+    bool initialized;
+    bool active;
+    bool stop;
+    pthread_mutex_t mu;
+    desk_os_sem_t* wake_sem;
+    desk_os_sem_t* ready_sem;
+    pthread_t threads[VDEC_WORKERS];
+    const avi_media_t* media;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    uint32_t gen;
+    uint32_t next_idx;
+    int decoding_count;
+    int waiters;
+    int main_waiting;
+    vdec_slot_t slots[VDEC_SLOTS];
+} vdec_pool_t;
+
+static vdec_pool_t g_vdec;
+
+static void vdec_wake_all_locked(vdec_pool_t* p) {
+    while (p->waiters > 0) {
+        p->waiters--;
+        desk_os_sem_post(p->wake_sem);
+    }
+}
+
+static void* vdec_worker_main(void* arg) {
+    vdec_pool_t* p = (vdec_pool_t*)arg;
+    jdec_ctx_t jctx;
+    memset(&jctx, 0, sizeof(jctx));
+
+    for (;;) {
+        int my_slot = -1;
+        uint32_t my_idx = 0;
+        uint32_t my_gen = 0;
+        const uint8_t* jpg = NULL;
+        uint32_t jpg_sz = 0;
+        uint32_t dw = 0, dh = 0;
+
+        pthread_mutex_lock(&p->mu);
+        for (;;) {
+            if (p->stop) {
+                pthread_mutex_unlock(&p->mu);
+                jdec_ctx_shutdown(&jctx);
+                return NULL;
+            }
+            if (p->active && p->media != NULL && p->media->file_buf != NULL && p->media->vcount > 0) {
+                for (int i = 0; i < VDEC_SLOTS; i++) {
+                    if (p->slots[i].state == VDEC_SLOT_EMPTY) {
+                        my_slot = i;
+                        break;
+                    }
+                }
+                if (my_slot >= 0) {
+                    my_idx = p->next_idx;
+                    p->next_idx = (my_idx + 1u < p->media->vcount) ? (my_idx + 1u) : 0u;
+                    my_gen = p->gen;
+                    uint32_t off = p->media->vchunks[my_idx].offset;
+                    uint32_t sz = p->media->vchunks[my_idx].size;
+                    if ((size_t)off + (size_t)sz <= p->media->file_size && sz >= 16u) {
+                        jpg = p->media->file_buf + off;
+                        jpg_sz = sz;
+                    }
+                    dw = p->dst_w;
+                    dh = p->dst_h;
+                    p->slots[my_slot].state = VDEC_SLOT_DECODING;
+                    p->slots[my_slot].frame_idx = my_idx;
+                    p->slots[my_slot].gen = my_gen;
+                    p->decoding_count++;
+                    break;
+                }
+            }
+            p->waiters++;
+            pthread_mutex_unlock(&p->mu);
+            desk_os_sem_wait(p->wake_sem);
+            pthread_mutex_lock(&p->mu);
+        }
+        pthread_mutex_unlock(&p->mu);
+
+        bool ok = false;
+        if (jpg != NULL) {
+            ok = decode_jpeg_to_argb_ctx(&jctx, jpg, jpg_sz, p->slots[my_slot].pixels, dw, dh);
+        }
+
+        pthread_mutex_lock(&p->mu);
+        p->decoding_count--;
+        if (ok && p->active && p->slots[my_slot].gen == p->gen) {
+            p->slots[my_slot].state = VDEC_SLOT_READY;
+        } else {
+            p->slots[my_slot].state = VDEC_SLOT_EMPTY;
+        }
+        if (p->main_waiting) {
+            p->main_waiting = 0;
+            desk_os_sem_post(p->ready_sem);
+        }
+        pthread_mutex_unlock(&p->mu);
+    }
+}
+
+static bool vdec_pool_ensure_init(uint32_t dst_w, uint32_t dst_h) {
+    vdec_pool_t* p = &g_vdec;
+    if (p->initialized)
+        return (p->dst_w == dst_w && p->dst_h == dst_h);
+
+    memset(p, 0, sizeof(*p));
+    p->dst_w = dst_w;
+    p->dst_h = dst_h;
+    if (pthread_mutex_init(&p->mu, NULL) != 0)
+        return false;
+    p->wake_sem = desk_os_sem_create(0);
+    p->ready_sem = desk_os_sem_create(0);
+    if (p->wake_sem == NULL || p->ready_sem == NULL) {
+        if (p->wake_sem) desk_os_sem_destroy(p->wake_sem);
+        if (p->ready_sem) desk_os_sem_destroy(p->ready_sem);
+        pthread_mutex_destroy(&p->mu);
+        memset(p, 0, sizeof(*p));
+        return false;
+    }
+
+    size_t px_bytes = (size_t)dst_w * (size_t)dst_h * 4u;
+    for (int i = 0; i < VDEC_SLOTS; i++) {
+        p->slots[i].pixels = (uint32_t*)malloc(px_bytes);
+        if (p->slots[i].pixels == NULL) {
+            for (int j = 0; j < i; j++) free(p->slots[j].pixels);
+            desk_os_sem_destroy(p->wake_sem);
+            desk_os_sem_destroy(p->ready_sem);
+            pthread_mutex_destroy(&p->mu);
+            memset(p, 0, sizeof(*p));
+            return false;
+        }
+    }
+
+    for (int i = 0; i < VDEC_WORKERS; i++) {
+        if (pthread_create(&p->threads[i], NULL, vdec_worker_main, p) != 0) {
+            pthread_mutex_lock(&p->mu);
+            p->stop = true;
+            vdec_wake_all_locked(p);
+            pthread_mutex_unlock(&p->mu);
+            for (int j = 0; j < i; j++) pthread_join(p->threads[j], NULL);
+            for (int j = 0; j < VDEC_SLOTS; j++) free(p->slots[j].pixels);
+            desk_os_sem_destroy(p->wake_sem);
+            desk_os_sem_destroy(p->ready_sem);
+            pthread_mutex_destroy(&p->mu);
+            memset(p, 0, sizeof(*p));
+            return false;
+        }
+    }
+
+    p->initialized = true;
+    return true;
+}
+
+static void vdec_pool_deactivate(void) {
+    vdec_pool_t* p = &g_vdec;
+    if (!p->initialized) return;
+
+    pthread_mutex_lock(&p->mu);
+    p->active = false;
+    p->gen++;
+    while (p->decoding_count > 0) {
+        p->main_waiting = 1;
+        pthread_mutex_unlock(&p->mu);
+        desk_os_sem_wait(p->ready_sem);
+        pthread_mutex_lock(&p->mu);
+    }
+    for (int i = 0; i < VDEC_SLOTS; i++) {
+        p->slots[i].state = VDEC_SLOT_EMPTY;
+    }
+    p->media = NULL;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void vdec_pool_shutdown(void) {
+    vdec_pool_t* p = &g_vdec;
+    if (!p->initialized) return;
+
+    vdec_pool_deactivate();
+    pthread_mutex_lock(&p->mu);
+    p->stop = true;
+    vdec_wake_all_locked(p);
+    pthread_mutex_unlock(&p->mu);
+
+    for (int i = 0; i < VDEC_WORKERS; i++) {
+        pthread_join(p->threads[i], NULL);
+    }
+    for (int i = 0; i < VDEC_SLOTS; i++) {
+        free(p->slots[i].pixels);
+    }
+    desk_os_sem_destroy(p->wake_sem);
+    desk_os_sem_destroy(p->ready_sem);
+    pthread_mutex_destroy(&p->mu);
+    memset(p, 0, sizeof(*p));
+}
+
+static bool vdec_clip_wants_mt(const avi_media_t* m) {
+    if (m == NULL || m->file_buf == NULL || m->vcount <= 2u || m->fps_den == 0u)
+        return false;
+    return (m->fps_num / m->fps_den) >= 45u;
+}
+
+static bool vdec_pool_get_frame(const avi_media_t* m, uint32_t want_idx,
+        uint32_t* dst, uint32_t dst_w, uint32_t dst_h) {
+    if (!vdec_clip_wants_mt(m) || want_idx >= m->vcount)
+        return false;
+    if (!vdec_pool_ensure_init(dst_w, dst_h))
+        return false;
+
+    vdec_pool_t* p = &g_vdec;
+    size_t px_bytes = (size_t)dst_w * (size_t)dst_h * 4u;
+    uint32_t vcount = m->vcount;
+
+    for (int attempt = 0; attempt < 8; attempt++) {
+        pthread_mutex_lock(&p->mu);
+        if (!p->active || p->media != m) {
+            p->media = m;
+            p->active = true;
+            p->gen++;
+            p->next_idx = want_idx;
+            for (int i = 0; i < VDEC_SLOTS; i++) {
+                if (p->slots[i].state == VDEC_SLOT_READY)
+                    p->slots[i].state = VDEC_SLOT_EMPTY;
+            }
+            vdec_wake_all_locked(p);
+        }
+
+        /* 1. Fast path: requested frame already decoded in a ready slot. */
+        int hit = -1;
+        for (int i = 0; i < VDEC_SLOTS; i++) {
+            if (p->slots[i].state == VDEC_SLOT_READY &&
+                    p->slots[i].gen == p->gen &&
+                    p->slots[i].frame_idx == want_idx) {
+                hit = i;
+                break;
+            }
+        }
+        if (hit >= 0) {
+            p->slots[hit].state = VDEC_SLOT_COPYING;
+            pthread_mutex_unlock(&p->mu);
+
+            desk_simd_memcpy(dst, p->slots[hit].pixels, px_bytes);
+
+            pthread_mutex_lock(&p->mu);
+            p->slots[hit].state = VDEC_SLOT_EMPTY;
+            /* Also recycle any stale ready frames behind want_idx */
+            for (int i = 0; i < VDEC_SLOTS; i++) {
+                if (p->slots[i].state == VDEC_SLOT_READY) {
+                    uint32_t ahead = (p->slots[i].frame_idx + vcount - want_idx) % vcount;
+                    if (p->slots[i].gen != p->gen || ahead == 0u || ahead > 4u)
+                        p->slots[i].state = VDEC_SLOT_EMPTY;
+                }
+            }
+            vdec_wake_all_locked(p);
+            pthread_mutex_unlock(&p->mu);
+            return true;
+        }
+
+        /* 2. Drop any stale ready slots so workers have free slots immediately. */
+        for (int i = 0; i < VDEC_SLOTS; i++) {
+            if (p->slots[i].state == VDEC_SLOT_READY) {
+                uint32_t ahead = (p->slots[i].frame_idx + vcount - want_idx) % vcount;
+                if (p->slots[i].gen != p->gen || ahead > 4u)
+                    p->slots[i].state = VDEC_SLOT_EMPTY;
+            }
+        }
+
+        /* 3. Check if want_idx is already in flight on a worker. */
+        bool in_flight = false;
+        for (int i = 0; i < VDEC_SLOTS; i++) {
+            if (p->slots[i].state == VDEC_SLOT_DECODING &&
+                    p->slots[i].gen == p->gen &&
+                    p->slots[i].frame_idx == want_idx) {
+                in_flight = true;
+                break;
+            }
+        }
+
+        /* 4. If not in flight and next_idx has drifted past/far from want_idx,
+         * retarget the pre-decoder to want_idx (e.g., seek or dropped frames). */
+        if (!in_flight) {
+            uint32_t dist_from_want = (p->next_idx + vcount - want_idx) % vcount;
+            if (dist_from_want > 0u) {
+                p->gen++;
+                p->next_idx = want_idx;
+                for (int i = 0; i < VDEC_SLOTS; i++) {
+                    if (p->slots[i].state == VDEC_SLOT_READY)
+                        p->slots[i].state = VDEC_SLOT_EMPTY;
+                }
+            }
+            vdec_wake_all_locked(p);
+        }
+
+        p->main_waiting = 1;
+        pthread_mutex_unlock(&p->mu);
+        desk_os_sem_wait(p->ready_sem);
+    }
+
+    return false;
+}
+
+static void jdec_shutdown(void) {
+    vdec_pool_shutdown();
+    jdec_ctx_shutdown(&g_main_jdec);
 }
 
 static inline uint32_t rd32(const uint8_t* p) {
@@ -237,6 +589,7 @@ static inline uint16_t rd16(const uint8_t* p) {
 }
 
 static void avi_close(avi_media_t* m) {
+    vdec_pool_deactivate();
     if (m->fd >= 0) close(m->fd);
     free(m->file_buf);
     free(m->vchunks);
@@ -462,6 +815,10 @@ static bool avi_open(avi_media_t* m, const char* path) {
 static bool render_vframe(avi_media_t* m, uint32_t idx,
         uint32_t* dst, uint32_t dst_w, uint32_t dst_h) {
     if (m->fd < 0 || idx >= m->vcount) return false;
+    if (g_playing && g_visible && vdec_clip_wants_mt(m)) {
+        if (vdec_pool_get_frame(m, idx, dst, dst_w, dst_h))
+            return true;
+    }
     uint32_t off = m->vchunks[idx].offset;
     uint32_t sz = m->vchunks[idx].size;
     if (m->file_buf != NULL && (size_t)off + (size_t)sz <= m->file_size) {
@@ -664,6 +1021,8 @@ int main(int argc, char** argv) {
     uint32_t fps_frames = 0;
     uint32_t cur_fps = 120;
     uint32_t last_drawn_frame = 0xFFFFFFFFu;
+    uint32_t back_vframe = 0xFFFFFFFFu;
+    bool back_ready = false;
     bool frame_in_flight = false;
     uint64_t commit_us = 0;
     char cmd_buf[1024];
@@ -671,6 +1030,8 @@ int main(int argc, char** argv) {
     while (!g_quit) {
         if (sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf))) {
             handle_cmd(conn, sub_id, &surf, cmd_buf, &force_draw);
+            if (force_draw)
+                back_ready = false;
             /* Flush updated playback/mute/volume/seek state immediately (<1ms) */
             next_status_ms = 0;
         }
@@ -685,8 +1046,13 @@ int main(int argc, char** argv) {
         if (frame_in_flight && (now_us - commit_us) >= 120000ull)
             frame_in_flight = false;
 
-        if (!g_visible)
+        if (!g_visible) {
             frame_in_flight = false;
+            back_ready = false;
+            vdec_pool_deactivate();
+        } else if (!g_playing && g_vdec.active) {
+            vdec_pool_deactivate();
+        }
 
         uint64_t dur_us = (uint64_t)g_avi.duration_ms * 1000ull;
         uint64_t elapsed_us = 0;
@@ -708,18 +1074,56 @@ int main(int argc, char** argv) {
                 pump_video_audio(&g_avi, g_play_pos_ms);
             }
 
-            if (g_visible && !frame_in_flight &&
-                    (force_draw || g_cur_vframe != last_drawn_frame)) {
-                if (render_vframe(&g_avi, g_cur_vframe, (uint32_t*)surf.pixels, SURF_W, SURF_H)) {
-                    int32_t cst = desk_surface_commit(conn, &surf, NULL, 0);
-                    if (cst == DESK_ERR_NOSUCH) break;
-                    if (cst == DESK_OK) {
-                        frame_in_flight = true;
-                        commit_us = ewok_now_us();
-                        last_drawn_frame = g_cur_vframe;
-                        force_draw = false;
-                        fps_frames++;
+            /* True double-buffer pipelining with lookahead pre-decode: while
+             * deskd composites the front buffer or waits for the next frame PTS,
+             * decode the upcoming frame into the idle back buffer, then commit
+             * immediately once PTS arrives and FRAME_DONE has cleared. */
+            if (g_visible && !back_ready && (surf.back_shm_id > 0 || !frame_in_flight)) {
+                uint32_t want_idx = 0xFFFFFFFFu;
+                if (force_draw || g_cur_vframe != last_drawn_frame) {
+                    want_idx = g_cur_vframe;
+                } else if (g_playing && surf.back_shm_id > 0 && g_avi.vcount > 1u) {
+                    want_idx = (last_drawn_frame + 1u < g_avi.vcount) ? (last_drawn_frame + 1u) : 0u;
+                }
+                if (want_idx != 0xFFFFFFFFu) {
+                    if (render_vframe(&g_avi, want_idx, (uint32_t*)surf.pixels, SURF_W, SURF_H)) {
+                        back_ready = true;
+                        back_vframe = want_idx;
                     }
+                    /* Refresh clock & FRAME_DONE after MJPEG decode (~5-8 ms). */
+                    now_us = ewok_now_us();
+                    now = now_us / 1000ull;
+                    if (g_playing) {
+                        elapsed_us = (now_us >= g_play_base_us) ? (now_us - g_play_base_us) : 0ull;
+                        if (elapsed_us >= dur_us) {
+                            g_play_base_us = now_us - (elapsed_us % dur_us);
+                            elapsed_us = now_us - g_play_base_us;
+                            g_cur_vframe = 0;
+                            g_cur_achunk = 0;
+                            mp3dec_init(&g_mp3d);
+                        }
+                        g_play_pos_ms = (uint32_t)(elapsed_us / 1000ull);
+                        uint32_t target = (uint32_t)((elapsed_us * (uint64_t)g_avi.vcount) / dur_us);
+                        if (target >= g_avi.vcount) target = g_avi.vcount - 1;
+                        g_cur_vframe = target;
+                    }
+                    while (desk_peek_event(conn, &ev)) {
+                        if (desk_evt_is(&ev, DESK_EVT_FRAME_DONE))
+                            frame_in_flight = false;
+                    }
+                }
+            }
+            if (g_visible && back_ready && !frame_in_flight &&
+                    (force_draw || !g_playing || g_cur_vframe != last_drawn_frame)) {
+                int32_t cst = desk_surface_commit(conn, &surf, NULL, 0);
+                if (cst == DESK_ERR_NOSUCH) break;
+                if (cst == DESK_OK) {
+                    frame_in_flight = true;
+                    back_ready = false;
+                    commit_us = ewok_now_us();
+                    last_drawn_frame = (g_cur_vframe != last_drawn_frame) ? g_cur_vframe : back_vframe;
+                    force_draw = false;
+                    fps_frames++;
                 }
             }
         }
@@ -757,18 +1161,26 @@ int main(int argc, char** argv) {
 
         if (!g_visible) {
             usleep((g_playing && g_avi.has_audio) ? 8000 : 24000);
-        } else if (!g_playing) {
+        } else if (!g_playing && !back_ready) {
             usleep(8000);
-        } else if (frame_in_flight) {
+        } else if (frame_in_flight && (back_ready || surf.back_shm_id <= 0)) {
             if (desk_wait_event(conn, &ev, 2) > 0 && desk_evt_is(&ev, DESK_EVT_FRAME_DONE))
                 frame_in_flight = false;
+        } else if (!back_ready && g_playing && surf.back_shm_id > 0 && g_avi.vcount > 1u) {
+            /* Back buffer is idle: loop immediately to pre-decode the next frame. */
         } else if (g_avi.vcount > 0 && dur_us > 0) {
             uint64_t next_vframe_us = (((uint64_t)g_cur_vframe + 1ull) * dur_us) / (uint64_t)g_avi.vcount;
             uint64_t cur_elapsed_us = (ewok_now_us() >= g_play_base_us) ? (ewok_now_us() - g_play_base_us) : 0ull;
             if (next_vframe_us > cur_elapsed_us) {
                 uint64_t rem = next_vframe_us - cur_elapsed_us;
-                if (rem > 2000ull) rem = 2000ull;
-                usleep((uint32_t)rem);
+                bool high_fps = (dur_us / (uint64_t)g_avi.vcount) <= 12000ull;
+                if (high_fps && rem <= 2000ull) {
+                    /* Avoid SYS_USLEEP multi-tick overshoot on 120 fps clips */
+                    usleep((uint32_t)(rem > 200ull ? 200ull : rem));
+                } else {
+                    if (rem > 2000ull) rem = 2000ull;
+                    usleep((uint32_t)rem);
+                }
             }
         } else {
             usleep(400);

@@ -6,7 +6,7 @@
 #include <string.h>
 #include <strings.h>
 
-#ifdef __ewokos__
+#ifdef EWOK_HAVE_LIBDESK
 #include <desk/client.h>
 #endif
 
@@ -376,7 +376,7 @@ int cmd_entity_close(const ewok_ctx_t* ctx) {
         if (ewok_shell_call(cmd, 1500, &sh_rc, last_err, sizeof(last_err))) {
             closed++;
         }
-#ifdef __ewokos__
+#ifdef EWOK_HAVE_LIBDESK
         else {
             desk_conn_t* dc = desk_connect(NULL);
             if (dc) {

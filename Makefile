@@ -52,11 +52,13 @@ WARN             = -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-convers
                    -Wstrict-prototypes -Wmissing-prototypes -Werror
 
 PROTO_DIR        = libs/protocol
+PLATFORM_DIR     = libs/platform
 LIBDESK_DIR      = libs/libdesk
 LIBDUI_DIR       = libs/libdui
 
 PROTO_INC        = -I$(PROTO_DIR)/include
-DUI_INC          = -I$(PROTO_DIR)/include -I$(LIBDUI_DIR)/include
+PLATFORM_INC     = -I$(PLATFORM_DIR)/include
+DUI_INC          = -I$(PROTO_DIR)/include -I$(PLATFORM_DIR)/include -I$(LIBDUI_DIR)/include
 
 BUILD            = build
 HOST_OUT         = $(BUILD)/host
@@ -172,12 +174,17 @@ ifeq ($(PROJS_MODE),1)
 TARGET_DIR      ?= $(HW_SYS_BUILD_DIR)
 endif
 
+BOARD_OS             ?= ewokos
 BOARD_ARCH           ?= aarch64
 BOARD_ROOTFS_SIZE    ?= 1024M
 BOARD_IMAGE_FORMAT   ?= rootfs-ext3
 BOARD_BOOTFS_SIZE_MB ?= 128
 BOARD_BOOTFS_LABEL   ?= bootfs
 BOARD_LOCAL_OVERLAY  := boards/$(BOARD)/overlay.local
+
+LINUX_ZIG_TARGET     ?= $(BOARD_ARCH)-linux-musl
+LINUX_OUT             = $(BUILD)/linux/$(BOARD_ARCH)
+ZIG                  ?= $(shell command -v zig 2>/dev/null || ([ -x /opt/homebrew/bin/zig ] && echo /opt/homebrew/bin/zig) || echo zig)
 
 # Keep default BOARD=virt paths 100% backward-compatible; isolate all other
 # boards under build/{ewokos,deploy}/$(BOARD)/ so cross-board builds never collide.
@@ -200,11 +207,14 @@ OBJS        = $(HOST_OUT)/desk_geometry.o $(HOST_OUT)/desk_protocol.o
 TESTS       = $(HOST_OUT)/test_geometry $(HOST_OUT)/test_protocol \
               $(HOST_OUT)/test_theme $(HOST_OUT)/test_theme_tokens \
               $(HOST_OUT)/test_widget $(HOST_OUT)/test_deskd_core \
-              $(HOST_OUT)/test_ewok_cli
+              $(HOST_OUT)/test_ewok_cli $(HOST_OUT)/test_posix_transport \
+              $(HOST_OUT)/test_desk_mt $(HOST_OUT)/test_deskvncd \
+              $(HOST_OUT)/test_os_bridge_posix
 
 .PHONY: help boards all proj-install test check check-fonts check-qemu check-collisions \
         platform-test registry nsh-patches check-nsh-patches \
         ewokos-base ewokos nsh-native deploy-rootfs install-sdk install-rootfs \
+        linux linux-nsh linux-rootfs linux-tarball \
         deploy-image deploy-apps sdcard-image flash run verify clean distclean
 
 help:
@@ -219,6 +229,9 @@ help:
 	@echo "  make ewokos-base     Build upstream EwokOS kernel + system + SDK for BOARD=$(BOARD)"
 	@echo "  make ewokos          Cross-compile EwokOS $(BOARD_ARCH) binaries for BOARD=$(BOARD) -> $(EWOK_OUT)"
 	@echo "  make nsh-native      Force-rebuild unified pure-EwokOS /bin/nsh runtime"
+	@echo "  make BOARD=linux-unkernel linux         Cross-compile static ARM64 Linux binaries -> $(LINUX_OUT)"
+	@echo "  make BOARD=linux-unkernel linux-rootfs  Stage complete Linux/Unkernel desktop rootfs overlay"
+	@echo "  make BOARD=linux-unkernel linux-tarball Package Linux/Unkernel desktop overlay tarball"
 	@echo "  make install-sdk     Stage libdesk.a, libdui.a & headers into SDK_DIR=$(EWOKOS_SDK)"
 	@echo "  make install-rootfs TARGET_DIR=...  Install overlay into an EwokOS rootfs (DESK_TAKEOVER_INIT=$(DESK_TAKEOVER_INIT))"
 	@echo "  make deploy-image    Build/update EwokOS ext3 rootfs image -> $(DISK_IMG)"
@@ -318,6 +331,29 @@ EWOK_CLI_HOST_SRCS = $(filter-out bin/ewok/main.c,$(wildcard bin/ewok/*.c))
 $(HOST_OUT)/test_ewok_cli: tests/test_ewok_cli.c $(EWOK_CLI_HOST_SRCS) bin/ewok/ewok.h bin/ewok/jdom.h | $(HOST_OUT)
 	$(HOST_CC) -std=gnu11 -O2 -g -Wall -Wextra -Werror -Ibin/ewok tests/test_ewok_cli.c $(EWOK_CLI_HOST_SRCS) -lz -o $@
 
+HOST_POSIX_INC = -I$(PROTO_DIR)/include -I$(PROTO_DIR)/include/desk -I$(PLATFORM_DIR)/include -I$(LIBDESK_DIR)/include -I$(LIBDUI_DIR)/include
+# Headers are prerequisites too: a header-only edit must not leave a stale binary.
+HOST_DESKD_HDRS = $(wildcard $(PROTO_DIR)/include/desk/*.h $(PLATFORM_DIR)/include/desk_os/*.h \
+                  $(LIBDESK_DIR)/include/desk/*.h $(LIBDESK_DIR)/src/*.h \
+                  $(LIBDUI_DIR)/include/dui/*.h $(LIBDUI_DIR)/src/*.h \
+                  drivers/deskd/*.h drivers/deskd/backends/*.h)
+$(HOST_OUT)/deskd_host $(HOST_OUT)/test_posix_transport $(HOST_OUT)/test_desk_mt: $(HOST_DESKD_HDRS)
+
+$(HOST_OUT)/test_desk_mt: tests/test_desk_mt.c drivers/deskd/desk_mt.c $(PLATFORM_DIR)/src/posix/platform_posix.c | $(HOST_OUT)
+	$(HOST_CC) -std=gnu11 -O2 -g -Wall -Wextra $(HOST_POSIX_INC) -Idrivers/deskd $(filter %.c,$^) -lpthread -o $@
+
+$(HOST_OUT)/test_deskvncd: tests/test_deskvncd.c sbin/deskvncd/deskvncd.c tests/shim/ewoksys/klog.h $(HOST_DESKD_HDRS) | $(HOST_OUT)
+	$(HOST_CC) -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-function -Itests/shim $(HOST_POSIX_INC) $< -lpthread -lz -o $@
+
+$(HOST_OUT)/test_os_bridge_posix: tests/test_os_bridge_posix.c nsh/runtime/os_abi/posix/os_bridge_posix.c nsh/runtime/os_abi/posix/term_bridge_posix.c $(PLATFORM_DIR)/src/posix/platform_posix.c | $(HOST_OUT)
+	$(HOST_CC) -std=gnu11 -O2 -g -Wall -Wextra $(HOST_POSIX_INC) $(filter %.c,$^) -lpthread -lm -o $@
+
+$(HOST_OUT)/deskd_host: $(wildcard $(PROTO_DIR)/src/*.c) $(wildcard $(PLATFORM_DIR)/src/posix/*.c) $(wildcard $(LIBDUI_DIR)/src/*.c) $(wildcard $(LIBDUI_DIR)/src/posix/*.c) $(wildcard drivers/deskd/*.c) $(wildcard drivers/deskd/backends/linux/*.c) | $(HOST_OUT)
+	$(HOST_CC) -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare $(HOST_POSIX_INC) -Idrivers/deskd $(filter %.c,$^) -lpthread -lm -o $@
+
+$(HOST_OUT)/test_posix_transport: tests/test_posix_transport.c $(wildcard $(PROTO_DIR)/src/*.c) $(wildcard $(PLATFORM_DIR)/src/posix/*.c) $(LIBDESK_DIR)/src/client.c $(LIBDESK_DIR)/src/posix/transport_posix.c $(LIBDUI_DIR)/src/dui_draw.c $(LIBDUI_DIR)/src/dui_font.c $(LIBDUI_DIR)/src/posix/dui_font_posix.c $(HOST_OUT)/deskd_host | $(HOST_OUT)
+	$(HOST_CC) -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare $(HOST_POSIX_INC) $(filter %.c,$^) -lpthread -lm -o $@
+
 test: $(TESTS)
 	./$(HOST_OUT)/test_geometry
 	./$(HOST_OUT)/test_protocol
@@ -326,6 +362,10 @@ test: $(TESTS)
 	./$(HOST_OUT)/test_widget
 	./$(HOST_OUT)/test_deskd_core
 	./$(HOST_OUT)/test_ewok_cli
+	./$(HOST_OUT)/test_desk_mt
+	./$(HOST_OUT)/test_deskvncd
+	./$(HOST_OUT)/test_os_bridge_posix
+	./$(HOST_OUT)/test_posix_transport ./$(HOST_OUT)/deskd_host
 
 check: $(TESTS)
 	@echo "strict-warning build OK"
@@ -353,8 +393,8 @@ check-qemu:
 clean:
 	rm -rf $(BUILD) $(ALL_ARCH_DIRS)
 ifeq ($(PROJS_MODE),1)
-	rm -f $(EWOKOS_SDK)/lib/libdesk.a $(EWOKOS_SDK)/lib/libdui.a
-	rm -rf $(EWOKOS_SDK)/include/desk $(EWOKOS_SDK)/include/dui
+	rm -f $(EWOKOS_SDK)/lib/libplatform.a $(EWOKOS_SDK)/lib/libdesk.a $(EWOKOS_SDK)/lib/libdui.a
+	rm -rf $(EWOKOS_SDK)/include/desk_os $(EWOKOS_SDK)/include/desk $(EWOKOS_SDK)/include/dui
 	rm -f $(EWOKOS_SDK)/include/dui.h
 	@if [ -n "$(TARGET_DIR)" ] && [ -d "$(TARGET_DIR)" ]; then \
 		rm -f $(addprefix $(TARGET_DIR)/drivers/,$(EWOK_DRIVER_BINS)) \
@@ -410,13 +450,14 @@ EWOK_OBJ     = $(EWOK_OUT)/obj
 # Project headers must precede $(EWOKOS_SDK)/include: the SDK holds a staged
 # snapshot (install-sdk) that goes stale when protocol/dui headers evolve.
 EWOK_INC     = -I$(PROTO_DIR)/include -I$(PROTO_DIR)/include/desk \
+               -I$(PLATFORM_DIR)/include \
                -I$(LIBDESK_DIR)/include -I$(LIBDUI_DIR)/include \
                -I$(EWOKOS_SDK)/include
 EWOK_CFLAGS  = -march=armv8-a -Wall -Wextra -fPIC \
 	-fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
 	-Wno-unused-parameter -Wno-incompatible-pointer-types \
 	-Wno-int-conversion -Wno-implicit-function-declaration \
-	-mno-outline-atomics -std=gnu11 -D__ewokos__=1 -DARCH_BOOST -O3 \
+	-mno-outline-atomics -std=gnu11 -D__ewokos__=1 -DDESK_OS_EWOKOS=1 -DARCH_BOOST -O3 \
 	$(EWOK_INC)
 EWOK_LDLIB      = -L$(EWOKOS_SDK)/lib
 EWOK_LIBGCC     = $(shell $(EWOK_CC) -print-libgcc-file-name)
@@ -446,15 +487,17 @@ ewokos-base:
 # objects of its directory, so adding a .c file needs no Makefile edit.
 ewok_objs = $(patsubst %.c,$(EWOK_OBJ)/%.o,$(wildcard $(1)/*.c))
 
-PROTO_OBJS   = $(call ewok_objs,$(PROTO_DIR)/src)
-LIBDESK_OBJS = $(call ewok_objs,$(LIBDESK_DIR)/src)
-LIBDUI_OBJS  = $(call ewok_objs,$(LIBDUI_DIR)/src)
-DESKD_OBJS   = $(call ewok_objs,drivers/deskd)
+PROTO_OBJS    = $(call ewok_objs,$(PROTO_DIR)/src)
+PLATFORM_OBJS = $(call ewok_objs,$(PLATFORM_DIR)/src/ewokos)
+LIBDESK_OBJS  = $(call ewok_objs,$(LIBDESK_DIR)/src) $(call ewok_objs,$(LIBDESK_DIR)/src/ewokos)
+LIBDUI_OBJS   = $(call ewok_objs,$(LIBDUI_DIR)/src) $(call ewok_objs,$(LIBDUI_DIR)/src/ewokos)
+DESKD_OBJS    = $(call ewok_objs,drivers/deskd) $(call ewok_objs,drivers/deskd/backends/ewokos)
 
 EWOK_HEADERS = $(wildcard $(PROTO_DIR)/include/desk/*.h \
-	$(LIBDESK_DIR)/include/desk/*.h \
-	$(LIBDUI_DIR)/include/*.h $(LIBDUI_DIR)/include/dui/*.h \
-	drivers/deskd/*.h drivers/xdeskd/*.h bin/media/*.h bin/ewok/*.h)
+	$(PLATFORM_DIR)/include/desk_os/*.h \
+	$(LIBDESK_DIR)/include/desk/*.h $(LIBDESK_DIR)/src/*.h \
+	$(LIBDUI_DIR)/include/*.h $(LIBDUI_DIR)/include/dui/*.h $(LIBDUI_DIR)/src/*.h \
+	drivers/deskd/*.h drivers/deskd/backends/*.h drivers/xdeskd/*.h bin/media/*.h bin/ewok/*.h)
 
 $(EWOK_OBJ)/%.o: %.c $(EWOK_HEADERS)
 	@mkdir -p $(dir $@)
@@ -462,6 +505,9 @@ $(EWOK_OBJ)/%.o: %.c $(EWOK_HEADERS)
 
 $(EWOK_OUT):
 	mkdir -p $(EWOK_OUT)
+
+$(EWOK_OUT)/libplatform.a: $(PLATFORM_OBJS) | $(EWOK_OUT)
+	$(EWOK_AR) rcs $@ $^
 
 $(EWOK_OUT)/libdesk.a: $(PROTO_OBJS) $(LIBDESK_OBJS) | $(EWOK_OUT)
 	$(EWOK_AR) rcs $@ $^
@@ -471,7 +517,7 @@ $(EWOK_OUT)/libdui.a: $(LIBDUI_OBJS) | $(EWOK_OUT)
 
 EWOK_LINK = $(EWOK_LD) -Ttext=100
 
-$(EWOK_OUT)/deskd: $(DESKD_OBJS) $(PROTO_OBJS) $(EWOK_OUT)/libdui.a
+$(EWOK_OUT)/deskd: $(DESKD_OBJS) $(PROTO_OBJS) $(EWOK_OUT)/libdui.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
 ifeq ($(BOARD_EWOKOS_HW),raspix)
@@ -491,31 +537,31 @@ $(EWOK_OUT)/wland: scripts/build-raspix-wland.sh | $(EWOK_OUT)
 $(EWOK_OUT)/btd: scripts/build-raspix-btd.sh boards/raspi-zero2w/btd_sbc.h boards/raspi-zero2w/btd_sbc.c boards/raspi-zero2w/btd_a2dp.h boards/raspi-zero2w/btd_a2dp.c boards/raspi-zero2w/bt_firmware/SYN43430A1.hcd boards/raspi-zero2w/bt_firmware/SYN43430B0.hcd | $(EWOK_OUT)
 	EWOKOS_DIR="$(EWOKOS_DIR)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" EWOK_CC="$(EWOK_CC)" EWOK_LD="$(EWOK_LD)" ./scripts/build-raspix-btd.sh
 
-$(EWOK_OUT)/deskhold: $(call ewok_objs,sbin/deskhold) | $(EWOK_OUT)
+$(EWOK_OUT)/deskhold: $(call ewok_objs,sbin/deskhold) $(EWOK_OUT)/libplatform.a | $(EWOK_OUT)
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_LIBC)
 
-$(EWOK_OUT)/taskmgr: $(call ewok_objs,bin/taskmgr) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
+$(EWOK_OUT)/taskmgr: $(call ewok_objs,bin/taskmgr) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
-$(EWOK_OUT)/xdeskd: $(call ewok_objs,drivers/xdeskd) $(EWOK_OUT)/libdesk.a
+$(EWOK_OUT)/xdeskd: $(call ewok_objs,drivers/xdeskd) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
 $(EWOK_OUT)/audiod: $(call ewok_objs,drivers/audiod) | $(EWOK_OUT)
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_LIBC)
 
-$(EWOK_OUT)/desk-audio: $(EWOK_OBJ)/bin/media/desk_audio.o $(EWOK_OUT)/libdesk.a
+$(EWOK_OUT)/desk-audio: $(EWOK_OBJ)/bin/media/desk_audio.o $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) -lminimp3 $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
-$(EWOK_OUT)/desk-video: $(EWOK_OBJ)/bin/media/desk_video.o $(EWOK_OUT)/libdesk.a
+$(EWOK_OUT)/desk-video: $(EWOK_OBJ)/bin/media/desk_video.o $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) -lminimp3 $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
-$(EWOK_OUT)/desk-3d: $(EWOK_OBJ)/bin/media/desk_3d.o $(EWOK_OUT)/libdesk.a
+$(EWOK_OUT)/desk-3d: $(EWOK_OBJ)/bin/media/desk_3d.o $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
-$(EWOK_OUT)/ewok: $(call ewok_objs,bin/ewok) $(EWOK_OUT)/libdesk.a | $(EWOK_OUT)
+$(EWOK_OUT)/ewok: $(call ewok_objs,bin/ewok) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a | $(EWOK_OUT)
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) -lsocket -lz $(EWOK_LIBC)
 
-$(EWOK_OUT)/deskvncd: $(call ewok_objs,sbin/deskvncd) $(EWOK_OUT)/libdesk.a | $(EWOK_OUT)
+$(EWOK_OUT)/deskvncd: $(call ewok_objs,sbin/deskvncd) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a | $(EWOK_OUT)
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) -lsocket -lz $(EWOK_LIBC)
 
 $(EWOK_OUT)/cpuboost: $(call ewok_objs,sbin/cpuboost) | $(EWOK_OUT)
@@ -557,15 +603,15 @@ $(EWOK_OUT)/.nsh-features.req: FORCE | $(EWOK_OUT)
 .PHONY: FORCE
 FORCE:
 
-$(EWOK_OUT)/nsh: $(NSH_PATCHES_STAMP) $(NSH_SRCS) $(EWOK_OUT)/.nsh-features.req $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
+$(EWOK_OUT)/nsh: $(NSH_PATCHES_STAMP) $(NSH_SRCS) $(EWOK_OUT)/.nsh-features.req $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EWOK_OUT)/libplatform.a
 	NSH_FEATURES="$(NSH_FEATURES)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" ./scripts/build-nsh-native.sh
 
-nsh-native: $(NSH_PATCHES_STAMP) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
+nsh-native: $(NSH_PATCHES_STAMP) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EWOK_OUT)/libplatform.a
 	FORCE_NSH=1 NSH_FEATURES="$(NSH_FEATURES)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" ./scripts/build-nsh-native.sh
 
 ACTIVE_BOARD_EXTRA_BINS = $(if $(filter 1,$(DESK_INSTALL_BOARD_DRIVERS)),$(BOARD_EXTRA_BINS),)
 EWOK_BINS = $(ACTIVE_BOARD_EXTRA_BINS) deskd xdeskd audiod nsh deskhold deskvncd taskmgr desk-audio desk-video desk-3d ewok tcc
-ewokos: $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(addprefix $(EWOK_OUT)/,$(EWOK_BINS)) $(EWOK_OUT)/libtcc1.a
+ewokos: $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(addprefix $(EWOK_OUT)/,$(EWOK_BINS)) $(EWOK_OUT)/libtcc1.a
 
 # ---------------------------------------------------------------------------
 # Deployment staging & disk image (all outputs under $(DEPLOY_OUT))
@@ -638,13 +684,14 @@ check-collisions: $(BASE_ROOTFS)/.stamp
 
 # Stage shared C static libraries and public headers into EwokOS SDK_DIR
 # (matches ewokos/projects/{ewuikit,kllm,opengl} library staging convention).
-install-sdk: $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
-	mkdir -p "$(EWOKOS_SDK)/lib" "$(EWOKOS_SDK)/include/desk" "$(EWOKOS_SDK)/include/dui"
-	cp $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a "$(EWOKOS_SDK)/lib/"
+install-sdk: $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
+	mkdir -p "$(EWOKOS_SDK)/lib" "$(EWOKOS_SDK)/include/desk_os" "$(EWOKOS_SDK)/include/desk" "$(EWOKOS_SDK)/include/dui"
+	cp $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a "$(EWOKOS_SDK)/lib/"
+	cp -R $(PLATFORM_DIR)/include/desk_os/. "$(EWOKOS_SDK)/include/desk_os/"
 	cp -R $(PROTO_DIR)/include/desk/. "$(EWOKOS_SDK)/include/desk/"
 	cp -R $(LIBDESK_DIR)/include/desk/. "$(EWOKOS_SDK)/include/desk/"
 	cp -R $(LIBDUI_DIR)/include/. "$(EWOKOS_SDK)/include/"
-	@echo "[$(PROJECT_NAME)] staged libdesk.a & libdui.a + headers into $(EWOKOS_SDK)"
+	@echo "[$(PROJECT_NAME)] staged libplatform.a, libdesk.a & libdui.a + headers into $(EWOKOS_SDK)"
 
 deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	rm -rf $(OVERLAY)
@@ -682,10 +729,11 @@ deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	cp $(addprefix $(EWOK_OUT)/,$(EWOK_BIN_BINS)) $(OVERLAY)/bin/
 	cp -R $(EWOKOS_SDK)/include/. $(OVERLAY)/usr/include/
 	cp -R $(PROTO_DIR)/include/. $(OVERLAY)/usr/include/
+	cp -R $(PLATFORM_DIR)/include/. $(OVERLAY)/usr/include/
 	cp -R $(LIBDESK_DIR)/include/. $(OVERLAY)/usr/include/
 	cp -R $(LIBDUI_DIR)/include/. $(OVERLAY)/usr/include/
 	cp $(EWOKOS_SDK)/lib/*.a $(OVERLAY)/usr/lib/
-	cp $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(OVERLAY)/usr/lib/
+	cp $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(OVERLAY)/usr/lib/
 	cp $(EWOK_OUT)/libtcc1.a $(OVERLAY)/usr/lib/tcc/
 	cp bin/tcc/include/*.h $(OVERLAY)/usr/lib/tcc/include/
 	./scripts/stage-media.sh "$(OVERLAY)/usr/media"
@@ -746,6 +794,194 @@ install-rootfs: deploy-rootfs
 	done
 	ln -f "$(TARGET_DIR)/bin/tcc" "$(TARGET_DIR)/bin/cc"
 	@echo "[$(PROJECT_NAME)] installed overlay into $(TARGET_DIR) (DESK_TAKEOVER_INIT=$(DESK_TAKEOVER_INIT))"
+
+# ---------------------------------------------------------------------------
+# Multi-OS Linux / Unkernel build & rootfs overlay targets (BOARD_OS=linux)
+# ---------------------------------------------------------------------------
+LINUX_CC      = $(ZIG) cc -target $(LINUX_ZIG_TARGET)
+LINUX_AR      = $(ZIG) ar
+LINUX_CFLAGS  = -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+                -I$(PROTO_DIR)/include -I$(PROTO_DIR)/include/desk \
+                -I$(PLATFORM_DIR)/include -I$(LIBDESK_DIR)/include -I$(LIBDUI_DIR)/include
+LINUX_LDFLAGS = -static -Wl,--strip-debug
+LINUX_TARBALL = $(DEPLOY_OUT)/ewokos-desktop-$(BOARD)-$(BOARD_ARCH).tar.gz
+
+# Headers shared by every Linux library/program (deskd and its clients must never
+# be built against different protocol layouts).
+LINUX_HDRS = $(wildcard $(PROTO_DIR)/include/desk/*.h $(PLATFORM_DIR)/include/desk_os/*.h \
+             $(LIBDESK_DIR)/include/desk/*.h $(LIBDESK_DIR)/src/*.h \
+             $(LIBDUI_DIR)/include/dui/*.h $(LIBDUI_DIR)/src/*.h \
+             drivers/deskd/*.h drivers/deskd/backends/*.h bin/ewok/*.h bin/media/*.h)
+$(addprefix $(LINUX_OUT)/,libprotocol.a libplatform.a libdesk.a libdui.a \
+    deskd deskhold ewok nsh desk-3d desk-audio desk-video taskmgr): $(LINUX_HDRS)
+
+# The linux-* targets need a board with BOARD_OS=linux; any other board would
+# stage into (and install over) an unrelated tree.
+linux-board-check:
+	@if [ "$(BOARD_OS)" != "linux" ]; then \
+		echo "error: BOARD=$(BOARD) is not a Linux board; use e.g. make BOARD=linux-unkernel" >&2; exit 1; \
+	fi
+.PHONY: linux-board-check linux linux-nsh linux-rootfs linux-tarball linux-unkernel-image
+
+$(LINUX_OUT):
+	mkdir -p $@
+
+$(LINUX_OUT)/libprotocol.a: $(wildcard $(PROTO_DIR)/src/*.c) | $(LINUX_OUT)
+	@rm -f $@ $(LINUX_OUT)/proto_*.o
+	@for f in $(filter %.c,$^); do \
+		$(LINUX_CC) $(LINUX_CFLAGS) -c "$$f" -o "$(LINUX_OUT)/proto_$$(basename $$f .c).o" || exit 1; \
+	done
+	$(LINUX_AR) rcs $@ $(LINUX_OUT)/proto_*.o
+
+$(LINUX_OUT)/libplatform.a: $(wildcard $(PLATFORM_DIR)/src/posix/*.c) | $(LINUX_OUT)
+	@rm -f $@ $(LINUX_OUT)/plat_*.o
+	@for f in $(filter %.c,$^); do \
+		$(LINUX_CC) $(LINUX_CFLAGS) -c "$$f" -o "$(LINUX_OUT)/plat_$$(basename $$f .c).o" || exit 1; \
+	done
+	$(LINUX_AR) rcs $@ $(LINUX_OUT)/plat_*.o
+
+$(LINUX_OUT)/libdesk.a: $(LIBDESK_DIR)/src/client.c $(LIBDESK_DIR)/src/posix/transport_posix.c | $(LINUX_OUT)
+	@rm -f $@ $(LINUX_OUT)/desk_*.o
+	@for f in $(filter %.c,$^); do \
+		$(LINUX_CC) $(LINUX_CFLAGS) -c "$$f" -o "$(LINUX_OUT)/desk_$$(basename $$f .c).o" || exit 1; \
+	done
+	$(LINUX_AR) rcs $@ $(LINUX_OUT)/desk_*.o
+
+$(LINUX_OUT)/libdui.a: $(wildcard $(LIBDUI_DIR)/src/*.c) $(wildcard $(LIBDUI_DIR)/src/posix/*.c) | $(LINUX_OUT)
+	@rm -f $@ $(LINUX_OUT)/dui_*.o
+	@for f in $(filter %.c,$^); do \
+		$(LINUX_CC) $(LINUX_CFLAGS) -c "$$f" -o "$(LINUX_OUT)/dui_$$(basename $$f .c).o" || exit 1; \
+	done
+	$(LINUX_AR) rcs $@ $(LINUX_OUT)/dui_*.o
+
+$(LINUX_OUT)/deskd: $(wildcard drivers/deskd/*.c) $(wildcard drivers/deskd/backends/linux/*.c) \
+                    $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) -Idrivers/deskd $(LINUX_LDFLAGS) \
+		$(wildcard drivers/deskd/*.c) $(wildcard drivers/deskd/backends/linux/*.c) \
+		$(LINUX_OUT)/libdui.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+		-lpthread -lm -o $@
+
+$(LINUX_OUT)/deskhold: sbin/deskhold/deskhold.c $(LINUX_OUT)/libplatform.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(LINUX_LDFLAGS) sbin/deskhold/deskhold.c $(LINUX_OUT)/libplatform.a -lpthread -o $@
+
+$(LINUX_OUT)/ewok: $(wildcard bin/ewok/*.c) $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) -Ibin/ewok -DEWOK_HAVE_LIBDESK=1 -DEWOK_NO_ZLIB=1 $(LINUX_LDFLAGS) \
+		$(wildcard bin/ewok/*.c) $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+		-lpthread -o $@
+
+LINUX_LIBJPEG_DIR  = $(EWOKOS_DIR)/system/gui/libs/libjpeg
+LINUX_MINIMP3_INC  = -I$(EWOKOS_DIR)/system/gui/libs/minimp3/include
+LINUX_JPEG_SRCS    = jcapimin.c jcapistd.c jdapimin.c jdapistd.c \
+                     jctrans.c jcparam.c jdatadst.c jcinit.c jcmaster.c \
+                     jcmarker.c jcomapi.c jutils.c jerror.c jmemmgr.c \
+                     jcprepct.c jccoefct.c jccolor.c jcsample.c jchuff.c \
+                     jdmaster.c jdinput.c jdcoefct.c jdpostct.c jdmainct.c jdmerge.c jdmarker.c \
+                     jdatasrc.c jdcolor.c jdsample.c jdtrans.c \
+                     jdphuff.c jdhuff.c jddctmgr.c jquant1.c jquant2.c \
+                     jmemnobs.c jdarith.c jidctint.c jidctred.c jidctfst.c jidctflt.c \
+                     jfdctint.c jcdctmgr.c jcphuff.c jfdctfst.c jfdctflt.c jsimd_none.c
+
+$(LINUX_OUT)/libjpeg.a: $(addprefix $(LINUX_LIBJPEG_DIR)/,$(LINUX_JPEG_SRCS)) | $(LINUX_OUT)
+	@mkdir -p $(LINUX_OUT)/jpeg_obj $(LINUX_OUT)/jpeg_inc
+	@printf '#include <stdint.h>\ntypedef uintptr_t ewokos_addr_t;\n' > $(LINUX_OUT)/jpeg_inc/ewokos_config.h
+	@rm -f $@ $(LINUX_OUT)/jpeg_obj/*.o
+	@for f in $^; do \
+		$(LINUX_CC) -std=gnu11 -O2 -DHAVE_CONFIG_H -I$(LINUX_LIBJPEG_DIR) -I$(LINUX_OUT)/jpeg_inc \
+			-Wno-unused-parameter -Wno-sign-compare -Wno-shift-negative-value \
+			-c "$$f" -o "$(LINUX_OUT)/jpeg_obj/$$(basename $$f .c).o" || exit 1; \
+	done
+	$(LINUX_AR) rcs $@ $(LINUX_OUT)/jpeg_obj/*.o
+
+$(LINUX_OUT)/desk-3d: bin/media/desk_3d.c bin/media/ewok_pcm.h $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) -Ibin/media $(LINUX_LDFLAGS) \
+		bin/media/desk_3d.c $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+		-lpthread -lm -o $@
+
+$(LINUX_OUT)/desk-audio: bin/media/desk_audio.c bin/media/ewok_pcm.h $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) -Ibin/media $(LINUX_MINIMP3_INC) $(LINUX_LDFLAGS) \
+		bin/media/desk_audio.c $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+		-lpthread -lm -o $@
+
+$(LINUX_OUT)/desk-video: bin/media/desk_video.c bin/media/ewok_pcm.h $(LINUX_OUT)/libjpeg.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) -Ibin/media -I$(LINUX_LIBJPEG_DIR) $(LINUX_MINIMP3_INC) $(LINUX_LDFLAGS) \
+		bin/media/desk_video.c $(LINUX_OUT)/libjpeg.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+		-lpthread -lm -o $@
+
+$(LINUX_OUT)/taskmgr: bin/taskmgr/taskmgr.c $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(LINUX_LDFLAGS) \
+		bin/taskmgr/taskmgr.c $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+		-lpthread -lm -o $@
+
+$(LINUX_OUT)/nsh: $(NSH_PATCHES_STAMP) $(NSH_SRCS) $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+                  $(wildcard nsh/runtime/os_abi/*.c) $(wildcard nsh/runtime/os_abi/posix/*.c) \
+                  scripts/build-nsh-linux.sh | $(LINUX_OUT)
+	./scripts/build-nsh-linux.sh
+
+linux-nsh: linux-board-check $(LINUX_OUT)/nsh
+
+linux: linux-board-check $(LINUX_OUT)/deskd $(LINUX_OUT)/deskhold $(LINUX_OUT)/ewok $(LINUX_OUT)/nsh \
+       $(LINUX_OUT)/desk-3d $(LINUX_OUT)/desk-audio $(LINUX_OUT)/desk-video $(LINUX_OUT)/taskmgr
+	@echo "[$(BOARD)] built static $(LINUX_ZIG_TARGET) desktop stack in $(LINUX_OUT)"
+
+linux-rootfs: linux $(NSH_PRECOMPILE_BIN)
+	rm -rf $(OVERLAY)
+	mkdir -p $(OVERLAY)/drivers $(OVERLAY)/sbin $(OVERLAY)/bin \
+		$(OVERLAY)/etc/desk/themes $(OVERLAY)/etc/desk/user-themes \
+		$(OVERLAY)/usr/system/fonts $(OVERLAY)/usr/system/wallpapers \
+		$(OVERLAY)/usr/media/audio $(OVERLAY)/usr/media/video \
+		$(OVERLAY)/apps $(OVERLAY)/run/desk $(OVERLAY)/tmp
+	cp $(LINUX_OUT)/deskd $(OVERLAY)/drivers/deskd
+	cp $(LINUX_OUT)/deskhold $(OVERLAY)/sbin/deskhold
+	cp $(LINUX_OUT)/ewok $(OVERLAY)/bin/ewok
+	cp $(LINUX_OUT)/nsh $(OVERLAY)/bin/nsh
+	cp $(LINUX_OUT)/desk-3d $(OVERLAY)/bin/desk-3d
+	cp $(LINUX_OUT)/desk-audio $(OVERLAY)/bin/desk-audio
+	cp $(LINUX_OUT)/desk-video $(OVERLAY)/bin/desk-video
+	cp $(LINUX_OUT)/taskmgr $(OVERLAY)/bin/taskmgr
+	@for alias in $(EWOK_CLI_ALIASES); do \
+		ln -sf ewok "$(OVERLAY)/bin/$$alias"; \
+	done
+	cp -R usr/system/. $(OVERLAY)/usr/system/
+	./scripts/stage-media.sh "$(OVERLAY)/usr/media"
+	@if [ -d "apps/shared" ]; then \
+		mkdir -p "$(OVERLAY)/apps/shared"; \
+		for f in apps/shared/*.tsx apps/shared/*.ts apps/shared/*.jsx apps/shared/*.js apps/shared/package.json; do \
+			case "$$f" in *.test.*|*'*'*) continue ;; esac; \
+			if [ -f "$$f" ]; then cp "$$f" "$(OVERLAY)/apps/shared/"; fi; \
+		done; \
+	fi
+	@for app in $(NSH_APPS); do \
+		mkdir -p "$(OVERLAY)/apps/$$app"; \
+		find "apps/$$app" -type f \( -name '*.tsx' -o -name '*.ts' -o -name '*.jsx' -o -name '*.js' -o -name '*.json' -o -name '*.md' \) ! -name '*.test.*' ! -name '*.d.ts' ! -path '*/node_modules/*' | while IFS= read -r f; do \
+			rel="$${f#apps/$$app/}"; \
+			mkdir -p "$(OVERLAY)/apps/$$app/$$(dirname "$$rel")"; \
+			cp "$$f" "$(OVERLAY)/apps/$$app/$$rel"; \
+		done; \
+		if [ -d "apps/$$app/assets" ]; then cp -R "apps/$$app/assets" "$(OVERLAY)/apps/$$app/"; fi; \
+	done
+	./$(NSH_PRECOMPILE_BIN) "$(OVERLAY)/apps"
+	cp -R etc/desk/. $(OVERLAY)/etc/desk/
+	cp etc/desk.json $(OVERLAY)/etc/desk.json
+	@if [ -n "$(BOARD_OVERLAY_DIR)" ] && [ -d "$(BOARD_OVERLAY_DIR)" ]; then \
+		cp -R "$(BOARD_OVERLAY_DIR)/." "$(OVERLAY)/"; \
+	fi
+	@if [ -d "$(BOARD_LOCAL_OVERLAY)" ]; then \
+		cp -R "$(BOARD_LOCAL_OVERLAY)/." "$(OVERLAY)/"; \
+	fi
+	chmod 755 $(OVERLAY)/drivers/deskd $(OVERLAY)/sbin/deskhold $(OVERLAY)/bin/ewok $(OVERLAY)/bin/nsh \
+		$(OVERLAY)/bin/desk-3d $(OVERLAY)/bin/desk-audio $(OVERLAY)/bin/desk-video $(OVERLAY)/bin/taskmgr
+	@if [ -f "$(OVERLAY)/sbin/desk-init" ]; then chmod 755 "$(OVERLAY)/sbin/desk-init"; fi
+	chmod 777 $(OVERLAY)/etc/desk $(OVERLAY)/etc/desk/user-themes $(OVERLAY)/apps $(OVERLAY)/tmp
+	chmod 666 $(OVERLAY)/etc/desk/theme.json $(OVERLAY)/etc/desk/fonts.json $(OVERLAY)/etc/desk/session.json $(OVERLAY)/etc/desk/pkg.json $(OVERLAY)/etc/desk/ewok-agent.json
+	@echo "[$(BOARD)] staged Linux rootfs overlay -> $(OVERLAY)"
+
+linux-tarball: linux-rootfs
+	mkdir -p $(DEPLOY_OUT)
+	tar -czf $(LINUX_TARBALL) -C $(OVERLAY) .
+	@echo "[$(BOARD)] packaged $(LINUX_TARBALL) ($$(du -h $(LINUX_TARBALL) | cut -f1))"
+
+linux-unkernel-image: linux-rootfs
+	./scripts/build-unkernel-distro.sh
 
 # Fast-path: when $(DISK_IMG) already exists and no binary/font/wallpaper/board-config/base-image
 # changed since the last full build, patch /apps/* and /etc/desk/* in-place (< 0.2s).

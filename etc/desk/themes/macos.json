@@ -54,6 +54,7 @@
     "--traffic-mono": "false",
 
     "--radius-card": "10px",
+    "--radius-widget": "22px",
     "--radius-control": "8px",
     "--radius-pill": "10px",
 
@@ -409,6 +410,7 @@
     },
     "ar": {
       "--color-scheme": "dark",
+      "--radius-widget": "0px",
       "--traffic-mono": "true",
       "--allow-accent-override": "false",
       "--color-accent": "#00FF41",

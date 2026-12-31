@@ -1,28 +1,40 @@
-/* libdesk — Desk Protocol v0.1 client implementation (EwokOS transport). */
+/* libdesk — OS-agnostic Desk Protocol v1.3 client implementation.
+ *
+ * All wire marshaling, surface swapchain state, and event-ring reads live here.
+ * OS-specific transport details live in src/<os>/transport_<os>.c via
+ * transport_internal.h, and OS time comes from <desk_os/desk_os.h>.
+ */
 #include <desk/client.h>
+#include <desk_os/desk_os.h>
+#include "transport_internal.h"
+
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/shm.h>
-#include <ewoksys/vfs.h>
-#include <ewoksys/vfsc.h>
-#include <ewoksys/proto.h>
-#include <ewoksys/kernel_tic.h>
 
 struct desk_conn {
-    int fd;
-    uint32_t seq;
-    int32_t status;
-    desk_rep_hello_t hello;
-    bool hello_ok;
+    desk_transport_t*    tr;
+    uint32_t             seq;
+    int32_t              status;
+    desk_rep_hello_t     hello;
+    bool                 hello_ok;
     desk_evt_ring_hdr_t* ring;
-    uint32_t ring_size;
-    uint32_t evt_node;
+    uint32_t             ring_size;
+    /* Stashed SCM_RIGHTS fd from the most recent CAPTURE_FRAME reply (POSIX). */
+    int32_t              cap_fd_shm_id;
+    int                  cap_fd;
 };
 
+static uint32_t surface_byte_size(uint32_t stride, uint32_t height, uint32_t format) {
+    uint64_t bytes = (uint64_t)stride * (uint64_t)height;
+    if (format == DESK_FORMAT_NV12)
+        bytes += (uint64_t)stride * (uint64_t)((height + 1u) / 2u);
+    if (bytes > 0x7FFFFFFFull)
+        return 0u;
+    return (uint32_t)bytes;
+}
+
 uint32_t desk_time_us(void) {
-    return (uint32_t)(kernel_tic_ms(0) * 1000u);
+    return (uint32_t)desk_os_time_us();
 }
 
 int32_t desk_last_status(desk_conn_t* c) {
@@ -33,10 +45,12 @@ const desk_rep_hello_t* desk_hello_reply(desk_conn_t* c) {
     return (c != NULL && c->hello_ok) ? &c->hello : NULL;
 }
 
-int32_t desk_call(desk_conn_t* c, uint16_t type,
+static int32_t desk_call_internal(desk_conn_t* c, uint16_t type, uint16_t req_flags,
         const void* payload, uint32_t payload_len,
-        void* reply, uint32_t reply_cap, uint32_t* reply_len) {
-    if (c == NULL || c->fd < 0)
+        void* reply, uint32_t reply_cap, uint32_t* reply_len,
+        int* out_fds, int max_fds, int* out_nfds) {
+    if (out_nfds != NULL) *out_nfds = 0;
+    if (c == NULL || c->tr == NULL)
         return DESK_ERR_INVAL;
     if (payload_len > DESK_MAX_MSG_SIZE - DESK_MSG_HEADER_SIZE)
         return DESK_ERR_TOOBIG;
@@ -45,65 +59,93 @@ int32_t desk_call(desk_conn_t* c, uint16_t type,
     if (total > DESK_MAX_MSG_SIZE)
         return DESK_ERR_TOOBIG;
 
-    unsigned char* req = (unsigned char*)calloc(1, total);
+    unsigned char req_stack[512];
+    unsigned char* req = (total <= sizeof(req_stack))
+            ? req_stack
+            : (unsigned char*)malloc(total);
     if (req == NULL)
         return DESK_ERR_NOMEM;
+    memset(req, 0, total);
     desk_msg_hdr_init((desk_msg_hdr_t*)req, type, ++c->seq, total);
-    if (payload != NULL && payload_len > 0)
+    ((desk_msg_hdr_t*)req)->flags |= req_flags;
+    if (payload != NULL && payload_len > 0u)
         memcpy(req + DESK_MSG_HEADER_SIZE, payload, payload_len);
 
-    proto_t in, out;
-    PF->init(&in)->add(&in, req, total);
-    PF->init(&out);
-    int rc = vfs_fcntl(c->fd, DESK_CNTL_CALL, &in, &out);
-    PF->clear(&in);
-    free(req);
-    if (rc != 0) {
-        PF->clear(&out);
-        c->status = -100;
-        return -100;
+    uint32_t raw_cap = DESK_MSG_HEADER_SIZE + reply_cap;
+    if (raw_cap < DESK_MSG_HEADER_SIZE) raw_cap = DESK_MAX_MSG_SIZE;
+    if (raw_cap > DESK_MAX_MSG_SIZE) raw_cap = DESK_MAX_MSG_SIZE;
+    unsigned char rep_stack[512];
+    unsigned char* rep = (raw_cap <= sizeof(rep_stack))
+            ? rep_stack
+            : (unsigned char*)malloc(raw_cap);
+    if (rep == NULL) {
+        if (req != req_stack) free(req);
+        return DESK_ERR_NOMEM;
     }
 
-    int32_t sz = 0;
-    void* data = proto_read(&out, &sz);
+    uint32_t raw_len = 0;
+    int nfds = 0;
+    int rc = desk_tr_call_raw(c->tr, req, total, rep, raw_cap, &raw_len,
+            out_fds, max_fds, &nfds);
+    if (req != req_stack)
+        free(req);
+
     int32_t status = -100;
-    if (data != NULL && sz >= (int32_t)DESK_MSG_HEADER_SIZE) {
+    if (rc == 0 && raw_len >= DESK_MSG_HEADER_SIZE) {
         desk_msg_hdr_t hdr;
-        memcpy(&hdr, data, sizeof(hdr));
+        memcpy(&hdr, rep, sizeof(hdr));
         if (hdr.magic == DESK_MSG_MAGIC &&
                 (hdr.flags & DESK_MSG_FLAG_REPLY) != 0 &&
                 hdr.type == type &&
-                hdr.size >= DESK_MSG_HEADER_SIZE &&
-                (int32_t)hdr.size <= sz) {
+                hdr.size >= DESK_MSG_HEADER_SIZE) {
             status = hdr.status;
+            uint32_t avail = raw_len - DESK_MSG_HEADER_SIZE;
             uint32_t plen = hdr.size - DESK_MSG_HEADER_SIZE;
-            if (reply != NULL && reply_cap > 0) {
+            if (plen > avail) plen = avail;
+            if (reply != NULL && reply_cap > 0u) {
                 uint32_t copy = plen < reply_cap ? plen : reply_cap;
-                if (copy > 0)
-                    memcpy(reply, (unsigned char*)data + DESK_MSG_HEADER_SIZE, copy);
+                if (copy > 0u)
+                    memcpy(reply, rep + DESK_MSG_HEADER_SIZE, copy);
             }
             if (reply_len != NULL)
                 *reply_len = plen;
         }
     }
-    PF->clear(&out);
+
+    if (rep != rep_stack)
+        free(rep);
+
+    if (status != DESK_OK) {
+        for (int i = 0; i < nfds; i++)
+            desk_tr_close_fd(out_fds[i]);
+        nfds = 0;
+    }
+    if (out_nfds != NULL)
+        *out_nfds = nfds;
     c->status = status;
     return status;
 }
 
+int32_t desk_call(desk_conn_t* c, uint16_t type,
+        const void* payload, uint32_t payload_len,
+        void* reply, uint32_t reply_cap, uint32_t* reply_len) {
+    return desk_call_internal(c, type, 0u, payload, payload_len,
+            reply, reply_cap, reply_len, NULL, 0, NULL);
+}
+
 desk_conn_t* desk_connect_ex(const char* dev_path, uint32_t conn_flags) {
-    if (dev_path == NULL)
-        dev_path = DESK_DEV_PATH;
-    int fd = open(dev_path, O_RDWR);
-    if (fd < 0)
+    desk_transport_t* tr = desk_tr_open(dev_path);
+    if (tr == NULL)
         return NULL;
 
-    desk_conn_t* c = (desk_conn_t*)calloc(1, sizeof(desk_conn_t));
+    desk_conn_t* c = (desk_conn_t*)calloc(1, sizeof(*c));
     if (c == NULL) {
-        close(fd);
+        desk_tr_close(tr);
         return NULL;
     }
-    c->fd = fd;
+    c->tr = tr;
+    c->cap_fd = -1;
+    c->cap_fd_shm_id = -1;
 
     /* 1. HELLO must be the first protocol request on a connection. */
     desk_req_hello_t hreq;
@@ -116,33 +158,16 @@ desk_conn_t* desk_connect_ex(const char* dev_path, uint32_t conn_flags) {
     int32_t st = desk_call(c, DESK_REQ_HELLO, &hreq, sizeof(hreq),
             &c->hello, sizeof(c->hello), &rlen);
     if (st != DESK_OK || rlen < sizeof(c->hello)) {
-        close(fd);
+        desk_tr_close(tr);
         free(c);
         return NULL;
     }
     c->hello_ok = true;
 
     /* 2. Attach the per-connection event ring. */
-    proto_t out;
-    PF->init(&out);
-    if (vfs_fcntl(c->fd, DESK_CNTL_GET_EVT_RING, NULL, &out) == 0) {
-        desk_evt_ring_info_t info;
-        if (proto_read_to(&out, &info, sizeof(info)) == (int32_t)sizeof(info) &&
-                info.shm_id > 0 && info.ring_size >= DESK_EVT_RING_BYTES(DESK_EVT_RING_MIN_SLOTS)) {
-            void* ring = shmat(info.shm_id, 0, 0);
-            if (ring != NULL && ring != (void*)-1 &&
-                    desk_evt_ring_check((desk_evt_ring_hdr_t*)ring, info.ring_size) == 0) {
-                c->ring = (desk_evt_ring_hdr_t*)ring;
-                c->ring_size = info.ring_size;
-                c->evt_node = info.evt_node;
-            } else if (ring != NULL && ring != (void*)-1) {
-                shmdt(ring);
-            }
-        }
-    }
-    PF->clear(&out);
+    c->ring = desk_tr_attach_event_ring(c->tr, &c->ring_size);
     if (c->ring == NULL) {
-        close(fd);
+        desk_tr_close(tr);
         free(c);
         return NULL;
     }
@@ -150,20 +175,22 @@ desk_conn_t* desk_connect_ex(const char* dev_path, uint32_t conn_flags) {
 }
 
 desk_conn_t* desk_connect(const char* dev_path) {
-    return desk_connect_ex(dev_path, 0);
+    return desk_connect_ex(dev_path, 0u);
 }
 
 void desk_disconnect(desk_conn_t* c) {
     if (c == NULL)
         return;
+    if (c->cap_fd >= 0) {
+        desk_tr_close_fd(c->cap_fd);
+        c->cap_fd = -1;
+    }
     desk_req_disconnect_t req;
     memset(&req, 0, sizeof(req));
     if (c->hello_ok)
         desk_call(c, DESK_REQ_DISCONNECT, &req, sizeof(req), NULL, 0, NULL);
-    if (c->ring != NULL)
-        shmdt(c->ring);
-    if (c->fd >= 0)
-        close(c->fd);
+    if (c->tr != NULL)
+        desk_tr_close(c->tr);
     free(c);
 }
 
@@ -203,7 +230,8 @@ int32_t desk_set_display_mode(desk_conn_t* c, uint32_t index,
 
 int32_t desk_surface_create_ex(desk_conn_t* c, uint32_t w, uint32_t h,
         uint32_t format, uint32_t flags, desk_surface_t* out) {
-    if (out == NULL || w < DESK_MIN_SURFACE_SIDE || h < DESK_MIN_SURFACE_SIDE ||
+    if (c == NULL || out == NULL ||
+            w < DESK_MIN_SURFACE_SIDE || h < DESK_MIN_SURFACE_SIDE ||
             w > DESK_MAX_SURFACE_SIDE || h > DESK_MAX_SURFACE_SIDE)
         return DESK_ERR_INVAL;
     desk_req_surface_create_t req;
@@ -214,15 +242,28 @@ int32_t desk_surface_create_ex(desk_conn_t* c, uint32_t w, uint32_t h,
     req.flags = flags;
     desk_rep_surface_create_t rep;
     uint32_t rlen = 0;
-    int32_t st = desk_call(c, DESK_REQ_SURFACE_CREATE, &req, sizeof(req),
-            &rep, sizeof(rep), &rlen);
+    int fds[DESK_TRANSPORT_MAX_FDS];
+    int nfds = 0;
+    int32_t st = desk_call_internal(c, DESK_REQ_SURFACE_CREATE, 0u,
+            &req, sizeof(req), &rep, sizeof(rep), &rlen,
+            fds, (int)DESK_TRANSPORT_MAX_FDS, &nfds);
     if (st != DESK_OK)
         return st;
-    if (rlen < sizeof(rep))
+    if (rlen < sizeof(rep)) {
+        for (int i = 0; i < nfds; i++) desk_tr_close_fd(fds[i]);
         return DESK_ERR_INVAL;
+    }
 
-    void* pixels = shmat(rep.desc.shm_id, 0, 0);
-    if (pixels == NULL || pixels == (void*)-1) {
+    uint32_t byte_sz = surface_byte_size(rep.desc.stride, rep.desc.height, rep.desc.format);
+    int fd0 = (nfds >= 1) ? fds[0] : -1;
+    int fd1 = (nfds >= 2) ? fds[1] : -1;
+    for (int i = 2; i < nfds; i++)
+        desk_tr_close_fd(fds[i]);
+
+    void* pixels = desk_tr_shm_attach(c->tr, rep.desc.shm_id, fd0, byte_sz);
+    if (pixels == NULL) {
+        if (fd0 >= 0) desk_tr_close_fd(fd0);
+        if (fd1 >= 0) desk_tr_close_fd(fd1);
         desk_req_surface_destroy_t dreq;
         memset(&dreq, 0, sizeof(dreq));
         dreq.surface_id = rep.surface_id;
@@ -235,15 +276,18 @@ int32_t desk_surface_create_ex(desk_conn_t* c, uint32_t w, uint32_t h,
     if ((rep.desc.flags & DESK_SURFACE_FLAG_DOUBLE_BUFFER) != 0 &&
             (int32_t)rep.desc.reserved[0] > 0) {
         back_id = (int32_t)rep.desc.reserved[0];
-        back_px = shmat(back_id, 0, 0);
-        if (back_px == NULL || back_px == (void*)-1) {
-            shmdt(pixels);
+        back_px = desk_tr_shm_attach(c->tr, back_id, fd1, byte_sz);
+        if (back_px == NULL) {
+            if (fd1 >= 0) desk_tr_close_fd(fd1);
+            desk_tr_shm_detach(c->tr, rep.desc.shm_id, pixels, byte_sz);
             desk_req_surface_destroy_t dreq;
             memset(&dreq, 0, sizeof(dreq));
             dreq.surface_id = rep.surface_id;
             desk_call(c, DESK_REQ_SURFACE_DESTROY, &dreq, sizeof(dreq), NULL, 0, NULL);
             return DESK_ERR_NOMEM;
         }
+    } else if (fd1 >= 0) {
+        desk_tr_close_fd(fd1);
     }
 
     memset(out, 0, sizeof(*out));
@@ -282,7 +326,7 @@ int32_t desk_surface_commit(desk_conn_t* c, desk_surface_t* s,
     req.frame_id = ++s->frame_id;
     req.damage_count = damage_count;
     req.reserved = (s->bufs[1] != NULL) ? s->draw_idx : 0u;
-    if (damage != NULL && damage_count > 0)
+    if (damage != NULL && damage_count > 0u)
         memcpy(req.damage, damage, damage_count * sizeof(desk_rect_t));
     int32_t st = desk_call(c, DESK_REQ_SURFACE_COMMIT, &req, sizeof(req), NULL, 0, NULL);
     if (st == DESK_OK && s->bufs[1] != NULL) {
@@ -299,10 +343,11 @@ int32_t desk_surface_destroy(desk_conn_t* c, desk_surface_t* s) {
     memset(&req, 0, sizeof(req));
     req.surface_id = s->id;
     int32_t st = desk_call(c, DESK_REQ_SURFACE_DESTROY, &req, sizeof(req), NULL, 0, NULL);
-    if (s->bufs[0] != NULL && s->bufs[0] != (void*)-1)
-        shmdt(s->bufs[0]);
-    if (s->bufs[1] != NULL && s->bufs[1] != (void*)-1)
-        shmdt(s->bufs[1]);
+    uint32_t byte_sz = surface_byte_size(s->stride, s->height, s->format);
+    if (s->bufs[0] != NULL)
+        desk_tr_shm_detach(c != NULL ? c->tr : NULL, s->shm_id, s->bufs[0], byte_sz);
+    if (s->bufs[1] != NULL)
+        desk_tr_shm_detach(c != NULL ? c->tr : NULL, s->back_shm_id, s->bufs[1], byte_sz);
     s->bufs[0] = NULL;
     s->bufs[1] = NULL;
     s->pixels = NULL;
@@ -509,7 +554,7 @@ int32_t desk_win_list(desk_conn_t* c, uint32_t start, uint32_t max_count,
                 n = (rlen - (uint32_t)sizeof(rep)) / (uint32_t)sizeof(desk_win_info_t);
             if (n > out_cap)
                 n = out_cap;
-            if (out != NULL && n > 0)
+            if (out != NULL && n > 0u)
                 memcpy(out, buf + sizeof(rep), (size_t)n * sizeof(desk_win_info_t));
             if (total != NULL)
                 *total = rep.total;
@@ -529,7 +574,7 @@ int32_t desk_win_subscribe(desk_conn_t* c, bool enable, uint32_t filter) {
 
 int32_t desk_win_get_text(desk_conn_t* c, int32_t win_id, uint32_t field,
         char* out, uint32_t out_cap, uint32_t* out_len) {
-    if (out != NULL && out_cap > 0)
+    if (out != NULL && out_cap > 0u)
         out[0] = 0;
     if (out_len != NULL)
         *out_len = 0;
@@ -554,9 +599,9 @@ int32_t desk_win_get_text(desk_conn_t* c, int32_t win_id, uint32_t field,
             uint32_t n = rep.len < avail ? rep.len : avail;
             if (out_len != NULL)
                 *out_len = n;
-            if (out != NULL && out_cap > 0) {
+            if (out != NULL && out_cap > 0u) {
                 uint32_t copy = n < out_cap - 1u ? n : out_cap - 1u;
-                if (copy > 0)
+                if (copy > 0u)
                     memcpy(out, buf + sizeof(rep), copy);
                 out[copy] = 0;
             }
@@ -690,36 +735,29 @@ int32_t desk_clipboard_set(desk_conn_t* c, const char* mime,
     if (mime == NULL)
         return DESK_ERR_INVAL;
     uint32_t mime_len = (uint32_t)strlen(mime);
-    uint32_t payload = sizeof(desk_req_clipboard_set_t) + mime_len + data_len;
+    uint32_t payload = (uint32_t)sizeof(desk_req_clipboard_set_t) + mime_len + data_len;
     if (payload > DESK_MAX_MSG_SIZE - DESK_MSG_HEADER_SIZE)
         return DESK_ERR_TOOBIG;
-    if (payload < sizeof(desk_req_clipboard_set_t) + mime_len)
+    if (payload < (uint32_t)sizeof(desk_req_clipboard_set_t) + mime_len)
         return DESK_ERR_INVAL;
     if (mime_len + data_len > DESK_MAX_CLIPBOARD)
         return DESK_ERR_TOOBIG;
 
-    uint32_t total = (DESK_MSG_HEADER_SIZE + payload + 7u) & ~7u;
-    unsigned char* buf = (unsigned char*)calloc(1, total);
+    unsigned char* buf = (unsigned char*)calloc(1, payload);
     if (buf == NULL)
         return DESK_ERR_NOMEM;
-    desk_msg_hdr_init((desk_msg_hdr_t*)buf, DESK_REQ_CLIPBOARD_SET, ++c->seq, total);
-    ((desk_msg_hdr_t*)buf)->flags |= DESK_MSG_FLAG_VARIABLE;
-    desk_req_clipboard_set_t* req = (desk_req_clipboard_set_t*)(buf + DESK_MSG_HEADER_SIZE);
+    desk_req_clipboard_set_t* req = (desk_req_clipboard_set_t*)buf;
     req->mime_len = mime_len;
     req->data_len = data_len;
-    unsigned char* p = buf + DESK_MSG_HEADER_SIZE + sizeof(desk_req_clipboard_set_t);
+    unsigned char* p = buf + sizeof(desk_req_clipboard_set_t);
     memcpy(p, mime, mime_len);
-    if (data != NULL && data_len > 0)
+    if (data != NULL && data_len > 0u)
         memcpy(p + mime_len, data, data_len);
 
-    proto_t in, out;
-    PF->init(&in)->add(&in, buf, total);
-    PF->init(&out);
-    int rc = vfs_fcntl(c->fd, DESK_CNTL_CALL, &in, &out);
-    PF->clear(&in);
+    int32_t st = desk_call_internal(c, DESK_REQ_CLIPBOARD_SET, DESK_MSG_FLAG_VARIABLE,
+            buf, payload, NULL, 0, NULL, NULL, 0, NULL);
     free(buf);
-    PF->clear(&out);
-    return rc == 0 ? DESK_OK : -100;
+    return st;
 }
 
 int32_t desk_clipboard_get(desk_conn_t* c, const char* mime,
@@ -727,93 +765,66 @@ int32_t desk_clipboard_get(desk_conn_t* c, const char* mime,
     if (mime == NULL || out_len == NULL)
         return DESK_ERR_INVAL;
     uint32_t mime_len = (uint32_t)strlen(mime);
-    uint32_t payload = sizeof(desk_req_clipboard_get_t) + mime_len;
-    uint32_t total = (DESK_MSG_HEADER_SIZE + payload + 7u) & ~7u;
-    unsigned char* buf = (unsigned char*)calloc(1, total);
-    if (buf == NULL)
-        return DESK_ERR_NOMEM;
-    desk_msg_hdr_init((desk_msg_hdr_t*)buf, DESK_REQ_CLIPBOARD_GET, ++c->seq, total);
-    ((desk_msg_hdr_t*)buf)->flags |= DESK_MSG_FLAG_VARIABLE;
-    ((desk_req_clipboard_get_t*)(buf + DESK_MSG_HEADER_SIZE))->mime_len = mime_len;
-    memcpy(buf + DESK_MSG_HEADER_SIZE + sizeof(desk_req_clipboard_get_t), mime, mime_len);
+    uint32_t payload = (uint32_t)sizeof(desk_req_clipboard_get_t) + mime_len;
+    if (payload > DESK_MAX_MSG_SIZE - DESK_MSG_HEADER_SIZE)
+        return DESK_ERR_TOOBIG;
 
-    proto_t in, out;
-    PF->init(&in)->add(&in, buf, total);
-    PF->init(&out);
-    int rc = vfs_fcntl(c->fd, DESK_CNTL_CALL, &in, &out);
-    PF->clear(&in);
-    free(buf);
-    if (rc != 0) {
-        PF->clear(&out);
-        return -100;
+    unsigned char* req_buf = (unsigned char*)calloc(1, payload);
+    if (req_buf == NULL)
+        return DESK_ERR_NOMEM;
+    ((desk_req_clipboard_get_t*)req_buf)->mime_len = mime_len;
+    memcpy(req_buf + sizeof(desk_req_clipboard_get_t), mime, mime_len);
+
+    uint32_t rcap = DESK_MAX_MSG_SIZE - DESK_MSG_HEADER_SIZE;
+    unsigned char* rep_buf = (unsigned char*)malloc(rcap);
+    if (rep_buf == NULL) {
+        free(req_buf);
+        return DESK_ERR_NOMEM;
     }
-    int32_t sz = 0;
-    void* data = proto_read(&out, &sz);
-    int32_t st = -100;
-    if (data != NULL && sz >= (int32_t)(DESK_MSG_HEADER_SIZE + sizeof(desk_rep_clipboard_get_t))) {
-        desk_msg_hdr_t hdr;
-        memcpy(&hdr, data, sizeof(hdr));
-        if (hdr.magic == DESK_MSG_MAGIC && (hdr.flags & DESK_MSG_FLAG_REPLY) &&
-                hdr.type == DESK_REQ_CLIPBOARD_GET && (int32_t)hdr.size <= sz) {
-            st = hdr.status;
-            if (st == DESK_OK) {
-                desk_rep_clipboard_get_t rep;
-                memcpy(&rep, (unsigned char*)data + DESK_MSG_HEADER_SIZE, sizeof(rep));
-                unsigned char* p = (unsigned char*)data + DESK_MSG_HEADER_SIZE +
-                    sizeof(desk_rep_clipboard_get_t) + rep.mime_len;
-                uint32_t copy = rep.data_len < cap ? rep.data_len : cap;
-                if (copy > 0 && out_data != NULL)
-                    memcpy(out_data, p, copy);
-                *out_len = rep.data_len;
-            }
+    uint32_t rlen = 0;
+    int32_t st = desk_call_internal(c, DESK_REQ_CLIPBOARD_GET, DESK_MSG_FLAG_VARIABLE,
+            req_buf, payload, rep_buf, rcap, &rlen, NULL, 0, NULL);
+    free(req_buf);
+    if (st == DESK_OK) {
+        if (rlen < sizeof(desk_rep_clipboard_get_t)) {
+            st = DESK_ERR_INVAL;
+        } else {
+            desk_rep_clipboard_get_t rep;
+            memcpy(&rep, rep_buf, sizeof(rep));
+            uint32_t off = (uint32_t)sizeof(rep) + rep.mime_len;
+            uint32_t avail = (off <= rlen) ? (rlen - off) : 0u;
+            uint32_t actual = rep.data_len < avail ? rep.data_len : avail;
+            uint32_t copy = actual < cap ? actual : cap;
+            if (copy > 0u && out_data != NULL)
+                memcpy(out_data, rep_buf + off, copy);
+            *out_len = rep.data_len;
         }
     }
-    PF->clear(&out);
-    c->status = st;
+    free(rep_buf);
     return st;
 }
 
 int32_t desk_dnd_start(desk_conn_t* c, int32_t win_id, uint32_t actions,
         uint32_t flags, const void* data, uint32_t data_len) {
-    if (c == NULL || c->fd < 0)
+    if (c == NULL)
         return DESK_ERR_INVAL;
     if (data_len > DESK_MAX_DND_INLINE)
         return DESK_ERR_TOOBIG;
     uint32_t payload = (uint32_t)sizeof(desk_req_dnd_start_t) + data_len;
-    uint32_t total = (DESK_MSG_HEADER_SIZE + payload + 7u) & ~7u;
-    unsigned char* buf = (unsigned char*)calloc(1, total);
+    unsigned char* buf = (unsigned char*)calloc(1, payload);
     if (buf == NULL)
         return DESK_ERR_NOMEM;
-    desk_msg_hdr_init((desk_msg_hdr_t*)buf, DESK_REQ_DND_START, ++c->seq, total);
-    ((desk_msg_hdr_t*)buf)->flags |= DESK_MSG_FLAG_VARIABLE;
-    desk_req_dnd_start_t* req = (desk_req_dnd_start_t*)(buf + DESK_MSG_HEADER_SIZE);
+    desk_req_dnd_start_t* req = (desk_req_dnd_start_t*)buf;
     req->win_id = win_id;
     req->actions = actions;
     req->flags = flags;
     req->data_len = data_len;
-    if (data != NULL && data_len > 0)
-        memcpy(buf + DESK_MSG_HEADER_SIZE + sizeof(desk_req_dnd_start_t), data, data_len);
+    if (data != NULL && data_len > 0u)
+        memcpy(buf + sizeof(desk_req_dnd_start_t), data, data_len);
 
-    proto_t in, out;
-    PF->init(&in)->add(&in, buf, total);
-    PF->init(&out);
-    int rc = vfs_fcntl(c->fd, DESK_CNTL_CALL, &in, &out);
-    PF->clear(&in);
+    int32_t st = desk_call_internal(c, DESK_REQ_DND_START, DESK_MSG_FLAG_VARIABLE,
+            buf, payload, NULL, 0, NULL, NULL, 0, NULL);
     free(buf);
-    int32_t st = -100;
-    if (rc == 0) {
-        int32_t sz = 0;
-        void* rdata = proto_read(&out, &sz);
-        if (rdata != NULL && sz >= (int32_t)DESK_MSG_HEADER_SIZE) {
-            desk_msg_hdr_t hdr;
-            memcpy(&hdr, rdata, sizeof(hdr));
-            if (hdr.magic == DESK_MSG_MAGIC && (hdr.flags & DESK_MSG_FLAG_REPLY) &&
-                    hdr.type == DESK_REQ_DND_START)
-                st = hdr.status;
-        }
-    }
-    PF->clear(&out);
-    c->status = st;
     return st;
 }
 
@@ -839,7 +850,7 @@ int32_t desk_ime_commit(desk_conn_t* c, int32_t win_id,
     memset(&req, 0, sizeof(req));
     req.win_id = win_id;
     req.len = len;
-    if (text != NULL && len > 0)
+    if (text != NULL && len > 0u)
         memcpy(req.text, text, len);
     return desk_call(c, DESK_REQ_IME_COMMIT, &req, sizeof(req), NULL, 0, NULL);
 }
@@ -854,7 +865,7 @@ int32_t desk_ime_preedit(desk_conn_t* c, int32_t win_id,
     req.len = len;
     req.cursor_begin = cursor_begin;
     req.cursor_end = cursor_end;
-    if (text != NULL && len > 0)
+    if (text != NULL && len > 0u)
         memcpy(req.text, text, len);
     return desk_call(c, DESK_REQ_IME_PREEDIT, &req, sizeof(req), NULL, 0, NULL);
 }
@@ -869,53 +880,29 @@ int32_t desk_ime_set_active(desk_conn_t* c, bool active, uint32_t flags) {
 
 int32_t desk_notify(desk_conn_t* c, uint32_t flags,
         const char* title, const char* body, uint32_t* out_id) {
-    uint32_t tl = title != NULL ? (uint32_t)strlen(title) : 0;
-    uint32_t bl = body != NULL ? (uint32_t)strlen(body) : 0;
-    uint32_t payload = sizeof(desk_req_notify_t) + tl + bl;
+    uint32_t tl = title != NULL ? (uint32_t)strlen(title) : 0u;
+    uint32_t bl = body != NULL ? (uint32_t)strlen(body) : 0u;
+    uint32_t payload = (uint32_t)sizeof(desk_req_notify_t) + tl + bl;
     if (payload > DESK_MAX_MSG_SIZE - DESK_MSG_HEADER_SIZE)
         return DESK_ERR_TOOBIG;
-    uint32_t total = (DESK_MSG_HEADER_SIZE + payload + 7u) & ~7u;
-    unsigned char* buf = (unsigned char*)calloc(1, total);
+    unsigned char* buf = (unsigned char*)calloc(1, payload);
     if (buf == NULL)
         return DESK_ERR_NOMEM;
-    desk_msg_hdr_init((desk_msg_hdr_t*)buf, DESK_REQ_NOTIFY, ++c->seq, total);
-    ((desk_msg_hdr_t*)buf)->flags |= DESK_MSG_FLAG_VARIABLE;
-    desk_req_notify_t* req = (desk_req_notify_t*)(buf + DESK_MSG_HEADER_SIZE);
+    desk_req_notify_t* req = (desk_req_notify_t*)buf;
     req->flags = flags;
     req->title_len = tl;
     req->body_len = bl;
-    unsigned char* p = buf + DESK_MSG_HEADER_SIZE + sizeof(desk_req_notify_t);
-    if (tl > 0)
-        memcpy(p, title, tl);
-    if (bl > 0)
-        memcpy(p + tl, body, bl);
+    unsigned char* p = buf + sizeof(desk_req_notify_t);
+    if (tl > 0u) memcpy(p, title, tl);
+    if (bl > 0u) memcpy(p + tl, body, bl);
 
-    proto_t in, out;
-    PF->init(&in)->add(&in, buf, total);
-    PF->init(&out);
-    int rc = vfs_fcntl(c->fd, DESK_CNTL_CALL, &in, &out);
-    PF->clear(&in);
+    desk_rep_notify_t rep;
+    uint32_t rlen = 0;
+    int32_t st = desk_call_internal(c, DESK_REQ_NOTIFY, DESK_MSG_FLAG_VARIABLE,
+            buf, payload, &rep, sizeof(rep), &rlen, NULL, 0, NULL);
     free(buf);
-    int32_t st = -100;
-    if (rc == 0) {
-        int32_t sz = 0;
-        void* data = proto_read(&out, &sz);
-        if (data != NULL && sz >= (int32_t)(DESK_MSG_HEADER_SIZE + sizeof(desk_rep_notify_t))) {
-            desk_msg_hdr_t hdr;
-            memcpy(&hdr, data, sizeof(hdr));
-            if (hdr.magic == DESK_MSG_MAGIC && hdr.type == DESK_REQ_NOTIFY &&
-                    (int32_t)hdr.size <= sz) {
-                st = hdr.status;
-                if (st == DESK_OK && out_id != NULL) {
-                    desk_rep_notify_t rep;
-                    memcpy(&rep, (unsigned char*)data + DESK_MSG_HEADER_SIZE, sizeof(rep));
-                    *out_id = rep.notify_id;
-                }
-            }
-        }
-    }
-    PF->clear(&out);
-    c->status = st;
+    if (st == DESK_OK && out_id != NULL && rlen >= sizeof(rep))
+        *out_id = rep.notify_id;
     return st;
 }
 
@@ -973,9 +960,9 @@ int32_t desk_win_set_regions(desk_conn_t* c, int32_t win_id, uint32_t flags,
     req.flags = flags;
     req.opaque_count = opaque_count;
     req.input_count = input_count;
-    if (opaque != NULL && opaque_count > 0)
+    if (opaque != NULL && opaque_count > 0u)
         memcpy(req.opaque, opaque, opaque_count * sizeof(desk_rect_t));
-    if (input != NULL && input_count > 0)
+    if (input != NULL && input_count > 0u)
         memcpy(req.input, input, input_count * sizeof(desk_rect_t));
     return desk_call(c, DESK_REQ_WIN_SET_REGIONS, &req, sizeof(req), NULL, 0, NULL);
 }
@@ -1012,8 +999,13 @@ int32_t desk_inject_input(desk_conn_t* c, uint32_t kind, uint32_t flags,
 int32_t desk_capture_frame(desk_conn_t* c, int32_t target_win_id,
         uint32_t display_index, uint32_t flags, uint32_t max_w, uint32_t max_h,
         desk_rep_capture_frame_t* out) {
-    if (out == NULL)
+    if (c == NULL || out == NULL)
         return DESK_ERR_INVAL;
+    if (c->cap_fd >= 0) {
+        desk_tr_close_fd(c->cap_fd);
+        c->cap_fd = -1;
+        c->cap_fd_shm_id = -1;
+    }
     desk_req_capture_frame_t req;
     memset(&req, 0, sizeof(req));
     req.target_win_id = target_win_id;
@@ -1022,11 +1014,44 @@ int32_t desk_capture_frame(desk_conn_t* c, int32_t target_win_id,
     req.max_w = max_w;
     req.max_h = max_h;
     uint32_t rlen = 0;
-    int32_t st = desk_call(c, DESK_REQ_CAPTURE_FRAME, &req, sizeof(req),
-            out, sizeof(*out), &rlen);
-    if (st == DESK_OK && rlen < sizeof(*out))
+    int fds[DESK_TRANSPORT_MAX_FDS];
+    int nfds = 0;
+    int32_t st = desk_call_internal(c, DESK_REQ_CAPTURE_FRAME, 0u,
+            &req, sizeof(req), out, sizeof(*out), &rlen,
+            fds, (int)DESK_TRANSPORT_MAX_FDS, &nfds);
+    if (st == DESK_OK && rlen < sizeof(*out)) {
+        for (int i = 0; i < nfds; i++) desk_tr_close_fd(fds[i]);
         return -100;
+    }
+    if (st == DESK_OK && nfds >= 1) {
+        c->cap_fd = fds[0];
+        c->cap_fd_shm_id = out->shm_id;
+        for (int i = 1; i < nfds; i++) desk_tr_close_fd(fds[i]);
+    } else {
+        for (int i = 0; i < nfds; i++) desk_tr_close_fd(fds[i]);
+    }
     return st;
+}
+
+void* desk_capture_map(desk_conn_t* c, const desk_rep_capture_frame_t* rep) {
+    if (c == NULL || rep == NULL || rep->shm_id <= 0 || rep->stride == 0u || rep->height == 0u)
+        return NULL;
+    int fd = -1;
+    if (c->cap_fd >= 0 && c->cap_fd_shm_id == rep->shm_id) {
+        fd = c->cap_fd;
+        c->cap_fd = -1;
+        c->cap_fd_shm_id = -1;
+    }
+    uint32_t sz = rep->stride * rep->height;
+    void* p = desk_tr_shm_attach(c->tr, rep->shm_id, fd, sz);
+    if (p == NULL && fd >= 0)
+        desk_tr_close_fd(fd);
+    return p;
+}
+
+void desk_capture_unmap(desk_conn_t* c, void* ptr, uint32_t size) {
+    if (ptr == NULL) return;
+    desk_tr_shm_detach(c != NULL ? c->tr : NULL, -1, ptr, size);
 }
 
 int32_t desk_set_theme(desk_conn_t* c, uint32_t flags, const char* theme_name,
@@ -1036,9 +1061,8 @@ int32_t desk_set_theme(desk_conn_t* c, uint32_t flags, const char* theme_name,
     req.flags = flags;
     req.color_scheme = color_scheme;
     req.accent_argb = accent_argb;
-    if (theme_name != NULL && theme_name[0] != '\0') {
+    if (theme_name != NULL && theme_name[0] != '\0')
         strncpy(req.theme_name, theme_name, sizeof(req.theme_name) - 1u);
-    }
     return desk_call(c, DESK_REQ_SET_THEME, &req, sizeof(req), NULL, 0, NULL);
 }
 
@@ -1099,27 +1123,7 @@ bool desk_peek_event(desk_conn_t* c, desk_event_t* ev) {
 }
 
 int desk_wait_event(desk_conn_t* c, desk_event_t* ev, int timeout_ms) {
-    if (c == NULL || ev == NULL || c->ring == NULL)
+    if (c == NULL || c->tr == NULL || ev == NULL || c->ring == NULL)
         return -1;
-    if (desk_evt_ring_pop(c->ring, ev))
-        return 1;
-    if (timeout_ms == 0)
-        return 0;
-
-    if (c->evt_node != 0) {
-        vfs_clear_poll_events(c->evt_node, VFS_EVT_RD);
-        if (desk_evt_ring_pop(c->ring, ev))
-            return 1;
-        if (timeout_ms < 0) {
-            vfs_block(c->evt_node, VFS_EVT_RD);
-        } else {
-            vfs_block_by_node_timeout(c->evt_node, VFS_EVT_RD,
-                    (uint32_t)timeout_ms * 1000u);
-        }
-    } else {
-        usleep((uint32_t)(timeout_ms < 0 ? 10 : timeout_ms) * 1000u);
-    }
-    if (desk_evt_ring_pop(c->ring, ev))
-        return 1;
-    return 0;
+    return desk_tr_wait_event(c->tr, c->ring, ev, timeout_ms);
 }

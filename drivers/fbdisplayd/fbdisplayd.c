@@ -41,9 +41,9 @@
 
 #define MIN_DISP_SHORT 320u
 #define MIN_DISP_LONG  480u
-#define MAX_DISP_W 3840u
-#define MAX_DISP_H 3840u
-#define MAX_DISP_PIXELS (3840u * 2160u)
+#define MAX_DISP_W 5120u
+#define MAX_DISP_H 5120u
+#define MAX_DISP_PIXELS (5120u * 2880u)
 
 /* Pre-reserve enough contiguous DMA RAM for up to iPad Pro 13" native
  * (2752 x 2064 x 4 = ~22.7 MiB) so switching across all standard presets

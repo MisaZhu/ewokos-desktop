@@ -22,6 +22,7 @@
 #define T_TOK_FONT_UI            "--font-ui"
 /* window chrome (deskd) */
 #define T_TOK_WIN_RADIUS         "--win-radius"
+#define T_TOK_WIDGET_RADIUS      "--radius-widget"
 #define T_TOK_WIN_BORDER         "--win-border"
 #define T_TOK_TITLE_H            "--title-h"
 #define T_TOK_TITLEBAR_ACTIVE_TOP    "--titlebar-active-top"

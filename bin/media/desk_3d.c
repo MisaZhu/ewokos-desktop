@@ -21,8 +21,10 @@
 #include <math.h>
 #include <unistd.h>
 
+#if defined(DESK_OS_EWOKOS)
 #include <ewoksys/klog.h>
 #include <g2dclient/g2dclient.h>
+#endif
 
 #include "desk.h"
 #include "desk/client.h"
@@ -848,12 +850,17 @@ int main(int argc, char** argv) {
     memset(&gpu, 0, sizeof(gpu));
     desk_query_gpu(conn, &gpu);
 
+#if defined(DESK_OS_EWOKOS)
     g_g2d_ok = (has_g2d() == 0) || (gpu.g2d_available != 0);
     if (g_g2d_ok) {
         g2d_get_version(&g_gpu_ver);
         g2d_get_clock(&g_gpu_clk);
         g_pgl_hw = (g_gpu_ver > 0) || (gpu.pgl_3d_available != 0);
     }
+#else
+    g_g2d_ok = (gpu.g2d_available != 0);
+    g_pgl_hw = (gpu.pgl_3d_available != 0);
+#endif
 
     desk_surface_t surf;
     int32_t st = desk_surface_create_ex(conn, VIEW_W, VIEW_H,

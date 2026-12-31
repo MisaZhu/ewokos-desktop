@@ -14,7 +14,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifndef EWOK_NO_ZLIB
 #include <zlib.h>
+#endif
 
 void ewok_http_resp_free(ewok_http_resp_t* r) {
     if (!r) return;
@@ -514,6 +516,10 @@ bool ewok_extract_tgz_mem(const uint8_t* tgz_data, size_t tgz_len,
         return extract_tar_mem(tgz_data, tgz_len, dest_dir, strip_package_prefix, err, err_cap);
     }
 
+#ifdef EWOK_NO_ZLIB
+    snprintf(err, err_cap, "gzip decompression unavailable (built without zlib)");
+    return false;
+#else
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
     if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
@@ -570,6 +576,7 @@ bool ewok_extract_tgz_mem(const uint8_t* tgz_data, size_t tgz_len,
     bool ok = extract_tar_mem(tar, out_len, dest_dir, strip_package_prefix, err, err_cap);
     free(tar);
     return ok;
+#endif
 }
 
 bool ewok_extract_tgz_file(const char* tgz_path, const char* dest_dir,

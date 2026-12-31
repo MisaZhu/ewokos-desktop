@@ -1,0 +1,57 @@
+#!/bin/sh
+# /sbin/desk-init — Multi-OS Linux / Unkernel session bootstrap for EwokOS Desk.
+#
+# Can be invoked either as Linux init (`init=/sbin/desk-init`) or from an
+# interactive Unkernel/Linux root shell (`/sbin/desk-init`).
+set -eu
+
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin:/drivers"
+export HOME="${HOME:-/root}"
+export DESK_SOCKET="${DESK_SOCKET:-/run/desk/desk.sock}"
+
+# Mount core virtual filesystems when running as PID 1 / early init.
+mount_if_needed() {
+    fstype="$1"
+    target="$2"
+    if [ ! -d "$target" ]; then
+        mkdir -p "$target" 2>/dev/null || true
+    fi
+    if ! grep -qs " $target " /proc/mounts 2>/dev/null; then
+        mount -t "$fstype" "$fstype" "$target" 2>/dev/null || true
+    fi
+}
+
+mount_if_needed proc /proc
+mount_if_needed sysfs /sys
+mount_if_needed devtmpfs /dev
+mkdir -p /dev/pts /dev/shm /tmp /run/desk /tmp/nsh.zygote.d /tmp/nsh.capture.d /tmp/nsh-procs /tmp/nsh-ctrl
+mount_if_needed devpts /dev/pts
+chmod 1777 /tmp /dev/shm 2>/dev/null || true
+
+# Start compositor (/drivers/deskd) on /dev/fb0 + /dev/input/event*.
+rm -f "$DESK_SOCKET"
+/drivers/deskd >/tmp/deskd.log 2>&1 &
+DESKD_PID=$!
+
+# Wait up to 5 seconds for AF_UNIX Desk Protocol v1.3 socket readiness.
+i=0
+while [ "$i" -lt 100 ]; do
+    if [ -S "$DESK_SOCKET" ]; then
+        break
+    fi
+    if ! kill -0 "$DESKD_PID" 2>/dev/null; then
+        echo "desk-init: /drivers/deskd exited early (see /tmp/deskd.log)" >&2
+        cat /tmp/deskd.log >&2 || true
+        exit 1
+    fi
+    sleep 0.05 2>/dev/null || sleep 1
+    i=$((i + 1))
+done
+
+if [ ! -S "$DESK_SOCKET" ]; then
+    echo "desk-init: timed out waiting for $DESK_SOCKET" >&2
+    exit 1
+fi
+
+echo "desk-init: deskd ready at $DESK_SOCKET (pid=$DESKD_PID), launching deskhold"
+exec /sbin/deskhold

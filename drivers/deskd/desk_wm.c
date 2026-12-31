@@ -11,7 +11,7 @@ int g_damage_n;
 bool g_damage_all = true;
 bool g_damage_non_hud = true;
 /* Composed, not yet flushed: a busy display retries them. */
-grect_t g_flush_rects[DAMAGE_MAX];
+desk_rect_t g_flush_rects[DAMAGE_MAX];
 uint32_t g_flush_n;
 bool g_flush_all;
 /* A commit waits for its FRAME_DONE even when it damaged nothing visible. */
@@ -283,26 +283,23 @@ int count_surfaces(conn_t* c) {
 
 /* ---- shm ------------------------------------------------------------------- */
 
-int32_t shm_alloc(uint32_t size) {
-    static uint32_t seq = 1;
-    for (int i = 0; i < 16; i++) {
-        uint32_t s = seq++;
-        key_t key = (key_t)(0x4445534Bu + (((uint32_t)getpid() & 0xffffu) << 16) +
-                (s & 0xffffu));
-        if (key == 0 || key == IPC_PRIVATE)
-            key = (key_t)(s | 1u);
-        int32_t id = shmget(key, (int)size, 0666 | IPC_CREAT | IPC_EXCL);
-        if (id > 0)
-            return id;
-    }
-    return -1;
+bool desk_shm_alloc(uint32_t size, int32_t* out_id, int* out_fd, void** out_ptr) {
+    desk_os_shm_t s;
+    if (desk_os_shm_alloc(size, &s) != 0)
+        return false;
+    if (out_id)  *out_id  = s.id;
+    if (out_fd)  *out_fd  = s.fd;
+    if (out_ptr) *out_ptr = s.ptr;
+    return true;
 }
 
-void shm_free(int32_t id, void* ptr) {
-    if (ptr != NULL && ptr != (void*)-1)
-        shmdt(ptr);
-    if (id > 0)
-        shmctl(id, IPC_RMID, NULL);
+void desk_shm_free(int32_t id, int fd, void* ptr, uint32_t size) {
+    desk_os_shm_t s;
+    s.id   = id;
+    s.fd   = fd;
+    s.size = size;
+    s.ptr  = ptr;
+    desk_os_shm_free(&s);
 }
 
 /* ---- events ---------------------------------------------------------------- */
@@ -312,8 +309,7 @@ void conn_push_event(conn_t* c, uint16_t type, const void* payload,
     if (c == NULL || !c->used || c->ring == NULL)
         return;
     if (desk_ring_writer_push(&c->ring_writer, type, payload, plen, flags)) {
-        if (c->evt_node != 0)
-            vfs_wakeup(c->evt_node, VFS_EVT_RD);
+        desk_be_conn_wake_signal(c);
     }
 }
 
@@ -324,8 +320,8 @@ void flush_all_event_rings_locked(void) {
             continue;
         if (desk_ring_writer_overflow_count(&c->ring_writer) > 0u ||
                 c->ring_writer.need_resync) {
-            if (desk_ring_writer_flush(&c->ring_writer) > 0u && c->evt_node != 0)
-                vfs_wakeup(c->evt_node, VFS_EVT_RD);
+            if (desk_ring_writer_flush(&c->ring_writer) > 0u)
+                desk_be_conn_wake_signal(c);
         }
     }
 }
@@ -334,24 +330,14 @@ bool conn_ensure_ring(conn_t* c) {
     if (c->ring != NULL)
         return true;
     uint32_t bytes = (uint32_t)DESK_EVT_RING_BYTES(RING_SLOTS);
-    int32_t id = shm_alloc(bytes);
-    if (id <= 0)
+    int32_t id = -1;
+    int fd = -1;
+    void* p = NULL;
+    if (!desk_shm_alloc(bytes, &id, &fd, &p))
         return false;
-    void* p = shmat(id, 0, 0);
-    if (p == NULL || p == (void*)-1) {
-        shmctl(id, IPC_RMID, NULL);
-        return false;
-    }
     memset(p, 0, bytes);
-    fsinfo_t info;
-    memset(&info, 0, sizeof(info));
-    info.type = FS_TYPE_CHAR | FS_TYPE_ANNOUNIMOUS;
-    info.stat.uid = getuid();
-    info.stat.gid = getgid();
-    info.stat.mode = 0600;
-    if (vfs_new_node(&info, 0, true, false) != 0) {
-        shmdt(p);
-        shmctl(id, IPC_RMID, NULL);
+    if (!desk_be_conn_wake_init(c)) {
+        desk_shm_free(id, fd, p, bytes);
         return false;
     }
     desk_evt_ring_hdr_t* hdr = (desk_evt_ring_hdr_t*)p;
@@ -364,23 +350,21 @@ bool conn_ensure_ring(conn_t* c) {
     c->ring = hdr;
     desk_ring_writer_init(&c->ring_writer, hdr);
     c->ring_shm_id = id;
+    c->ring_fd = fd;
     c->ring_size = bytes;
-    c->evt_node = info.node;
     return true;
 }
 
 void conn_free_ring(conn_t* c) {
     desk_ring_writer_destroy(&c->ring_writer);
-    if (c->ring != NULL) {
-        shmdt(c->ring);
+    desk_be_conn_wake_destroy(c);
+    if (c->ring != NULL || c->ring_shm_id > 0 || c->ring_fd >= 0) {
+        desk_shm_free(c->ring_shm_id, c->ring_fd, c->ring, c->ring_size);
         c->ring = NULL;
-    }
-    if (c->ring_shm_id > 0) {
-        shmctl(c->ring_shm_id, IPC_RMID, NULL);
         c->ring_shm_id = -1;
+        c->ring_fd = -1;
     }
     c->ring_size = 0;
-    c->evt_node = 0;
 }
 
 /* ---- display descriptor / configure snapshot ------------------------------- */
@@ -467,8 +451,8 @@ bool conn_can2(const conn_t* c, uint32_t cap2) {
 
 /* True when `c` is the exact `/bin/nsh --zygote` child whose `(pid, uuid)` Zygote
  * wrote to `path` before it let that child run. */
-static bool conn_matches_zygote_id(const conn_t* c, const procinfo_t* info, const char* path) {
-    if (strstr(info->cmd, "--zygote") == NULL)
+static bool conn_matches_zygote_id(const conn_t* c, const char* cmd, const char* path) {
+    if (cmd == NULL || strstr(cmd, "--zygote") == NULL)
         return false;
     FILE* fp = fopen(path, "r");
     if (fp == NULL)
@@ -478,7 +462,7 @@ static bool conn_matches_zygote_id(const conn_t* c, const procinfo_t* info, cons
     int n = fscanf(fp, "%d %u", &pid, &uuid);
     fclose(fp);
     return n == 2 && desk_perm_is_trusted_zygote_shell(
-            c->uid, info->cmd, c->main_pid, info->uuid, pid, (uint32_t)uuid);
+            c->uid, cmd, c->main_pid, c->uuid, pid, (uint32_t)uuid);
 }
 
 /* An isolated app gets CAPTURE, and nothing else, when Zygote registered it: a
@@ -486,12 +470,12 @@ static bool conn_matches_zygote_id(const conn_t* c, const procinfo_t* info, cons
 bool conn_has_capture_grant(const conn_t* c) {
     if (c == NULL || c->uid > 1 || c->main_pid <= 0)
         return false;
-    procinfo_t info;
-    if (proc_info(c->main_pid, &info) != 0)
+    char cmd[256] = {0};
+    if (desk_os_proc_cmd(c->main_pid, cmd, sizeof(cmd)) != 0)
         return false;
     char path[64];
     snprintf(path, sizeof(path), "/tmp/nsh.capture.d/%d", (int)c->main_pid);
-    return conn_matches_zygote_id(c, &info, path);
+    return conn_matches_zygote_id(c, cmd, path);
 }
 
 bool conn_is_privileged(const conn_t* c) {
@@ -501,17 +485,17 @@ bool conn_is_privileged(const conn_t* c) {
         return true;
     if (c->uid > 1 || c->main_pid <= 0)
         return false;
-    procinfo_t info;
-    if (proc_info(c->main_pid, &info) != 0)
+    char cmd[256] = {0};
+    if (desk_os_proc_cmd(c->main_pid, cmd, sizeof(cmd)) != 0)
         return false;
-    if (desk_perm_is_trusted_client(c->uid, info.cmd))
+    if (desk_perm_is_trusted_client(c->uid, cmd))
         return true;
 
     /* COW-forked `/bin/nsh --zygote` shell authentication: only the exact
      * `(pid, uuid)` registered in `/tmp/nsh.shell.pid` by `--zygote` is
      * granted shell privilege; isolated per-app child processes share the same
      * cmdline but never match and remain strictly unprivileged. */
-    return conn_matches_zygote_id(c, &info, "/tmp/nsh.shell.pid");
+    return conn_matches_zygote_id(c, cmd, "/tmp/nsh.shell.pid");
 }
 
 void fill_win_info(const win_t* w, desk_win_info_t* info) {
@@ -1017,7 +1001,7 @@ void win_start_genie_restore(win_t* w) {
     else
         find_dock_genie_target(w, &g_dst);
     w->title_snap_key = 0;
-    desk_anim_start_genie(&w->anim, false, &g_src, &g_dst, 420u, kernel_tic_ms(0));
+    desk_anim_start_genie(&w->anim, false, &g_src, &g_dst, 420u, desk_os_time_ms());
 }
 
 int32_t win_change_state(win_t* w, uint32_t req) {
@@ -1087,7 +1071,7 @@ int32_t win_change_state(win_t* w, uint32_t req) {
             g_focus_win = NULL;
         }
         if (animate) {
-            desk_anim_start_genie(&w->anim, true, &g_src, &g_dst, 420u, kernel_tic_ms(0));
+            desk_anim_start_genie(&w->anim, true, &g_src, &g_dst, 420u, desk_os_time_ms());
         }
         win_emit_state(w);
         win_send_configure(w);
@@ -1142,7 +1126,7 @@ int32_t win_change_state(win_t* w, uint32_t req) {
         }
         if (zoom_from.x != zoom_to.x || zoom_from.y != zoom_to.y ||
                 zoom_from.w != zoom_to.w || zoom_from.h != zoom_to.h) {
-            desk_anim_start_zoom(&w->anim, &zoom_from, &zoom_to, 260u, kernel_tic_ms(0));
+            desk_anim_start_zoom(&w->anim, &zoom_from, &zoom_to, 260u, desk_os_time_ms());
         }
     }
     w->epoch++;
@@ -1177,10 +1161,12 @@ int32_t win_change_state(win_t* w, uint32_t req) {
 /* ---- hit testing ----------------------------------------------------------- */
 
 
-/* Only decorated windows in NORMAL state with DESK_WIN_FLAG_RESIZABLE can be
- * edge/corner resized (maximized, fullscreen, and fixed-size windows cannot). */
+/* Decorated windows and resizable desktop widgets in NORMAL state with
+ * DESK_WIN_FLAG_RESIZABLE can be edge/corner resized (maximized, fullscreen,
+ * and fixed-size windows cannot). */
 bool can_border_resize(const win_t* w) {
-    return w != NULL && is_decorated(w) &&
+    return w != NULL &&
+           (is_decorated(w) || w->type == DESK_WIN_TYPE_WIDGET) &&
            w->state == DESK_WIN_STATE_NORMAL &&
            (w->flags & DESK_WIN_FLAG_RESIZABLE) != 0;
 }
@@ -1337,6 +1323,7 @@ bool widget_bar_visible(const win_t* w) {
     return w->focused ||
            g_widget_hover_win == w ||
            (g_dragging && g_drag_win == w) ||
+           (g_resizing && g_resize_win == w) ||
            g_widget_close_win == w;
 }
 
@@ -1498,6 +1485,12 @@ hit_t hit_at(int32_t x, int32_t y) {
             }
             if (wh == DESK_WIDGET_HIT_DRAG) {
                 res.win = w; res.part = HIT_WIDGET_BAR; res.edges = 0; return res;
+            }
+        }
+        if (w->type == DESK_WIN_TYPE_WIDGET) {
+            uint32_t edges = resize_edges_at(w, x, y);
+            if (edges != 0) {
+                res.win = w; res.part = HIT_RESIZE; res.edges = edges; return res;
             }
         }
         desk_rect_t content = { w->x, w->y, w->w, w->h };

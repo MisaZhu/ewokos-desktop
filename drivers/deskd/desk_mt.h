@@ -15,6 +15,11 @@ typedef void (*desk_mt_strip_fn)(int32_t y0, int32_t y1, void* ctx);
 /* Spawns the persistent compositor worker pool (safe to call once at boot). */
 void desk_mt_init(void);
 
+/* Limits how many threads (1..4, including the caller) parallel passes may use.
+ * Setting 1 during VNC interactive drag/resize avoids multi-core spin/contention
+ * with deskvncd and wland while keeping 4-core parallelism for local animation. */
+void desk_mt_set_max_threads(int max_threads);
+
 /* Executes `fn(strip_y0, strip_y1, ctx)` over `[y0, y1)` partitioned into up to
  * 4 contiguous horizontal strips when `(y1 - y0) >= min_rows * 2`. Blocks until
  * all strips finish. */

@@ -1,6 +1,16 @@
-/* Shared EwokOS /dev/sound0 hardware PCM + Subsurface control helpers. */
+/* Shared multi-OS hardware PCM + Subsurface control helpers.
+ *
+ * - On EwokOS (`DESK_OS_EWOKOS`): uses `/dev/audio` / `/dev/sound0` via
+ *   `dev_cntl` and SysV `shmat()` for lock-free subsurface SHM.
+ * - On Linux/POSIX: uses Linux OSS `/dev/dsp` (`snd_pcm_oss` -> Unkernel
+ *   `kwsnd` Web Audio) and `mmap(MAP_SHARED)` on `/tmp/desk-sub-ctl-<id>.shm`.
+ */
 #ifndef EWOK_PCM_H
 #define EWOK_PCM_H
+
+#if defined(__ewokos__) && !defined(DESK_OS_EWOKOS)
+#define DESK_OS_EWOKOS 1
+#endif
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -8,13 +18,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
-#include <sys/shm.h>
 #include <unistd.h>
+
+#if defined(DESK_OS_EWOKOS)
+#include <sys/shm.h>
 #include <ewoksys/proto.h>
 #include <ewoksys/vfs.h>
 #include <ewoksys/devcmd.h>
 #include <ewoksys/kernel_tic.h>
+#else
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <desk_os/desk_os.h>
+#if defined(__linux__)
+#include <sys/soundcard.h>
+#endif
+#ifndef klog
+#define klog(...) desk_os_log(__VA_ARGS__)
+#endif
+#endif
 
+#if defined(DESK_OS_EWOKOS)
 #define CTRL_PCM_DEV_HW     (0xF0)
 #define CTRL_PCM_DEV_PRPARE (0xF2)
 #define CTRL_PCM_BUF_AVAIL  (0xF3)
@@ -28,6 +53,7 @@ typedef struct {
     int start_threshold;
     int stop_threshold;
 } ewok_pcm_config_t;
+#endif
 
 typedef struct {
     int fd;
@@ -43,7 +69,11 @@ typedef struct {
 static inline void ewok_pcm_init(ewok_pcm_t* p) {
     memset(p, 0, sizeof(*p));
     p->fd = -1;
+#if defined(DESK_OS_EWOKOS)
     snprintf(p->dev, sizeof(p->dev), "/dev/audio");
+#else
+    snprintf(p->dev, sizeof(p->dev), "/dev/dsp");
+#endif
 }
 
 static inline void ewok_pcm_close(ewok_pcm_t* p) {
@@ -63,6 +93,8 @@ static inline bool ewok_pcm_open(ewok_pcm_t* p, int rate, int channels) {
         return true;
 
     ewok_pcm_close(p);
+
+#if defined(DESK_OS_EWOKOS)
     /* Prefer the CoreAudio-style multi-stream mixer (/dev/audio); fall back to
      * raw /dev/sound0 only if audiod is not running. */
     snprintf(p->dev, sizeof(p->dev), "/dev/audio");
@@ -105,10 +137,41 @@ static inline bool ewok_pcm_open(ewok_pcm_t* p, int rate, int channels) {
     p->channels = channels;
     p->framesize = channels * 2;
     return true;
+#elif defined(__linux__) && defined(SNDCTL_DSP_SETFMT)
+    snprintf(p->dev, sizeof(p->dev), "/dev/dsp");
+    p->fd = open(p->dev, O_WRONLY | O_NONBLOCK);
+    if (p->fd < 0)
+        return false;
+
+    int fmt = AFMT_S16_LE;
+    int ch = channels;
+    int spd = rate;
+    if (ioctl(p->fd, SNDCTL_DSP_SETFMT, &fmt) < 0 ||
+            ioctl(p->fd, SNDCTL_DSP_CHANNELS, &ch) < 0 ||
+            ioctl(p->fd, SNDCTL_DSP_SPEED, &spd) < 0 ||
+            /* The driver may substitute values; callers do not convert. */
+            fmt != AFMT_S16_LE || ch != channels || spd <= 0) {
+        close(p->fd);
+        p->fd = -1;
+        return false;
+    }
+    p->open_ok = true;
+    p->prepared = true;
+    p->running = false;
+    p->rate = spd;
+    p->channels = channels;
+    p->framesize = p->channels * 2;
+    return true;
+#else
+    (void)rate;
+    (void)channels;
+    return false;
+#endif
 }
 
 static inline int ewok_pcm_avail(ewok_pcm_t* p) {
     if (!p->open_ok) return -1;
+#if defined(DESK_OS_EWOKOS)
     proto_t in, out;
     PF->init(&in);
     PF->init(&out);
@@ -118,6 +181,15 @@ static inline int ewok_pcm_avail(ewok_pcm_t* p) {
     PF->clear(&in);
     PF->clear(&out);
     return ret;
+#elif defined(__linux__) && defined(SNDCTL_DSP_GETOSPACE)
+    audio_buf_info info;
+    memset(&info, 0, sizeof(info));
+    if (ioctl(p->fd, SNDCTL_DSP_GETOSPACE, &info) == 0 && info.bytes >= 0)
+        return info.bytes;
+    return 4096;
+#else
+    return -1;
+#endif
 }
 
 static inline int ewok_pcm_write_nonblock(ewok_pcm_t* p, const int16_t* samples,
@@ -125,6 +197,7 @@ static inline int ewok_pcm_write_nonblock(ewok_pcm_t* p, const int16_t* samples,
     if (!p->open_ok || samples == NULL || frames <= 0)
         return 0;
 
+#if defined(DESK_OS_EWOKOS)
     if (!p->prepared) {
         proto_t in, out;
         PF->init(&in);
@@ -136,6 +209,7 @@ static inline int ewok_pcm_write_nonblock(ewok_pcm_t* p, const int16_t* samples,
         if (ret != 0) return -1;
         p->prepared = true;
     }
+#endif
 
     int avail = ewok_pcm_avail(p);
     if (avail >= 0 && avail < p->framesize)
@@ -155,27 +229,41 @@ static inline int ewok_pcm_write_nonblock(ewok_pcm_t* p, const int16_t* samples,
     for (int i = 0; i < total_samples; i++)
         scaled[i] = (int16_t)(((int32_t)samples[i] * gain) / 100);
 
-    int w = (int)write(p->fd, scaled, (size_t)bytes);
+    ssize_t w = write(p->fd, scaled, (size_t)bytes);
     if (w > 0) {
         p->running = true;
-        return w / p->framesize;
+        return (int)(w / p->framesize);
     }
+#if defined(DESK_OS_EWOKOS)
     if (w < 0) {
         p->prepared = false;
         p->running = false;
     }
+#else
+    if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        p->running = false;
+    }
+#endif
     return 0;
 }
 
 static inline uint64_t ewok_now_ms(void) {
+#if defined(DESK_OS_EWOKOS)
     return kernel_tic_ms(0);
+#else
+    return desk_os_time_ms();
+#endif
 }
 
 static inline uint64_t ewok_now_us(void) {
+#if defined(DESK_OS_EWOKOS)
     uint64_t ns = 0;
     if (kernel_tic_nsec(&ns) == 0)
         return ns / 1000ull;
     return kernel_tic_ms(0) * 1000ull;
+#else
+    return desk_os_time_us();
+#endif
 }
 
 /* ---- Zero-copy SHM control & status channel (avoids /tmp ramfsd churn) --- */
@@ -200,10 +288,25 @@ static inline ewok_sub_ctl_shm_t* sub_ctl_shm_for_path(const char* path) {
     int id = atoi(tag + 4);
     if (id <= 0) return NULL;
     if (id == cached_id && cached_ptr != NULL) return cached_ptr;
+#if defined(DESK_OS_EWOKOS)
     void* p = shmat(id, NULL, 0);
     if (p == NULL || p == (void*)-1) return NULL;
+#else
+    char shm_path[96];
+    snprintf(shm_path, sizeof(shm_path), "/tmp/desk-sub-ctl-%d.shm", id);
+    int fd = open(shm_path, O_RDWR);
+    if (fd < 0) return NULL;
+    void* p = mmap(NULL, EWOK_SUB_CTL_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED || p == NULL) return NULL;
+#endif
     ewok_sub_ctl_shm_t* ctl = (ewok_sub_ctl_shm_t*)p;
-    if (ctl->magic != EWOK_SUB_CTL_MAGIC) return NULL;
+    if (ctl->magic != EWOK_SUB_CTL_MAGIC) {
+#if !defined(DESK_OS_EWOKOS)
+        munmap(p, EWOK_SUB_CTL_SIZE);
+#endif
+        return NULL;
+    }
     cached_id = id;
     cached_ptr = ctl;
     return ctl;

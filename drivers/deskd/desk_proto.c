@@ -2,6 +2,43 @@
 #include "desk_internal.h"
 #include <dui/desk_simd.h>
 
+typedef struct {
+    uint32_t*       dst_px;
+    uint32_t        dst_stride;
+    const uint32_t* src_px;
+    uint32_t        src_stride;
+    uint32_t        x0;
+    size_t          row_bytes;
+} cap_copy_job_t;
+
+static void cap_copy_strip_cb(int32_t y0, int32_t y1, void* arg) {
+    const cap_copy_job_t* j = (const cap_copy_job_t*)arg;
+    for (int32_t y = y0; y < y1; y++) {
+        desk_simd_memcpy(j->dst_px + (size_t)y * j->dst_stride + j->x0,
+                         j->src_px + (size_t)y * j->src_stride + j->x0,
+                         j->row_bytes);
+    }
+}
+
+static void cap_copy_rect_mt(uint32_t* dst, uint32_t dst_stride,
+        const uint32_t* src, uint32_t src_stride,
+        uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return;
+    cap_copy_job_t job = {
+        .dst_px     = dst,
+        .dst_stride = dst_stride,
+        .src_px     = src,
+        .src_stride = src_stride,
+        .x0         = x0,
+        .row_bytes  = (size_t)w * 4u,
+    };
+    if (h >= 32u && (uint64_t)w * (uint64_t)h >= 65536u) {
+        desk_mt_parallel_rows((int32_t)y0, (int32_t)(y0 + h), 16, cap_copy_strip_cb, &job);
+    } else {
+        cap_copy_strip_cb((int32_t)y0, (int32_t)(y0 + h), &job);
+    }
+}
+
 /* ---- protocol request dispatch --------------------------------------------- */
 
 /* v1.0 capability set actually implemented by this server (DTO: never
@@ -100,12 +137,15 @@ void release_surface_locked(surface_t* s, bool emit_damage) {
     subsurface_t* ss = find_subsurface(s->bound_subsurf);
     if (ss != NULL)
         destroy_subsurface(ss);
-    surface_buf_release(s->shm_id, s->px, s->gpu_dma);
-    surface_buf_release(s->back_shm_id, s->back_px, s->gpu_dma);
+    surface_buf_release(s->shm_id, s->shm_fd, s->px, s->shm_bytes, s->gpu_dma);
+    surface_buf_release(s->back_shm_id, s->back_shm_fd, s->back_px, s->shm_bytes, s->gpu_dma);
     s->px = NULL;
     s->shm_id = -1;
+    s->shm_fd = -1;
     s->back_px = NULL;
     s->back_shm_id = -1;
+    s->back_shm_fd = -1;
+    s->shm_bytes = 0;
     s->front_idx = 0;
     s->double_buffered = false;
     s->gpu_dma = false;
@@ -123,9 +163,10 @@ void release_surface_locked(surface_t* s, bool emit_damage) {
  * the client's own buffer until the next visible commit. */
 void surface_drop_snapshot(surface_t* s) {
     if (s->snap != NULL)
-        surface_buf_release(s->snap_shm_id, s->snap, false);
+        surface_buf_release(s->snap_shm_id, s->snap_shm_fd, s->snap, s->shm_bytes, false);
     s->snap = NULL;
     s->snap_shm_id = -1;
+    s->snap_shm_fd = -1;
     s->snap_valid = false;
 }
 
@@ -142,15 +183,13 @@ static bool surface_snapshot(surface_t* s) {
     if (bytes64 == 0 || bytes64 > (uint64_t)0x7FFFFFFF)
         return false;
     if (s->snap == NULL) {
-        int32_t id = shm_alloc((uint32_t)bytes64);
-        if (id <= 0)
+        int32_t id = -1;
+        int fd = -1;
+        void* map = NULL;
+        if (!desk_shm_alloc((uint32_t)bytes64, &id, &fd, &map))
             return false;
-        void* map = shmat(id, 0, 0);
-        if (map == NULL || map == (void*)-1) {
-            shmctl(id, IPC_RMID, NULL);
-            return false;
-        }
         s->snap_shm_id = id;
+        s->snap_shm_fd = fd;
         s->snap = (uint32_t*)map;
     }
     size_t row = (size_t)s->stride;
@@ -387,85 +426,7 @@ void refit_windows_to_work_area(bool force_all) {
     }
 }
 
-/* Live runtime resolution switch: updates /dev/disp0 (QEMU ramfb + SHM),
- * reattaches the display graph, recomputes safe area & panel shape spans,
- * re-fits open windows inside the new work area, and notifies all clients
- * via DESK_EVT_DISPLAY_CHANGED (DESK_DISPLAY_CHG_MODE). */
-static int32_t apply_display_mode(uint32_t req_w, uint32_t req_h) {
-    uint32_t new_w = req_w & ~1u;
-    uint32_t new_h = req_h & ~1u;
-    uint32_t short_s = (new_w < new_h) ? new_w : new_h;
-    uint32_t long_s  = (new_w > new_h) ? new_w : new_h;
-    if (short_s < 320u || long_s < 480u || new_w > 3840u || new_h > 3840u ||
-        (uint64_t)new_w * (uint64_t)new_h > (uint64_t)(3840u * 2160u))
-        return DESK_ERR_INVAL;
-    if ((int32_t)new_w == g_w && (int32_t)new_h == g_h)
-        return DESK_OK;
-
-    /* Acquire g_fb_lock OUTSIDE g_lock (matching compositor lock order) BEFORE
-     * calling display_set/display_fetch_graph, so the compositor thread is
-     * guaranteed not to be reading/writing the old display SHM while fbdisplayd
-     * remaps it. */
-    pthread_mutex_unlock(&g_lock);
-    pthread_mutex_lock(&g_fb_lock);
-    pthread_mutex_lock(&g_lock);
-
-    /* Wait briefly for any in-flight scan-out flush to complete. */
-    for (int guard = 0; guard < 200 && display_busy(&g_display); guard++)
-        usleep(1000);
-
-    if (display_set("/dev/disp0", (int)new_w, (int)new_h, 32) != 0) {
-        pthread_mutex_unlock(&g_fb_lock);
-        klog("deskd: display_set(%u, %u) failed\n", new_w, new_h);
-        return DESK_ERR_STATE;
-    }
-
-    graph_t* g = display_fetch_graph(&g_display);
-    if (g == NULL || g->buffer == NULL || g->w <= 0 || g->h <= 0) {
-        pthread_mutex_unlock(&g_fb_lock);
-        klog("deskd: display_fetch_graph failed after mode switch\n");
-        return DESK_ERR_NOMEM;
-    }
-
-    g_disp_graph = g;
-    display_drop_shadow_buffer();
-    g_phys_w = g_disp_graph->w;
-    g_phys_h = g_disp_graph->h;
-    if (g_rotation == DESK_ROTATE_90 || g_rotation == DESK_ROTATE_270) {
-        g_w = g_phys_h;
-        g_h = g_phys_w;
-    } else {
-        g_w = g_phys_w;
-        g_h = g_phys_h;
-    }
-    uint32_t chg_mask = DESK_DISPLAY_CHG_MODE;
-    uint32_t old_scale = g_scale;
-    uint32_t new_scale = default_scale_for_mode(g_w, g_h);
-    if (g_scale != new_scale) {
-        g_scale = new_scale;
-        theme_apply_tokens();
-        for (int i = 0; i < MAX_WINDOWS; i++) {
-            if (g_srv.wins[i].used)
-                win_free_title_snap(&g_srv.wins[i]);
-        }
-        chg_mask |= DESK_DISPLAY_CHG_SCALE;
-    }
-    init_fb_buffers();
-    desk_shape_safe_rect(&g_shape, g_w, g_h, &g_safe);
-    shape_spans_init();
-    set_clip(0, 0, g_w, g_h);
-    pthread_mutex_unlock(&g_fb_lock);
-
-    g_ptr_x = i_clamp(g_ptr_x, 0, g_w - 1);
-    g_ptr_y = i_clamp(g_ptr_y, 0, g_h - 1);
-    g_flush_pending = false;
-    g_flush_all = true;
-    g_flush_n = 0;
-
-    /* Broadcast display/scale change first so clients update ui_scale before
-     * processing the resized WIN_CONFIGURE frames below. */
-    broadcast_display_changed(chg_mask);
-
+static void refit_windows_after_display_change(uint32_t old_scale, uint32_t new_scale) {
     /* Re-fit mapped application windows so none become stranded off-screen
      * and open windows preserve their logical size across HiDPI scale changes. */
     desk_rect_t wa = work_area();
@@ -525,9 +486,105 @@ static int32_t apply_display_mode(uint32_t req_w, uint32_t req_h) {
             win_send_configure(w);
         }
     }
+}
 
-    damage_all();
-    klog("deskd: display mode switched to %dx%d scale=%u (safe=%d,%d %dx%d)\n",
+/* Commits a display geometry change (resolution and/or rotation) described by
+ * g_disp + g_rotation. Caller holds g_fb_lock and g_lock (taken in that order).
+ * Composes the first frame before g_fb_lock is released, so a capture can never
+ * see a zeroed or stale-geometry framebuffer. compose_damage() drops g_lock
+ * while painting: re-validate connections/windows after this returns. */
+static void commit_display_geometry(uint32_t new_scale, uint32_t chg_mask) {
+    g_phys_w = g_disp.w;
+    g_phys_h = g_disp.h;
+    bool swapped = (g_rotation == DESK_ROTATE_90 || g_rotation == DESK_ROTATE_270);
+    g_w = swapped ? g_phys_h : g_phys_w;
+    g_h = swapped ? g_phys_w : g_phys_h;
+
+    uint32_t old_scale = g_scale;
+    if (g_scale != new_scale) {
+        g_scale = new_scale;
+        theme_apply_tokens();
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            if (g_srv.wins[i].used)
+                win_free_title_snap(&g_srv.wins[i]);
+        }
+        chg_mask |= DESK_DISPLAY_CHG_SCALE;
+    }
+    init_fb_buffers();
+    desk_shape_safe_rect(&g_shape, g_w, g_h, &g_safe);
+    shape_spans_init();
+    set_clip(0, 0, g_w, g_h);
+
+    g_ptr_x = i_clamp(g_ptr_x, 0, g_w - 1);
+    g_ptr_y = i_clamp(g_ptr_y, 0, g_h - 1);
+
+    /* Broadcast display/scale change first so clients update ui_scale before
+     * processing the resized WIN_CONFIGURE frames. */
+    broadcast_display_changed(chg_mask);
+    refit_windows_after_display_change(old_scale, new_scale);
+
+    g_damage_all = true;
+    g_damage_non_hud = true;
+    (void)compose_damage();
+    g_flush_all = true;
+    g_flush_n = 0;
+    g_flush_pending = true;
+    wake_compositor_locked();
+}
+
+/* Live runtime resolution switch. req_w x req_h is LOGICAL (post-rotation),
+ * matching what DESK_REQ_GET_DISPLAY reports. */
+static int32_t apply_display_mode(uint32_t req_w, uint32_t req_h) {
+    uint32_t new_w = req_w & ~1u;
+    uint32_t new_h = req_h & ~1u;
+    uint32_t short_s = (new_w < new_h) ? new_w : new_h;
+    uint32_t long_s  = (new_w > new_h) ? new_w : new_h;
+    if (short_s < 320u || long_s < 480u || new_w > 5120u || new_h > 5120u ||
+        (uint64_t)new_w * (uint64_t)new_h > (uint64_t)(5120u * 2880u))
+        return DESK_ERR_INVAL;
+
+    /* Lock order is g_fb_lock -> g_lock. Holding g_fb_lock keeps the compositor
+     * off the old scan-out buffer; drain the in-flight flush before retaking
+     * g_lock so input is not stalled behind it. */
+    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_lock(&g_fb_lock);
+    for (int guard = 0; guard < 200 && desk_be_display_busy(); guard++)
+        desk_os_sleep_us(1000u);
+    pthread_mutex_lock(&g_lock);
+
+    if ((int32_t)new_w == g_w && (int32_t)new_h == g_h) {
+        pthread_mutex_unlock(&g_fb_lock);
+        return DESK_OK;
+    }
+
+    bool swapped = (g_rotation == DESK_ROTATE_90 || g_rotation == DESK_ROTATE_270);
+    int32_t phys_w = (int32_t)(swapped ? new_h : new_w);
+    int32_t phys_h = (int32_t)(swapped ? new_w : new_h);
+
+    desk_be_display_info_t now;
+    memset(&now, 0, sizeof(now));
+    bool ok = desk_be_display_set_mode(phys_w, phys_h, &now);
+    if (now.buffer == NULL || now.w <= 0 || now.h <= 0) {
+        /* Scan-out mapping lost: keep composing off-screen at the old size
+         * rather than writing through a stale pointer. */
+        g_disp.buffer = NULL;
+        init_fb_buffers();
+        ok = false;
+    } else {
+        /* Also on failure: a rolled-back mode may have a cleared buffer. */
+        g_disp = now;
+        uint32_t scale = ok ? default_scale_for_mode(
+                swapped ? now.h : now.w, swapped ? now.w : now.h) : g_scale;
+        commit_display_geometry(scale, DESK_DISPLAY_CHG_MODE);
+    }
+    pthread_mutex_unlock(&g_fb_lock);
+
+    if (!ok) {
+        desk_os_log("deskd: display_set_mode(%d, %d) failed, staying at %dx%d\n",
+                phys_w, phys_h, g_phys_w, g_phys_h);
+        return DESK_ERR_STATE;
+    }
+    desk_os_log("deskd: display mode switched to %dx%d scale=%u (safe=%d,%d %dx%d)\n",
             g_w, g_h, g_scale, g_safe.x, g_safe.y, g_safe.w, g_safe.h);
     return DESK_OK;
 }
@@ -558,20 +615,20 @@ int32_t handle_request(conn_t* c, uint16_t type,
          * hijack shell privileges while an existing shell is connected. System
          * bridge drivers under /drivers/ (e.g. xdeskd) may coexist with the shell. */
         if ((c->conn_flags & DESK_CONN_FLAG_SHELL) != 0u) {
-            procinfo_t self_info;
+            char self_cmd[128] = {0};
             bool self_is_driver = (c->main_pid > 0 &&
-                proc_info(c->main_pid, &self_info) == 0 &&
-                strncmp(self_info.cmd, "/drivers/", 9) == 0);
+                desk_os_proc_cmd(c->main_pid, self_cmd, sizeof(self_cmd)) == 0 &&
+                strncmp(self_cmd, "/drivers/", 9) == 0);
             if (!self_is_driver) {
                 for (int i = 0; i < MAX_CONNS; i++) {
                     conn_t* other = &g_srv.conns[i];
                     if (!other->used || other == c || !other->hello_ok ||
                             (other->conn_flags & DESK_CONN_FLAG_SHELL) == 0u)
                         continue;
-                    procinfo_t oinfo;
+                    char ocmd[128] = {0};
                     bool other_is_driver = (other->main_pid > 0 &&
-                        proc_info(other->main_pid, &oinfo) == 0 &&
-                        strncmp(oinfo.cmd, "/drivers/", 9) == 0);
+                        desk_os_proc_cmd(other->main_pid, ocmd, sizeof(ocmd)) == 0 &&
+                        strncmp(ocmd, "/drivers/", 9) == 0);
                     if (!other_is_driver) {
                         c->conn_flags &= ~DESK_CONN_FLAG_SHELL;
                         break;
@@ -882,40 +939,26 @@ int32_t handle_request(conn_t* c, uint16_t type,
         const desk_req_set_display_config_t* r = (const desk_req_set_display_config_t*)p;
         if (r->display_index != 0)
             return DESK_ERR_NOSUCH;
+        /* Validate everything first so a bad scale never leaves a half-applied rotation. */
+        if ((r->change_mask & DESK_DISPLAY_CHG_ROTATION) != 0 && r->rotation > DESK_ROTATE_270)
+            return DESK_ERR_INVAL;
+        if ((r->change_mask & DESK_DISPLAY_CHG_SCALE) != 0 &&
+                (r->scale < 250u || r->scale > 8000u))
+            return DESK_ERR_INVAL;
         uint32_t changed = 0;
-        if ((r->change_mask & DESK_DISPLAY_CHG_ROTATION) != 0) {
-            if (r->rotation > DESK_ROTATE_270)
-                return DESK_ERR_INVAL;
-            if (g_rotation != r->rotation) {
-                pthread_mutex_unlock(&g_lock);
-                pthread_mutex_lock(&g_fb_lock);
-                pthread_mutex_lock(&g_lock);
-                g_rotation = r->rotation;
-                if (g_phys_w > 0 && g_phys_h > 0) {
-                    if (g_rotation == DESK_ROTATE_90 || g_rotation == DESK_ROTATE_270) {
-                        g_w = g_phys_h;
-                        g_h = g_phys_w;
-                    } else {
-                        g_w = g_phys_w;
-                        g_h = g_phys_h;
-                    }
-                    init_fb_buffers();
-                    desk_shape_safe_rect(&g_shape, g_w, g_h, &g_safe);
-                    shape_spans_init();
-                    set_clip(0, 0, g_w, g_h);
-                }
-                pthread_mutex_unlock(&g_fb_lock);
-                if (g_phys_w > 0 && g_phys_h > 0) {
-                    g_ptr_x = i_clamp(g_ptr_x, 0, g_w - 1);
-                    g_ptr_y = i_clamp(g_ptr_y, 0, g_h - 1);
-                    refit_windows_to_work_area(true);
-                }
+        if ((r->change_mask & DESK_DISPLAY_CHG_ROTATION) != 0 && g_rotation != r->rotation) {
+            pthread_mutex_unlock(&g_lock);
+            pthread_mutex_lock(&g_fb_lock);
+            pthread_mutex_lock(&g_lock);
+            g_rotation = r->rotation;
+            if (g_disp.w > 0 && g_disp.h > 0)
+                commit_display_geometry(g_scale,
+                        DESK_DISPLAY_CHG_ROTATION | DESK_DISPLAY_CHG_MODE);
+            else
                 changed |= DESK_DISPLAY_CHG_ROTATION | DESK_DISPLAY_CHG_MODE;
-            }
+            pthread_mutex_unlock(&g_fb_lock);
         }
         if ((r->change_mask & DESK_DISPLAY_CHG_SCALE) != 0) {
-            if (r->scale < 250u || r->scale > 8000u)
-                return DESK_ERR_INVAL;
             if (g_scale != r->scale) {
                 g_scale = r->scale;
                 theme_apply_tokens();
@@ -977,15 +1020,16 @@ int32_t handle_request(conn_t* c, uint16_t type,
         bool want_dma = (r->flags & DESK_SURFACE_FLAG_GPU_DMA) != 0 &&
                 g_g2d_available && g_g2d_blit_supported;
         int32_t shm_id = -1, back_shm_id = -1;
+        int shm_fd = -1, back_shm_fd = -1;
         void* map = NULL;
         void* back_map = NULL;
-        ewokos_addr_t phy0 = 0, phy1 = 0;
+        uint64_t phy0 = 0, phy1 = 0;
         bool gpu_dma = false;
 
         if (want_dma) {
-            int tmp_id = -1;
+            int32_t tmp_id = -1;
             uint32_t* tmp_px = NULL;
-            if (g2d_shm_alloc_phy((uint32_t)bytes64, &tmp_id, &tmp_px, &phy0) == G2D_OK &&
+            if (desk_be_g2d_shm_alloc((uint32_t)bytes64, &tmp_id, &tmp_px, &phy0) &&
                     tmp_id > 0 && tmp_px != NULL) {
                 shm_id = tmp_id;
                 map = tmp_px;
@@ -993,36 +1037,26 @@ int32_t handle_request(conn_t* c, uint16_t type,
             }
         }
         if (map == NULL) {
-            shm_id = shm_alloc((uint32_t)bytes64);
-            if (shm_id <= 0)
+            if (!desk_shm_alloc((uint32_t)bytes64, &shm_id, &shm_fd, &map))
                 return DESK_ERR_NOMEM;
-            map = shmat(shm_id, 0, 0);
-            if (map == NULL || map == (void*)-1) {
-                shmctl(shm_id, IPC_RMID, NULL);
-                return DESK_ERR_NOMEM;
-            }
         }
         memset(map, 0, (size_t)bytes64);
 
         if (want_dbl) {
             if (gpu_dma) {
-                int tmp_id = -1;
+                int32_t tmp_id = -1;
                 uint32_t* tmp_px = NULL;
-                if (g2d_shm_alloc_phy((uint32_t)bytes64, &tmp_id, &tmp_px, &phy1) == G2D_OK &&
+                if (desk_be_g2d_shm_alloc((uint32_t)bytes64, &tmp_id, &tmp_px, &phy1) &&
                         tmp_id > 0 && tmp_px != NULL) {
                     back_shm_id = tmp_id;
                     back_map = tmp_px;
                 }
             }
             if (back_map == NULL) {
-                back_shm_id = shm_alloc((uint32_t)bytes64);
-                if (back_shm_id > 0) {
-                    back_map = shmat(back_shm_id, 0, 0);
-                    if (back_map == NULL || back_map == (void*)-1) {
-                        shmctl(back_shm_id, IPC_RMID, NULL);
-                        back_shm_id = -1;
-                        back_map = NULL;
-                    }
+                if (!desk_shm_alloc((uint32_t)bytes64, &back_shm_id, &back_shm_fd, &back_map)) {
+                    back_shm_id = -1;
+                    back_shm_fd = -1;
+                    back_map = NULL;
                 }
             }
             if (back_map != NULL) {
@@ -1041,12 +1075,15 @@ int32_t handle_request(conn_t* c, uint16_t type,
         s->h = r->height;
         s->stride = stride;
         s->format = fmt;
+        s->shm_bytes = (uint32_t)bytes64;
         s->flags = (r->flags & (DESK_SURFACE_FLAG_OPAQUE | DESK_SURFACE_FLAG_ALPHA | DESK_SURFACE_FLAG_NO_SNAPSHOT));
         if (want_dbl) s->flags |= DESK_SURFACE_FLAG_DOUBLE_BUFFER;
         if (gpu_dma) s->flags |= DESK_SURFACE_FLAG_GPU_DMA;
         s->shm_id = shm_id;
+        s->shm_fd = shm_fd;
         s->px = (uint32_t*)map;
         s->back_shm_id = back_shm_id;
+        s->back_shm_fd = back_shm_fd;
         s->back_px = (uint32_t*)back_map;
         s->front_idx = 0;
         s->double_buffered = want_dbl;
@@ -1054,6 +1091,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
         s->phy_addr[1] = phy1;
         s->gpu_dma = gpu_dma;
         s->snap_shm_id = -1;
+        s->snap_shm_fd = -1;
         s->snap = NULL;
         s->snap_valid = false;
         s->committed = false;
@@ -1071,6 +1109,10 @@ int32_t handle_request(conn_t* c, uint16_t type,
         out->desc.reserved[1] = gpu_dma ? 1u : 0u;
         out->surface_id = s->id;
         *rep_len = sizeof(*out);
+        if (s->shm_fd >= 0)
+            desk_be_reply_attach_fd(c, s->shm_fd);
+        if (want_dbl && s->back_shm_fd >= 0)
+            desk_be_reply_attach_fd(c, s->back_shm_fd);
         return DESK_OK;
     }
     case DESK_REQ_SURFACE_DESTROY: {
@@ -1104,6 +1146,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 surface_snapshot(s);
         }
         s->committed = true;
+        s->commit_gen++;
         s->pending_frame = true;
         s->pending_frame_id = r->frame_id;
         g_frames_pending = true;
@@ -1127,9 +1170,9 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 if (w->type == DESK_WIN_TYPE_NOTIFICATION &&
                         strcmp(w->title, "virtual-keyboard") == 0) {
                     int32_t from_ty = (g_h > w->y) ? (g_h - w->y) : (w->h + 20);
-                    desk_anim_start_slide_in(&w->anim, from_ty, 240u, kernel_tic_ms(0));
+                    desk_anim_start_slide_in(&w->anim, from_ty, 240u, desk_os_time_ms());
                 } else {
-                    desk_anim_start_open(&w->anim, 220u, kernel_tic_ms(0));
+                    desk_anim_start_open(&w->anim, 220u, desk_os_time_ms());
                 }
                 damage_win(w);
             } else if (w->mapped && w->state != DESK_WIN_STATE_MINIMIZED &&
@@ -1379,7 +1422,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
                     }
                 } else if (w->has_committed) {
                     w->title_snap_key = 0;
-                    desk_anim_start_open(&w->anim, 220u, kernel_tic_ms(0));
+                    desk_anim_start_open(&w->anim, 220u, desk_os_time_ms());
                 } else {
                     w->pending_open_anim = true;
                 }
@@ -1387,7 +1430,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
                     strcmp(w->title, "virtual-keyboard") == 0) {
                 if (w->has_committed) {
                     int32_t from_ty = (g_h > w->y) ? (g_h - w->y) : (w->h + 20);
-                    desk_anim_start_slide_in(&w->anim, from_ty, 240u, kernel_tic_ms(0));
+                    desk_anim_start_slide_in(&w->anim, from_ty, 240u, desk_os_time_ms());
                 } else {
                     w->pending_open_anim = true;
                 }
@@ -1874,7 +1917,8 @@ int32_t handle_request(conn_t* c, uint16_t type,
         } else {
             w->epoch++;
         }
-        win_info_changed(w);
+        if (!(g_resizing && g_resize_win == w))
+            win_info_changed(w);
         /* If a deferred Genie-in restore was waiting for a surface to re-attach
          * and the newly bound surface already has committed pixels, launch the
          * Genie animation immediately; otherwise SURFACE_COMMIT will launch it. */
@@ -1884,11 +1928,13 @@ int32_t handle_request(conn_t* c, uint16_t type,
             w->pending_open_anim = false;
             win_start_genie_restore(w);
             damage_win(w);
-        } else if (ns->committed || old != NULL) {
-            /* Avoid flashing an uncommitted buffer when re-attaching after a
-             * background SHM reclaim; the immediately following SURFACE_COMMIT
-             * will damage the window once painted pixels are ready. */
-            damage_all();
+        } else if (ns->committed || (old != NULL && !(g_resizing && g_resize_win == w))) {
+            /* Only this window's pixels changed; damaging the whole screen
+             * during live resize needlessly repaints menubar/dock/panels.
+             * During interactive resize, an uncommitted swap will be followed
+             * immediately by SURFACE_COMMIT which damages only the content rect
+             * (avoiding a redundant shadow + frame recompose per resize step). */
+            damage_win(w);
         }
         return DESK_OK;
     }
@@ -2378,7 +2424,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
         }
         damage_win(w);
         desk_anim_set(&w->anim, r->flags, r->tx, r->ty, r->scale_x, r->scale_y,
-                r->opacity, r->duration_ms, kernel_tic_ms(0));
+                r->opacity, r->duration_ms, desk_os_time_ms());
         damage_win(w);
         return DESK_OK;
     }
@@ -2432,7 +2478,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
             return DESK_OK;
         }
         case DESK_INJECT_TOUCH: {
-            touch_mt_evt_t frame;
+            desk_in_touch_frame_t frame;
             memset(&frame, 0, sizeof(frame));
             frame.x_max = (uint16_t)(g_w > 0 ? g_w : 1);
             frame.y_max = (uint16_t)(g_h > 0 ? g_h : 1);
@@ -2480,6 +2526,7 @@ int32_t handle_request(conn_t* c, uint16_t type,
             if (c->cap_last_fb_seq == g_fb_seq &&
                     c->cap_last_w == fw && c->cap_last_h == fh) {
                 c->cap_shm_last_us = perf_now_us();
+                g_last_capture_us = c->cap_shm_last_us;
                 desk_rep_capture_frame_t* out = (desk_rep_capture_frame_t*)rep;
                 memset(out, 0, sizeof(*out));
                 out->shm_id = c->cap_shm_id;
@@ -2489,6 +2536,8 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 out->format = DESK_FORMAT_XRGB8888;
                 out->flags  = DESK_CAPTURE_REP_UNCHANGED;
                 *rep_len = sizeof(*out);
+                if (c->cap_shm_fd >= 0)
+                    desk_be_reply_attach_fd(c, c->cap_shm_fd);
                 return DESK_OK;
             }
         }
@@ -2557,30 +2606,29 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 (want_copyrect ? (uint32_t)sizeof(desk_capture_copyrect_t) : 0u);
         if (c->cap_shm_px == NULL || bytes > c->cap_shm_bytes ||
                 (c->cap_shm_bytes >= (256u * 1024u) && bytes <= c->cap_shm_bytes / 2u)) {
-            if (c->cap_shm_px != NULL || c->cap_shm_id > 0) {
-                shm_free(c->cap_shm_id, c->cap_shm_px);
+            if (c->cap_shm_px != NULL || c->cap_shm_id > 0 || c->cap_shm_fd >= 0) {
+                desk_shm_free(c->cap_shm_id, c->cap_shm_fd, c->cap_shm_px, c->cap_shm_bytes);
                 c->cap_shm_px = NULL;
                 c->cap_shm_id = -1;
+                c->cap_shm_fd = -1;
                 c->cap_shm_bytes = 0;
                 c->cap_last_fb_seq = 0;
                 c->cap_track_win_id = 0;
             }
-            int32_t sid = shm_alloc(bytes);
-            if (sid <= 0) {
-                cap_rc = DESK_ERR_NOMEM;
-                goto capture_done;
-            }
-            uint32_t* ptr = (uint32_t*)shmat(sid, 0, 0);
-            if (ptr == NULL || ptr == (void*)-1) {
-                shm_free(sid, NULL);
+            int32_t sid = -1;
+            int sfd = -1;
+            void* ptr = NULL;
+            if (!desk_shm_alloc(bytes, &sid, &sfd, &ptr)) {
                 cap_rc = DESK_ERR_NOMEM;
                 goto capture_done;
             }
             c->cap_shm_id = sid;
-            c->cap_shm_px = ptr;
+            c->cap_shm_fd = sfd;
+            c->cap_shm_px = (uint32_t*)ptr;
             c->cap_shm_bytes = bytes;
         }
         c->cap_shm_last_us = perf_now_us();
+        g_last_capture_us = c->cap_shm_last_us;
         uint32_t rep_flags = 0;
         bool had_prev_frame = (target_win_id <= 0 &&
                 c->cap_last_w == dst_w && c->cap_last_h == dst_h &&
@@ -2619,28 +2667,13 @@ int32_t handle_request(conn_t* c, uint16_t type,
                 uint32_t cy1 = ty1 << 6;
                 if (cx1 > dst_w) cx1 = dst_w;
                 if (cy1 > dst_h) cy1 = dst_h;
-                if (cx0 == 0 && cx1 == dst_w && src_stride_px == dst_w) {
-                    desk_simd_memcpy(c->cap_shm_px + (size_t)cy0 * dst_w,
-                                     src_px + (size_t)cy0 * src_stride_px,
-                                     (size_t)(cy1 - cy0) * (size_t)dst_w * 4u);
-                } else {
-                    size_t row_bytes = (size_t)(cx1 - cx0) * 4u;
-                    for (uint32_t y = cy0; y < cy1; y++) {
-                        desk_simd_memcpy(c->cap_shm_px + (size_t)y * dst_w + cx0,
-                                         src_px + (size_t)y * src_stride_px + cx0,
-                                         row_bytes);
-                    }
-                }
+                cap_copy_rect_mt(c->cap_shm_px, dst_w, src_px, src_stride_px,
+                        cx0, cy0, cx1 - cx0, cy1 - cy0);
                 if (tx1 <= 127u && ty1 <= 127u)
                     rep_flags = DESK_CAPTURE_DIRTY_PACK(tx0, ty0, tx1, ty1);
-            } else if (src_stride_px == dst_w) {
-                desk_simd_memcpy(c->cap_shm_px, src_px, (size_t)dst_w * (size_t)dst_h * 4u);
             } else {
-                for (uint32_t y = 0; y < dst_h; y++) {
-                    desk_simd_memcpy(c->cap_shm_px + y * dst_w,
-                                     src_px + y * src_stride_px,
-                                     (size_t)dst_w * 4u);
-                }
+                cap_copy_rect_mt(c->cap_shm_px, dst_w, src_px, src_stride_px,
+                        0, 0, dst_w, dst_h);
             }
         } else {
             uint32_t step_x = (src_w << 16) / dst_w;
@@ -2748,6 +2781,8 @@ int32_t handle_request(conn_t* c, uint16_t type,
         out->format = src_fmt;
         out->flags = rep_flags;
         *rep_len = sizeof(*out);
+        if (c->cap_shm_fd >= 0)
+            desk_be_reply_attach_fd(c, c->cap_shm_fd);
 
 capture_done:
         if (fb_locked)

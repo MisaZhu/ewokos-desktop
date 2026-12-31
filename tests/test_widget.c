@@ -160,12 +160,65 @@ static void test_draw_bar_and_clipping(void) {
     free(buf);
 }
 
+static void test_fluent_theme_chrome_bar(void) {
+    const int32_t W = 320;
+    const int32_t H = 160;
+    uint32_t* buf = (uint32_t*)calloc((size_t)(W * H), sizeof(uint32_t));
+    CHECK(buf != NULL);
+    if (!buf) return;
+
+    const uint32_t BG = 0xFF10141Au;
+    for (int32_t i = 0; i < W * H; i++) buf[i] = BG;
+
+    gfx_t fb = { buf, (uint32_t)W, (uint32_t)H, (uint32_t)W };
+    desk_rect_t win = { 60, 70, 200, 80 };
+    desk_rect_t wa  = { 0, 0, W, H };
+    desk_widget_layout_t lo;
+    desk_widget_compute_layout(&win, &wa, &lo);
+
+    desk_widget_style_t st;
+    desk_widget_style_from_theme(0xFFFF5F57u, 0x000000u, true, false, &st);
+    CHECK(st.bar_style == DESK_WIDGET_BAR_MACOS);
+
+    /* Apply Windows 11 Fluent caption chrome (btn_style = 1, widget_radius = 16 @ 2x) */
+    desk_widget_style_apply_chrome(&st, 1u, 16, 0xFFC42B1Cu, 0xFFFFFFFFu, 0xFFF5F5F5u,
+            true, false);
+    CHECK(st.bar_style == DESK_WIDGET_BAR_FLUENT);
+    CHECK(st.bar_radius >= 4 && st.bar_radius <= 6);
+    CHECK(st.close_hover == 0xFFC42B1Cu);
+
+    desk_widget_draw_bar(&fb,
+            lo.damage.x, lo.damage.y,
+            lo.damage.x + lo.damage.w, lo.damage.y + lo.damage.h,
+            &lo, &st, true, false, true);
+
+    uint32_t pill_px = buf[(lo.bar.y + lo.bar.h / 2) * W + (lo.bar.x + lo.bar.w / 2)];
+    uint32_t close_px = buf[lo.close_cy * W + lo.close_cx];
+    CHECK(pill_px != BG);
+    CHECK(close_px != BG);
+    CHECK(close_px != pill_px);
+
+    int leaks = 0;
+    for (int32_t y = 0; y < H; y++) {
+        for (int32_t x = 0; x < W; x++) {
+            bool inside = (x >= lo.damage.x && x < lo.damage.x + lo.damage.w &&
+                           y >= lo.damage.y && y < lo.damage.y + lo.damage.h);
+            if (!inside && buf[y * W + x] != BG)
+                leaks++;
+        }
+    }
+    CHECK(leaks == 0);
+
+    free(buf);
+}
+
 int main(void) {
     test_layout_above_centered();
     test_layout_top_edge_flip();
     test_layout_small_and_large_widgets();
     test_hit_bar();
     test_draw_bar_and_clipping();
+    test_fluent_theme_chrome_bar();
     printf("test_widget: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

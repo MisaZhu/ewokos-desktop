@@ -41,7 +41,7 @@ The first request on every connection MUST be `DESK_REQ_HELLO` (`0x0001`):
 ### 4.1 Display, Power, Theme & Insets (`0x00xx`)
 - `DESK_REQ_GET_DISPLAY` (`0x0002`) -> `desk_display_t` (136 B): logical `width`/`height` (post-rotation), `rotation`, `scale` (x1000; phone high-DPI defaults to 3000 = 3.0x, desktop 2752x2064 defaults to 2000 = 2.0x), `dpi_x`/`dpi_y`, `refresh_hz`, `flags`, `shape` (`RECT`/`ROUND`/`ROUNDED_RECT`), safe rect.
 - `DESK_REQ_SET_DISPLAY_CONFIG` (`0x0004`, Shell): runtime rotation (`0/90/180/270`) and scale. Emits `DESK_EVT_DISPLAY_CHANGED`.
-- `DESK_REQ_SET_DISPLAY_MODE` (`0x0005`): runtime resolution switch. Emits `DESK_EVT_DISPLAY_CHANGED`.
+- `DESK_REQ_SET_DISPLAY_MODE` (`0x0005`): runtime resolution switch; `width`/`height` are logical (post-rotation), as reported by `GET_DISPLAY`. Emits `DESK_EVT_DISPLAY_CHANGED`.
 - `DESK_REQ_SET_DISPLAY_POWER` (`0x0006`, Shell/privileged): `ON`/`DIM`/`OFF`. Emits `DESK_EVT_DISPLAY_POWER`.
 - `DESK_REQ_SET_THEME` (`0x0007`, v1.3 Shell/privileged) & `DESK_REQ_GET_THEME` (`0x0008`, v1.3): protocol-native theme/accent/color-scheme update & query (replaces `/tmp` file polling). Broadcasts `DESK_EVT_THEME_CHANGED`.
 - `DESK_REQ_SET_INSETS` (`0x0009`, v1.3 Shell/IME): publishes dynamic safe-area insets (`safe_top/bottom/left/right`) and software `keyboard_height` / `keyboard_anim_ms`. Broadcasts `DESK_EVT_INSETS_CHANGED` (`0x800B`).

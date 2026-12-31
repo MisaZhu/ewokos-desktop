@@ -198,6 +198,7 @@ static const tok_def_t k_defaults[] = {
     { "--color-scheme",               TK_STR,   "dark",      false, false },
     { "--allow-accent-override",      TK_STR,   "true",      false, false },
     { "--radius-card",                TK_PX,    "10px",      false, false },
+    { "--radius-widget",              TK_PX,    "22px",      false, false },
     { "--radius-control",             TK_PX,    "8px",       false, false },
     { "--radius-pill",                TK_PX,    "10px",      false, false },
     { "--bg-window",                  TK_COLOR, "#161619",   false, false },
@@ -1009,6 +1010,8 @@ void dui_theme_resolve_app_current(dui_app_theme_t* out) {
     out->is_light = (strcmp(scheme, "light") == 0);
     out->win_radius = dui_theme_px("--win-radius");
     if (out->win_radius < 0) out->win_radius = 20;
+    out->widget_radius = dui_theme_px("--radius-widget");
+    if (out->widget_radius < 0) out->widget_radius = out->win_radius;
 
     out->bg_window         = dui_theme_color("--bg-window");
     out->bg_titlebar       = dui_theme_color("--bg-titlebar");

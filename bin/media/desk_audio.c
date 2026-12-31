@@ -19,7 +19,11 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+#if defined(DESK_OS_EWOKOS)
 #include <ewoksys/klog.h>
+#else
+#define MINIMP3_IMPLEMENTATION
+#endif
 #include <minimp3/minimp3.h>
 #include "desk.h"
 #include "desk/client.h"

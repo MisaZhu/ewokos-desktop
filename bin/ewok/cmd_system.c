@@ -5,12 +5,42 @@
 #include <string.h>
 #include <unistd.h>
 
-#ifdef __ewokos__
+#ifdef EWOK_HAVE_LIBDESK
 #include <desk/client.h>
+#endif
+
+#ifdef __ewokos__
 #include <ewoksys/proc.h>
 #include <ewoksys/syscall.h>
 #include <procinfo.h>
+#elif defined(__linux__)
+#include <ctype.h>
+#include <dirent.h>
 #endif
+
+static const char* ewok_os_name(void) {
+#if defined(__ewokos__)
+    return "EwokOS";
+#elif defined(__linux__)
+    return "Linux";
+#elif defined(__APPLE__)
+    return "macOS";
+#else
+    return "POSIX";
+#endif
+}
+
+static const char* ewok_arch_name(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#elif defined(__x86_64__) || defined(_M_X64)
+    return "x86_64";
+#elif defined(__riscv)
+    return "riscv64";
+#else
+    return "unknown";
+#endif
+}
 
 int cmd_system_info(const ewok_ctx_t* ctx) {
     ewok_registry_t reg;
@@ -26,8 +56,8 @@ int cmd_system_info(const ewok_ctx_t* ctx) {
     jbuf_t jb;
     jbuf_init(&jb, 256);
     jbuf_putc(&jb, '{');
-    jbuf_json_kv_str(&jb, "os", "EwokOS", false);
-    jbuf_json_kv_str(&jb, "arch", "aarch64", true);
+    jbuf_json_kv_str(&jb, "os", ewok_os_name(), false);
+    jbuf_json_kv_str(&jb, "arch", ewok_arch_name(), true);
     jbuf_json_kv_str(&jb, "cliVersion", EWOK_CLI_VERSION, true);
     jbuf_json_kv_int(&jb, "uptimeMs", (int64_t)up_ms, true);
     jbuf_json_kv_int(&jb, "packages", reg.pkg_count, true);
@@ -37,8 +67,9 @@ int cmd_system_info(const ewok_ctx_t* ctx) {
 
     char human[256];
     snprintf(human, sizeof(human),
-             "EwokOS (aarch64) | ewok-cli %s | uptime %llus | %d packages, %d entities (%d running)",
-             EWOK_CLI_VERSION, (unsigned long long)(up_ms / 1000u),
+             "%s (%s) | ewok-cli %s | uptime %llus | %d packages, %d entities (%d running)",
+             ewok_os_name(), ewok_arch_name(), EWOK_CLI_VERSION,
+             (unsigned long long)(up_ms / 1000u),
              reg.pkg_count, reg.count, live_inst);
     ewok_emit_ok(ctx, jb.data, human);
 
@@ -83,6 +114,67 @@ int cmd_system_procs(const ewok_ctx_t* ctx) {
         n++;
     }
     free(procs);
+#elif defined(__linux__)
+    DIR* proc_dir = opendir("/proc");
+    if (proc_dir != NULL) {
+        struct dirent* de;
+        while ((de = readdir(proc_dir)) != NULL) {
+            if (!isdigit((unsigned char)de->d_name[0])) continue;
+            int pid = atoi(de->d_name);
+            if (pid <= 0) continue;
+            char stat_path[64], cmd_path[64];
+            snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", pid);
+            snprintf(cmd_path, sizeof(cmd_path), "/proc/%d/cmdline", pid);
+            char* sbuf = ewok_read_file(stat_path, NULL);
+            if (!sbuf) continue;
+            int ppid = 0;
+            char state_ch = '?';
+            char comm[64] = {0};
+            char* lp = strchr(sbuf, '(');
+            char* rp = strrchr(sbuf, ')');
+            if (lp && rp && rp > lp) {
+                size_t cl = (size_t)(rp - lp - 1);
+                if (cl >= sizeof(comm)) cl = sizeof(comm) - 1;
+                memcpy(comm, lp + 1, cl);
+                comm[cl] = '\0';
+                (void)sscanf(rp + 2, "%c %d", &state_ch, &ppid);
+            }
+            free(sbuf);
+            const char* st = (state_ch == 'R') ? "running" :
+                             (state_ch == 'S' || state_ch == 'I') ? "sleeping" :
+                             (state_ch == 'Z') ? "zombie" :
+                             (state_ch == 'D') ? "block" : "wait";
+            size_t clen = 0;
+            char* cbuf = ewok_read_file(cmd_path, &clen);
+            char cmd[192] = {0};
+            if (cbuf && clen > 0) {
+                size_t copy = clen < sizeof(cmd) - 1 ? clen : sizeof(cmd) - 1;
+                for (size_t k = 0; k < copy; k++)
+                    cmd[k] = (cbuf[k] == '\0') ? ' ' : cbuf[k];
+                while (copy > 0 && cmd[copy - 1] == ' ') copy--;
+                cmd[copy] = '\0';
+            }
+            free(cbuf);
+            if (cmd[0] == '\0')
+                snprintf(cmd, sizeof(cmd), "[%s]", comm);
+
+            if (n > 0) jbuf_putc(&jb, ',');
+            jbuf_putc(&jb, '{');
+            jbuf_json_kv_int(&jb, "pid", pid, false);
+            jbuf_json_kv_int(&jb, "ppid", ppid, true);
+            jbuf_json_kv_str(&jb, "state", st, true);
+            jbuf_json_kv_str(&jb, "cmd", cmd, true);
+            jbuf_putc(&jb, '}');
+
+            char p1[16], p2[16];
+            snprintf(p1, sizeof(p1), "%d", pid);
+            snprintf(p2, sizeof(p2), "%d", ppid);
+            const char* row[] = { p1, p2, st, cmd };
+            ewok_tbl_add_row(&tbl, row);
+            n++;
+        }
+        closedir(proc_dir);
+    }
 #endif
     jbuf_putc(&jb, ']');
 
@@ -101,12 +193,33 @@ int cmd_system_procs(const ewok_ctx_t* ctx) {
 
 int cmd_system_display(const ewok_ctx_t* ctx) {
     uint32_t w = 0, h = 0, scale = 1000, rot = 0;
-#ifdef __ewokos__
+    const char* mode_str = ewok_ctx_get_kv(ctx, "mode");
+    if (!mode_str && ctx->npos >= 1)
+        mode_str = ctx->pos[0];
+
+#ifdef EWOK_HAVE_LIBDESK
     desk_conn_t* dc = desk_connect(NULL);
     if (!dc) {
         ewok_emit_err(ctx, EWOK_EXIT_RUNTIME, "deskd_unavailable",
                       "failed to connect to deskd", NULL);
         return EWOK_EXIT_RUNTIME;
+    }
+    if (mode_str && mode_str[0]) {
+        unsigned int req_w = 0, req_h = 0;
+        if (sscanf(mode_str, "%ux%u", &req_w, &req_h) != 2 ||
+            req_w < 320 || req_h < 240 || req_w > 5120 || req_h > 5120) {
+            desk_disconnect(dc);
+            ewok_emit_err(ctx, EWOK_EXIT_PARAMS, "invalid_mode",
+                          "expected --mode <width>x<height> (e.g. 920x540)", NULL);
+            return EWOK_EXIT_PARAMS;
+        }
+        int32_t rc = desk_set_display_mode(dc, 0, req_w, req_h);
+        if (rc != 0) {
+            desk_disconnect(dc);
+            ewok_emit_err(ctx, EWOK_EXIT_RUNTIME, "display_mode_failed",
+                          "failed to set display mode", NULL);
+            return EWOK_EXIT_RUNTIME;
+        }
     }
     desk_display_t di;
     if (desk_get_display(dc, 0, &di) == 0) {
@@ -116,6 +229,8 @@ int cmd_system_display(const ewok_ctx_t* ctx) {
         rot = di.rotation;
     }
     desk_disconnect(dc);
+#else
+    (void)mode_str;
 #endif
     jbuf_t jb;
     jbuf_init(&jb, 128);

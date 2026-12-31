@@ -7198,3 +7198,443 @@ mount(App);
         read_texts(&live_tree)
     );
 }
+
+#[test]
+fn weather_widget_tracks_theme_radius_transparent_bg_and_dynamic_resize() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let apps_root = manifest_dir.join("../../apps");
+    let code = bundle_app_with_shared(&apps_root.join("weather-widget/WeatherWidget.tsx"))
+        .expect("bundle weather-widget");
+
+    let viewport = Size::new(Points(480.0), Points(480.0));
+    let text_engine = EwokTextEngine::default();
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+    let host = nsh_engine::HostChannel::new();
+    let host_ctrl = host.clone();
+    host.handle("ewok.display.info", |c| {
+        c.resolve(serde_json::json!({ "width": 1280, "height": 800, "scale": 2.0 }));
+    });
+    host.handle("ewok.fs.read", |c| c.resolve(serde_json::json!({ "ok": false })));
+    host.handle("ewok.theme.resolve", |c| c.resolve(serde_json::json!({ "ok": false })));
+    host.handle("ewok.state.load", |c| c.resolve(serde_json::json!({ "ok": false })));
+    host.handle("ewok.state.save", |c| c.resolve(serde_json::json!({ "ok": true })));
+
+    let wrapped = format!(
+        "globalThis.__EWOK_ROOT_ENTITY = {{ id: \"os.widget.Weather\", type: \"widget\" }};\n{code}"
+    );
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(wrapped)));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(480, 480, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host;
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start engine");
+    let ctl = engine.control();
+    for _ in 0..8 {
+        settle(&tree, &ctl, &mut engine);
+    }
+
+    let find_card_radius_and_size = |tree: &Arc<Mutex<ViewTree>>| -> Option<(f32, f32, f32)> {
+        let t = tree.lock().unwrap();
+        t.nodes
+            .values()
+            .filter(|n| n.frame.size.width.0 >= 140.0 && n.frame.size.height.0 >= 140.0 && n.style.overflow_hidden)
+            .map(|n| (n.style.border_radius.0, n.frame.size.width.0, n.frame.size.height.0))
+            .next()
+    };
+
+    // 1. Default macOS theme uses --radius-widget = 22pt and harmonious 212x212 size
+    let (r_mac, w0, h0) = find_card_radius_and_size(&tree).expect("weather card mounted");
+    assert!((r_mac - 22.0).abs() < 0.5, "expected macOS widget radius 22, got {r_mac}");
+    assert!((w0 - 212.0).abs() < 1.0 && (h0 - 212.0).abs() < 1.0, "expected initial 212x212, got {w0}x{h0}");
+
+    // Verify large skeuomorphic sun & volumetric cloud layers are mounted in sunny scene
+    {
+        let t = tree.lock().unwrap();
+        let big_imgs: Vec<(f32, f32)> = t
+            .nodes
+            .values()
+            .filter(|n| n.image.is_some() && n.frame.size.width.0 >= 120.0)
+            .map(|n| (n.frame.size.width.0, n.frame.size.height.0))
+            .collect();
+        assert!(
+            big_imgs.len() >= 4,
+            "expected sky + far cloud + large sun + large near cloud (>=4 big images), got {:?}",
+            big_imgs
+        );
+    }
+
+    // Verify interactive multi-depth parallax layers exist
+    let snapshot_image_xs = |tree: &Arc<Mutex<ViewTree>>| -> Vec<(f32, f32)> {
+        let t = tree.lock().unwrap();
+        let mut out: Vec<(f32, f32)> = t
+            .nodes
+            .values()
+            .filter(|n| n.image.is_some() && n.frame.size.width.0 >= 100.0 && n.frame.size.width.0 < 220.0)
+            .map(|n| (n.frame.size.width.0, n.frame.origin.x.0))
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    };
+    let before_parallax = snapshot_image_xs(&tree);
+    assert!(before_parallax.len() >= 3, "expected >=3 parallax hero layers: {:?}", before_parallax);
+
+    // Verify all 4 scenes (sunny, rain, snow, night) mount cleanly without layout overflow
+    for sc in ["rain", "snow", "night", "sunny"] {
+        let _ = host_ctrl.send(
+            "ewok.entity.controlRequest",
+            serde_json::json!({ "reqId": format!("sc-{sc}"), "action": "setScene", "payload": { "scene": sc } }),
+        );
+        for _ in 0..4 {
+            settle(&tree, &ctl, &mut engine);
+        }
+        let t = tree.lock().unwrap();
+        for n in t.nodes.values().filter(|n| n.text.is_some()) {
+            assert!(
+                n.frame.size.width.0 <= 212.5 && n.frame.size.height.0 <= 212.5,
+                "[{sc}] text node {:?} oversized: {:?}",
+                n.text,
+                n.frame
+            );
+        }
+    }
+
+    // 2. Switching theme to Windows 11 updates widget corner radius to 8pt in real time
+    let _ = host_ctrl.send(
+        "ewok.settings.changed",
+        serde_json::json!({ "theme": "win11", "style": "dark" }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    let (r_win11, _, _) = find_card_radius_and_size(&tree).expect("weather card under win11");
+    assert!((r_win11 - 8.0).abs() < 0.5, "expected Win11 Fluent widget radius 8, got {r_win11}");
+
+    // 3. Resizing widget window via ewok.window.resized updates widget geometry dynamically
+    let _ = host_ctrl.send(
+        "ewok.window.resized",
+        serde_json::json!({ "width": 340, "height": 180 }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    let (r_after_resize, w1, h1) = find_card_radius_and_size(&tree).expect("weather card after resize");
+    assert!((r_after_resize - 8.0).abs() < 0.5, "expected Win11 radius preserved after resize, got {r_after_resize}");
+    assert!((w1 - 340.0).abs() < 1.0 && (h1 - 180.0).abs() < 1.0, "expected resized 340x180, got {w1}x{h1}");
+
+    // 4. Transparent background mode paints with TRANSPARENT_CLEAR_ARGB and removes sky backdrop image
+    let mut src_images = SourceImageCache::default();
+    let mut img_table = ImageTable::new();
+    let count_images = |frame: &nsh_platform_ewokos::paint::PaintedFrame| {
+        frame.ops.iter().filter(|c| matches!(c, nsh_platform_ewokos::paint::DrawCmd::Image { .. })).count()
+    };
+    let opaque_imgs = {
+        let t = tree.lock().unwrap();
+        let f = nsh_platform_ewokos::paint::paint_root(
+            &t,
+            main_root(&t),
+            (480.0, 480.0),
+            true,
+            &text_engine,
+            None,
+            &mut src_images,
+            &mut img_table,
+        );
+        assert_eq!(f.clear, nsh_platform_ewokos::paint::TRANSPARENT_CLEAR_ARGB);
+        count_images(&f)
+    };
+    let _ = host_ctrl.send(
+        "ewok.entity.controlRequest",
+        serde_json::json!({
+            "reqId": "t-1",
+            "action": "setTransparent",
+            "payload": { "transparent": true }
+        }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    let transparent_imgs = {
+        let t = tree.lock().unwrap();
+        let f = nsh_platform_ewokos::paint::paint_root(
+            &t,
+            main_root(&t),
+            (480.0, 480.0),
+            true,
+            &text_engine,
+            None,
+            &mut src_images,
+            &mut img_table,
+        );
+        assert_eq!(f.clear, nsh_platform_ewokos::paint::TRANSPARENT_CLEAR_ARGB);
+        count_images(&f)
+    };
+    assert!(
+        transparent_imgs < opaque_imgs,
+        "expected transparent background mode to omit sky card image (opaque={opaque_imgs}, transparent={transparent_imgs})"
+    );
+}
+
+#[test]
+fn sysmon_widget_renders_live_telemetry_themes_modes_resize_and_transparent_hud() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let apps_root = manifest_dir.join("../../apps");
+    let code = bundle_app_with_shared(&apps_root.join("sysmon-widget/SysMonWidget.tsx"))
+        .expect("bundle sysmon-widget");
+
+    let viewport = Size::new(Points(640.0), Points(480.0));
+    let text_engine = EwokTextEngine::default();
+    let tree = Arc::new(Mutex::new(ViewTree::new(viewport)));
+    let sink = TreeSink::new(tree.clone(), Arc::new(|| {}));
+    let host = nsh_engine::HostChannel::new();
+    let host_ctrl = host.clone();
+    host.handle("ewok.display.info", |c| {
+        c.resolve(serde_json::json!({ "width": 1280, "height": 800, "scale": 2.0 }));
+    });
+    host.handle("ewok.sys.hardware", |c| {
+        c.resolve(serde_json::json!({
+            "ok": true,
+            "machine": "raspi-zero2w",
+            "arch": "aarch64",
+            "board": {
+                "model": "Raspberry Pi Zero 2 W",
+                "soc": "BCM2710A1",
+                "telemetryAvailable": true,
+                "tempC": 48.6,
+                "tempMaxC": 85.0,
+                "coreVoltageV": 1.21,
+                "clocksMHz": { "arm": 1000 }
+            },
+            "cpu": {
+                "cores": 4,
+                "coreBusy": [38, 62, 24, 44],
+                "uptimeSec": 7540,
+                "svcTotal": 128400,
+                "taskCount": 68,
+                "procCount": 42
+            },
+            "mem": {
+                "managed": 536870912u64,
+                "used": 220200960u64,
+                "free": 316669952u64,
+                "kernelCore": 33554432u64,
+                "shm": 50331648u64
+            },
+            "gpu": {
+                "fps": 60,
+                "deskVersion": "1.3"
+            }
+        }));
+    });
+    host.handle("ewok.fs.read", |c| c.resolve(serde_json::json!({ "ok": false })));
+    host.handle("ewok.theme.resolve", |c| c.resolve(serde_json::json!({ "ok": false })));
+    host.handle("ewok.state.load", |c| c.resolve(serde_json::json!({ "ok": false })));
+    host.handle("ewok.state.save", |c| c.resolve(serde_json::json!({ "ok": true })));
+
+    let wrapped = format!(
+        "globalThis.__EWOK_ROOT_ENTITY = {{ id: \"os.widget.SysMon\", type: \"widget\" }};\n{code}"
+    );
+    let mut caps = nsh_core::access::Capabilities::all();
+    caps.host = vec!["ewok.*".into()];
+    let policy = nsh_engine::Policy {
+        harden: false,
+        declared: Some(caps),
+        granted: None,
+    };
+    let mut cfg = EngineConfig::new(App::Js(Bundle::source(wrapped).with_policy(policy)));
+    cfg.viewport = viewport;
+    cfg.environment = ewokos_environment(640, 480, ColorScheme::Dark);
+    cfg.header_heights = NO_NATIVE_HEADER;
+    cfg.ui_sets = vec![nsh_base::registry()];
+    cfg.cache = CacheOptions::off();
+    cfg.host = host;
+
+    let mut engine = LocalEngine::start(cfg, text_engine.clone(), sink).expect("start engine");
+    let ctl = engine.control();
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        settle(&tree, &ctl, &mut engine);
+    }
+
+    let find_card = |tree: &Arc<Mutex<ViewTree>>| -> Option<(nsh_core::NodeId, f32, f32, f32, bool)> {
+        let t = tree.lock().unwrap();
+        t.nodes
+            .values()
+            .filter(|n| n.frame.size.width.0 >= 180.0 && n.frame.size.height.0 >= 160.0 && n.style.overflow_hidden)
+            .map(|n| (n.id, n.style.border_radius.0, n.frame.size.width.0, n.frame.size.height.0, n.style.background_color.is_transparent()))
+            .next()
+    };
+    let assert_all_descendants_fit = |tree: &Arc<Mutex<ViewTree>>, label: &str, expect_w: f32, expect_h: f32| {
+        let t = tree.lock().unwrap();
+        let card = t
+            .nodes
+            .values()
+            .find(|n| n.frame.size.width.0 >= 180.0 && n.frame.size.height.0 >= 160.0 && n.style.overflow_hidden)
+            .unwrap_or_else(|| panic!("[{label}] sysmon card not found"));
+        let cw = card.frame.size.width.0;
+        let ch = card.frame.size.height.0;
+        assert!(
+            (cw - expect_w).abs() < 1.0 && (ch - expect_h).abs() < 1.0,
+            "[{label}] expected card {expect_w}x{expect_h}, got {cw}x{ch}"
+        );
+        // Walk every descendant in card-local coordinates and verify 100% fits within [0..cw] x [0..ch].
+        let mut stack = vec![(card.id, 0.0f32, 0.0f32)];
+        let mut checked = 0usize;
+        while let Some((nid, ox, oy)) = stack.pop() {
+            let Some(node) = t.nodes.get(&nid) else { continue };
+            for &cid in &node.children {
+                if let Some(child) = t.nodes.get(&cid) {
+                    let cx = ox + child.frame.origin.x.0;
+                    let cy = oy + child.frame.origin.y.0;
+                    let cr = cx + child.frame.size.width.0;
+                    let cb = cy + child.frame.size.height.0;
+                    checked += 1;
+                    assert!(
+                        cx >= -0.5 && cy >= -0.5 && cr <= cw + 1.0 && cb <= ch + 1.0,
+                        "[{label}] descendant {:?} ({:?}, text={:?}) overflows card {cw}x{ch}: rect=({cx:.1},{cy:.1}..{cr:.1},{cb:.1})",
+                        cid, child.kind, child.text
+                    );
+                    stack.push((cid, cx, cy));
+                }
+            }
+        }
+        assert!(checked >= 10, "[{label}] expected >=10 descendant nodes, got {checked}");
+    };
+    let mut src_images = SourceImageCache::default();
+    let mut img_table = ImageTable::new();
+    let read_frame_texts = |tree: &Arc<Mutex<ViewTree>>,
+                            src_images: &mut SourceImageCache,
+                            img_table: &mut ImageTable| -> String {
+        let t = tree.lock().unwrap();
+        let f = nsh_platform_ewokos::paint::paint_root(
+            &t,
+            main_root(&t),
+            (640.0, 480.0),
+            true,
+            &text_engine,
+            None,
+            src_images,
+            img_table,
+        );
+        collect_all_texts(&f)
+    };
+
+    // 1. Default macOS theme (360x268): 22pt radius, "System Monitor" title, no subtitle, no tab bar, no footer divider, zero clipping
+    let (_, r_mac, w0, h0, bg_trans0) = find_card(&tree).expect("sysmon card mounted");
+    assert!((r_mac - 22.0).abs() < 0.5, "expected macOS 22pt radius, got {r_mac}");
+    assert!((w0 - 360.0).abs() < 1.0 && (h0 - 268.0).abs() < 1.0, "expected 360x268, got {w0}x{h0}");
+    assert!(!bg_trans0, "expected opaque/translucent themed card in default mode");
+    assert_all_descendants_fit(&tree, "macos-default-overview", 360.0, 268.0);
+    let texts_mac = read_frame_texts(&tree, &mut src_images, &mut img_table);
+    assert!(texts_mac.contains("System Monitor"), "missing System Monitor title: {texts_mac}");
+    assert!(!texts_mac.contains("BCM2710A1"), "subtitle should be removed: {texts_mac}");
+    assert!(!texts_mac.contains("概览") && !texts_mac.contains("核心"), "mode tabs should be removed: {texts_mac}");
+    assert!(texts_mac.contains("42%"), "missing avg CPU 42%: {texts_mac}");
+    assert!(texts_mac.contains("48.6°C"), "missing SoC temp 48.6°C: {texts_mac}");
+    assert!(texts_mac.contains("60 FPS"), "missing 60 FPS: {texts_mac}");
+    // Verify no node in the widget carries a per-side divider border (e.g. footer borderTopWidth)
+    {
+        let t = tree.lock().unwrap();
+        let has_divider = t
+            .nodes
+            .values()
+            .any(|n| n.style.borders.is_visible() && n.style.borders.uniform().is_none());
+        assert!(!has_divider, "footer horizontal divider border should be removed");
+    }
+
+    // 2. Live switch to Windows 11 Fluent theme -> 8pt radius + Win11 Task Manager chart title, zero clipping
+    let _ = host_ctrl.send(
+        "ewok.settings.changed",
+        serde_json::json!({ "theme": "win11", "style": "dark" }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    let (_, r_win11, _, _, _) = find_card(&tree).expect("sysmon card win11");
+    assert!((r_win11 - 8.0).abs() < 0.5, "expected Win11 8pt radius, got {r_win11}");
+    assert_all_descendants_fit(&tree, "win11-default-overview", 360.0, 268.0);
+    let texts_win11 = read_frame_texts(&tree, &mut src_images, &mut img_table);
+    assert!(
+        texts_win11.contains("System Monitor") && texts_win11.contains("CPU 利用率"),
+        "expected Win11 Fluent chart heading, got {texts_win11}"
+    );
+
+    // 3. Resize to Expanded Pro (480x300) -> 2-column overview fits 100% cleanly
+    let _ = host_ctrl.send(
+        "ewok.window.resized",
+        serde_json::json!({ "width": 480, "height": 300 }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    assert_all_descendants_fit(&tree, "win11-expanded-overview", 480.0, 300.0);
+    let texts_exp = read_frame_texts(&tree, &mut src_images, &mut img_table);
+    assert!(
+        texts_exp.contains("C0") && texts_exp.contains("内存分配"),
+        "expected expanded 2-column pro layout, got {texts_exp}"
+    );
+
+    // 4. Resize to Narrow Standard (292x216) -> still fits 100% cleanly without wrapping overflow
+    let _ = host_ctrl.send(
+        "ewok.settings.changed",
+        serde_json::json!({ "theme": "macos", "style": "dark" }),
+    );
+    let _ = host_ctrl.send(
+        "ewok.window.resized",
+        serde_json::json!({ "width": 292, "height": 216 }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    assert_all_descendants_fit(&tree, "macos-narrow-standard", 292.0, 216.0);
+
+    // 5. Resize to Compact (200x176) -> switches cleanly to compact card with zero clipping (macOS & Win11)
+    let _ = host_ctrl.send(
+        "ewok.window.resized",
+        serde_json::json!({ "width": 200, "height": 176 }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    assert_all_descendants_fit(&tree, "macos-compact", 200.0, 176.0);
+    let texts_compact = read_frame_texts(&tree, &mut src_images, &mut img_table);
+    assert!(
+        texts_compact.contains("System Monitor"),
+        "expected compact layout header, got {texts_compact}"
+    );
+
+    let _ = host_ctrl.send(
+        "ewok.settings.changed",
+        serde_json::json!({ "theme": "win11", "style": "dark" }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    assert_all_descendants_fit(&tree, "win11-compact", 200.0, 176.0);
+
+    // 6. Toggle Transparent Floating HUD -> card backgroundColor is transparent and clears with TRANSPARENT_CLEAR_ARGB
+    let _ = host_ctrl.send(
+        "ewok.entity.controlRequest",
+        serde_json::json!({ "reqId": "m-3", "action": "setTransparent", "payload": { "transparent": true } }),
+    );
+    for _ in 0..6 {
+        settle(&tree, &ctl, &mut engine);
+    }
+    let (_, _, _, _, bg_trans_hud) = find_card(&tree).expect("sysmon transparent HUD");
+    assert!(bg_trans_hud, "expected transparent card background in HUD mode");
+    let t = tree.lock().unwrap();
+    let f = nsh_platform_ewokos::paint::paint_root(
+        &t,
+        main_root(&t),
+        (640.0, 480.0),
+        true,
+        &text_engine,
+        None,
+        &mut src_images,
+        &mut img_table,
+    );
+    assert_eq!(f.clear, nsh_platform_ewokos::paint::TRANSPARENT_CLEAR_ARGB);
+}

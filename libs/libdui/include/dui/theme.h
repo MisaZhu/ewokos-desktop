@@ -53,6 +53,7 @@ typedef struct {
     bool     is_light;
     bool     is_glass;
     int32_t  win_radius;
+    int32_t  widget_radius;
 
     /* Surfaces */
     uint32_t bg_window;

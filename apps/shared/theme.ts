@@ -10,7 +10,7 @@
 // Window chrome tokens (--win-radius, --win-titlebar-h, --win-border-w,
 // --win-pad-x, --traffic-size) match `etc/desk/themes/*.json` and `deskd` 1:1.
 
-import { host, signal } from "nsh";
+import { cleanup, host, signal } from "nsh";
 
 export type ThemeId = "macos" | "win11" | (string & {});
 
@@ -88,6 +88,7 @@ export interface ThemeChromeSpec {
   readonly titleAlign: "center" | "left";
   readonly titlebarHeight: number;
   readonly windowRadius: number;
+  readonly widgetRadius?: number;
 }
 
 export interface ThemeShellSpec {
@@ -292,6 +293,7 @@ export const WIN_METRICS = {
   "--traffic-size": 12,
   "--traffic-gap": 8,
   "--radius-card": 10,
+  "--radius-widget": 22,
   "--radius-control": 8,
   "--radius-pill": 10,
 } as const;
@@ -301,6 +303,7 @@ export const WIN11_METRICS = {
   "--win-radius": 8,
   "--win-titlebar-h": 32,
   "--radius-card": 6,
+  "--radius-widget": 8,
   "--radius-control": 4,
   "--radius-pill": 4,
 } as const;
@@ -319,6 +322,7 @@ export interface ThemeTokens {
   readonly "--traffic-size": number;
   readonly "--traffic-gap": number;
   readonly "--radius-card": number;
+  readonly "--radius-widget": number;
   readonly "--radius-control": number;
   readonly "--radius-pill": number;
   // Surface tokens
@@ -577,6 +581,7 @@ export function resolveTokens(prefs: Partial<ThemePrefs>): ThemeTokens {
   if (style === "ar") {
     return {
       ...metrics,
+      "--radius-widget": 0,
       "--ui-style": uiStyle,
       "--is-light": false,
       "--is-glass": false,
@@ -1051,7 +1056,9 @@ export function createThemeStore(opts?: {
   };
 
   let receivedLive = false;
-  host.on("ewok.settings.changed", (ev: unknown) => {
+  let disposed = false;
+  const offSettings = host.on("ewok.settings.changed", (ev: unknown) => {
+    if (disposed) return;
     const raw = ev as (Partial<ThemePrefs> & { resolvedTheme?: unknown }) | null;
     if (!raw || typeof raw !== "object") return;
     receivedLive = true;
@@ -1062,12 +1069,13 @@ export function createThemeStore(opts?: {
     commit(next);
     if (!raw.resolvedTheme && !getResolvedTheme(next.theme, next.style, next.glassMode)) {
       void fetchResolvedTheme(next.theme, next).then((res) => {
-        if (res) commit(prefsSig());
+        if (!disposed && res) commit(prefsSig());
       });
     }
   });
 
-  setTimeout(() => {
+  const initTimer = setTimeout(() => {
+    if (disposed) return;
     if (!receivedLive) {
       void reload();
     } else if (syncBd) {
@@ -1075,11 +1083,160 @@ export function createThemeStore(opts?: {
     }
   }, 20);
 
+  try {
+    cleanup(() => {
+      disposed = true;
+      offSettings();
+      clearTimeout(initTimer);
+    });
+  } catch {
+    // Allow useTheme() outside a component reactive scope (root-level singleton).
+  }
+
   return {
     prefs: () => prefsSig(),
     tokens: () => tokensSig(),
     update: (patch: Partial<ThemePrefs>) => commit(mergePrefs(patch)),
     reload,
     syncBackdrop: () => applyWindowBackdrop(tokensSig()),
+  };
+}
+
+export interface WidgetAppearance {
+  readonly radius: number;
+  readonly backgroundColor: string;
+  readonly borderColor: string;
+  readonly borderWidth: number;
+  readonly surfaceFill: string;
+  readonly textPrimary: string;
+  readonly textSecondary: string;
+  readonly textMuted: string;
+  readonly accent: string;
+  readonly transparent: boolean;
+  readonly isFluent: boolean;
+  readonly isLight: boolean;
+  readonly isGlass: boolean;
+  readonly isPixel: boolean;
+}
+
+/**
+ * Resolves theme-linked corner radius, surface fill, and border styling for
+ * desktop / embedded NSH widgets.
+ *
+ * - Corner radius always follows the active theme's `--radius-widget`
+ *   (macOS = 22pt squircle, Win11 Fluent = 8pt crisp card, AR HUD = 0pt,
+ *   custom themes = their `--radius-widget` or `--radius-card` fallback).
+ * - When `opts.transparent` is true, returns a fully transparent card surface
+ *   (`backgroundColor: "transparent"`, `borderWidth: 0`) so floating HUD /
+ *   clock / minimal text widgets sit directly over the wallpaper.
+ */
+export function resolveWidgetAppearance(
+  tok: ThemeTokens,
+  opts?: { transparent?: boolean; width?: number; height?: number },
+): WidgetAppearance {
+  const isFluent = tok["--ui-style"] === "fluent";
+  const isLight = tok["--is-light"];
+  const isGlass = tok["--is-glass"];
+  const isPixel = tok["--is-pixel"];
+  const transparent = Boolean(opts?.transparent);
+
+  const rawRadius =
+    typeof tok["--radius-widget"] === "number"
+      ? tok["--radius-widget"]
+      : tok["--radius-card"];
+  const minDim =
+    typeof opts?.width === "number" && typeof opts?.height === "number"
+      ? Math.max(0, Math.min(opts.width, opts.height))
+      : 0;
+  const maxSafe = minDim > 0 ? Math.floor(minDim * 0.28) : rawRadius;
+  const radius = isPixel ? 0 : Math.max(0, Math.min(rawRadius, maxSafe));
+
+  if (transparent) {
+    return {
+      radius,
+      backgroundColor: "transparent",
+      borderColor: "transparent",
+      borderWidth: 0,
+      surfaceFill: "transparent",
+      textPrimary: "#FFFFFFFA",
+      textSecondary: "#FFFFFFD4",
+      textMuted: "#FFFFFF9E",
+      accent: tok["--color-accent"],
+      transparent: true,
+      isFluent,
+      isLight,
+      isGlass,
+      isPixel,
+    };
+  }
+
+  if (isPixel) {
+    return {
+      radius: 0,
+      backgroundColor: "#041409E8",
+      borderColor: tok["--border-outer"],
+      borderWidth: 1,
+      surfaceFill: tok["--bg-surface"],
+      textPrimary: tok["--text-primary"],
+      textSecondary: tok["--text-secondary"],
+      textMuted: tok["--text-muted"],
+      accent: tok["--color-accent"],
+      transparent: false,
+      isFluent,
+      isLight: false,
+      isGlass: false,
+      isPixel: true,
+    };
+  }
+
+  if (isFluent) {
+    // Windows 11 Fluent 2 widget card: 8px radius, subtle translucent Mica/Acrylic
+    // neutral fill, crisp 1px top-lit hairline border, restrained surface depth.
+    return {
+      radius,
+      backgroundColor: isLight
+        ? isGlass
+          ? "#F9F9F9CC"
+          : "#F9F9F9F0"
+        : isGlass
+          ? "#1E222ACC"
+          : "#242424EB",
+      borderColor: isLight ? "#00000018" : "#FFFFFF1C",
+      borderWidth: 1,
+      surfaceFill: isLight ? "#0000000A" : "#FFFFFF10",
+      textPrimary: tok["--text-primary"],
+      textSecondary: tok["--text-secondary"],
+      textMuted: tok["--text-muted"],
+      accent: tok["--color-accent"],
+      transparent: false,
+      isFluent: true,
+      isLight,
+      isGlass,
+      isPixel: false,
+    };
+  }
+
+  // macOS Sonoma/Sequoia widget card: generous 22px radius, vibrant frosted surface.
+  return {
+    radius,
+    backgroundColor: isLight
+      ? isGlass
+        ? "#FFFFFFB8"
+        : "#F6F7FAEB"
+      : isGlass
+        ? "#101828A8"
+        : "#1E1F24E6",
+    borderColor: isLight ? "#00000016" : "#FFFFFF24",
+    borderWidth: 1,
+    surfaceFill: isLight ? "#0000000D" : "#FFFFFF16",
+    textPrimary: tok["--text-primary"],
+    textSecondary: tok["--text-secondary"],
+    textMuted: tok["--text-muted"],
+    accent: tok["--color-accent"],
+    transparent: false,
+    isFluent: false,
+    isLight,
+    isGlass,
+    isPixel: false,
   };
 }

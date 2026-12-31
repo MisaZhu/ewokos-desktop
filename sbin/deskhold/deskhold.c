@@ -1,15 +1,14 @@
-/* deskhold — microkernel session supervisor & boot keeper for EwokOS Desk.
+/* deskhold — multi-OS session supervisor & boot keeper for EwokOS Desk.
  *
- * init0.rd runs `/bin/deskhold` last, in the foreground, so `/etc/init.rd`
- * (the legacy X / startx stack) never executes. Beyond holding init forever
- * (avoiding EwokOS libc's 32-bit usleep wrap in sleep()), deskhold supervises
- * `/bin/nsh --zygote`:
+ * Supervises `/bin/nsh --zygote` across EwokOS, Linux (Unkernel), and POSIX:
  *
- *  - `--zygote` keeps a single physical copy of the 26.8 MiB read-only ELF
+ *  - `--zygote` keeps a single physical copy of the read-only NSH binary
  *    segment and COW-forks the privileged `--shell` plus every strictly
  *    isolated per-app NSH process on demand.
  *  - If `--zygote` ever exits unexpectedly, deskhold respawns it with bounded
  *    exponential backoff (500 ms -> 4 s, reset after 15 s healthy).
+ *  - On EwokOS, init0.rd runs `/bin/deskhold` in the foreground so legacy
+ *    `/etc/init.rd` never executes, and `--boot-diag` collects Wi-Fi/net snaps.
  */
 #include <fcntl.h>
 #include <stdarg.h>
@@ -20,15 +19,22 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <ewoksys/kernel_tic.h>
-#include <ewoksys/klog.h>
+#include <desk_os/desk_os.h>
+
+#ifdef __ewokos__
 #include <ewoksys/proc.h>
 #include <ewoksys/sys.h>
 #include <ewoksys/vdevice.h>
 #include <ewoksys/vfs.h>
+#else
+#include <signal.h>
+#include <sys/wait.h>
+#endif
 
 typedef struct {
     const char* name;
+    const char* bin_path;
+    const char* arg1;
     const char* cmdline;
     const char* match_tok;
     int32_t     pid;
@@ -39,9 +45,19 @@ typedef struct {
     uint32_t    backoff_ms;
 } supervised_t;
 
+#ifndef __ewokos__
+static volatile sig_atomic_t g_stop = 0;
+
+static void handle_term(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+#endif
+
 static bool child_alive(supervised_t* svc, uint64_t now_ms) {
     if (svc->pid <= 0)
         return false;
+#ifdef __ewokos__
     procinfo_t info;
     if (proc_info(svc->pid, &info) != 0)
         return false;
@@ -66,6 +82,16 @@ static bool child_alive(supervised_t* svc, uint64_t now_ms) {
     if (now_ms >= svc->started_ms + 60000u)
         return false;
     return true;
+#else
+    (void)now_ms;
+    int status = 0;
+    pid_t r = waitpid((pid_t)svc->pid, &status, WNOHANG);
+    if (r == (pid_t)svc->pid || r < 0) {
+        svc->pid = -1;
+        return false;
+    }
+    return desk_os_pid_alive(svc->pid);
+#endif
 }
 
 static bool spawn_service(supervised_t* svc, uint64_t now_ms) {
@@ -73,23 +99,38 @@ static bool spawn_service(supervised_t* svc, uint64_t now_ms) {
     if (pid < 0)
         return false;
     if (pid == 0) {
+#ifdef __ewokos__
         proc_detach();
         proc_exec(svc->cmdline);
         _exit(127);
+#else
+        (void)setsid();
+        char* argv[3];
+        argv[0] = (char*)svc->bin_path;
+        argv[1] = (char*)svc->arg1;
+        argv[2] = NULL;
+        execv(svc->bin_path, argv);
+        _exit(127);
+#endif
     }
 
     svc->pid = (int32_t)pid;
     svc->uuid = 0u;
     svc->exec_seen = false;
+#ifdef __ewokos__
     procinfo_t info;
     if (proc_info(svc->pid, &info) == 0)
         svc->uuid = info.uuid;
+#else
+    svc->exec_seen = true;
+#endif
     svc->started_ms = now_ms;
     svc->next_restart_ms = 0;
-    klog("deskhold: started %s (pid=%d, uuid=%u)\n", svc->name, svc->pid, svc->uuid);
+    desk_os_log("deskhold: started %s (pid=%d, uuid=%u)\n", svc->name, svc->pid, svc->uuid);
     return true;
 }
 
+#ifdef __ewokos__
 static char g_diag_buf[32768];
 static size_t g_diag_len = 0;
 
@@ -166,7 +207,7 @@ static void diag_flush_file(void) {
 
 static void diag_sleep_sec(uint32_t sec) {
     for (uint32_t i = 0; i < sec * 2u; i++)
-        usleep(500000);
+        desk_os_sleep_ms(500u);
 }
 
 static int run_boot_diag(void) {
@@ -174,7 +215,7 @@ static int run_boot_diag(void) {
     memset(&si, 0, sizeof(si));
     sys_get_sys_info(&si);
     diag_appendf("=== boot_diag start t=%llu ms ===\n",
-                 (unsigned long long)kernel_tic_ms(0));
+                 (unsigned long long)desk_os_time_ms());
     diag_appendf("machine=%s arch=%s cores=%u phy_mb=%llu usable_mb=%llu alloc_top=0x%llx mmio=0x%llx\n",
                  si.machine, si.arch, (unsigned)si.cores,
                  (unsigned long long)(si.total_phy_mem_size >> 20),
@@ -197,7 +238,7 @@ static int run_boot_diag(void) {
     for (size_t i = 0; i < sizeof(delays_s) / sizeof(delays_s[0]); i++) {
         diag_sleep_sec(delays_s[i]);
         diag_appendf("\n=== snap %u t=%llu ms ===\n",
-                     (unsigned)(i + 1u), (unsigned long long)kernel_tic_ms(0));
+                     (unsigned)(i + 1u), (unsigned long long)desk_os_time_ms());
         diag_append_devcmd("wl0 state", "/dev/wl0", "state");
         diag_append_devcmd("wl0 log", "/dev/wl0", "log");
         diag_append_devcmd("wl0 list", "/dev/wl0", "list");
@@ -207,36 +248,63 @@ static int run_boot_diag(void) {
     }
     return 0;
 }
+#endif
 
 int main(int argc, char** argv) {
+#ifdef __ewokos__
     if (argc >= 2 && strcmp(argv[1], "--boot-diag") == 0)
         return run_boot_diag();
+#else
+    signal(SIGTERM, handle_term);
+    signal(SIGINT, handle_term);
+#endif
 
     bool hold_only = (argc >= 2 && strcmp(argv[1], "--hold-only") == 0);
     if (hold_only) {
-        for (;;)
-            usleep(500000);
+        for (;;) {
+#ifndef __ewokos__
+            if (g_stop) break;
+#endif
+            desk_os_sleep_ms(500u);
+        }
         return 0;
     }
 
+    const char* nsh_bin = "/bin/nsh";
+#ifndef __ewokos__
+    const char* env_nsh = getenv("NSH_BIN");
+    if (env_nsh != NULL && env_nsh[0] != '\0')
+        nsh_bin = env_nsh;
+#endif
+
     supervised_t zygote = {
-        "nsh-zygote", "/bin/nsh --zygote", "--zygote", -1, 0u, false, 0, 0, 500u
+        "nsh-zygote", nsh_bin, "--zygote", "/bin/nsh --zygote",
+        "--zygote", -1, 0u, false, 0, 0, 500u
     };
 
-    uint64_t now = kernel_tic_ms(0);
+    uint64_t now = desk_os_time_ms();
     spawn_service(&zygote, now);
 
     for (;;) {
-        usleep(500000);
-        now = kernel_tic_ms(0);
+#ifndef __ewokos__
+        if (g_stop) {
+            if (zygote.pid > 0) {
+                kill((pid_t)zygote.pid, SIGTERM);
+                (void)waitpid((pid_t)zygote.pid, NULL, 0);
+            }
+            break;
+        }
+#endif
+        desk_os_sleep_ms(500u);
+        now = desk_os_time_ms();
         if (child_alive(&zygote, now)) {
             if (zygote.backoff_ms > 500u && now >= zygote.started_ms + 15000u)
                 zygote.backoff_ms = 500u;
             continue;
         }
         if (zygote.next_restart_ms == 0) {
-            klog("deskhold: %s (pid=%d) exited, restarting in %u ms\n",
-                 zygote.name, zygote.pid, zygote.backoff_ms);
+            desk_os_log("deskhold: %s (pid=%d) exited, restarting in %u ms\n",
+                        zygote.name, zygote.pid, zygote.backoff_ms);
             zygote.next_restart_ms = now + zygote.backoff_ms;
             zygote.backoff_ms = (zygote.backoff_ms < 4000u) ? (zygote.backoff_ms * 2u) : 4000u;
             continue;

@@ -2736,7 +2736,12 @@ impl MultiAppRuntime {
                 let w = cmd.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let h = cmd.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let (short_s, long_s) = if w < h { (w, h) } else { (h, w) };
-                if short_s >= 320 && long_s >= 480 && w <= 3840 && h <= 3840 {
+                if short_s >= 320
+                    && long_s >= 480
+                    && w <= 5120
+                    && h <= 5120
+                    && (w as u64) * (h as u64) <= (5120u64 * 2880u64)
+                {
                     let rc = self.desk.set_display_mode(0, w, h);
                     if rc == 0 {
                         self.refresh_display();

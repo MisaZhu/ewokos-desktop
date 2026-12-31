@@ -11,6 +11,7 @@
  * quantized with 2x2 Bayer dithering so long gradients have zero 8-bit banding. */
 #include "desk_cache.h"
 #include "desk_bigbuf.h"
+#include "desk_mt.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -451,7 +452,120 @@ void desk_shadow_prewarm(int32_t r, int32_t blur, int32_t dy, uint32_t argb) {
     (void)get_or_build_shadow(r, blur, dy, base_a);
 }
 
-void desk_shadow_draw_cached(gfx_t* fb,
+typedef struct {
+    gfx_t*                fb;
+    const uint32_t*       bg_px;
+    int32_t               bg_stride_px;
+    const shadow_entry_t* e;
+    int32_t               oy, oy1;
+    int32_t               bx0, by0, bx1, by1;
+    int32_t               mid_x0, mid_x1, mid_y0, mid_y1;
+    int32_t               cx0, cx1;
+    uint32_t              rgb;
+} shadow_draw_job_t;
+
+static inline void blit_shadow_row_from_bg(uint32_t* dst_row, const uint32_t* bg_row,
+        const uint8_t* mrow, int32_t bx0, int32_t bx1, int32_t slice_l,
+        int32_t mid_x0, int32_t mid_x1, int32_t cx0, int32_t cx1,
+        uint32_t rgb, bool skip_middle) {
+    int32_t lx0 = sc_imax(bx0, cx0);
+    int32_t lx1 = sc_imin(mid_x0, cx1);
+    if (lx1 > lx0) {
+        desk_simd_blend_mask_from_bg(dst_row + lx0, bg_row + lx0,
+                mrow + (lx0 - bx0), rgb, (size_t)(lx1 - lx0));
+    }
+    if (!skip_middle) {
+        int32_t mx0 = sc_imax(mid_x0, cx0);
+        int32_t mx1 = sc_imin(mid_x1, cx1);
+        if (mx1 > mx0) {
+            desk_simd_blend_const_from_bg(dst_row + mx0, bg_row + mx0,
+                    rgb, mrow[slice_l], (size_t)(mx1 - mx0));
+        }
+    }
+    int32_t rx0 = sc_imax(mid_x1, cx0);
+    int32_t rx1 = sc_imin(bx1, cx1);
+    if (rx1 > rx0) {
+        desk_simd_blend_mask_from_bg(dst_row + rx0, bg_row + rx0,
+                mrow + (slice_l + 1) + (rx0 - mid_x1), rgb, (size_t)(rx1 - rx0));
+    }
+}
+
+static void shadow_draw_strip_cb(int32_t y0, int32_t y1, void* arg) {
+    const shadow_draw_job_t* j = (const shadow_draw_job_t*)arg;
+    const shadow_entry_t* e = j->e;
+    gfx_t* fb = j->fb;
+    const uint32_t* bg_px = j->bg_px;
+    size_t bg_stride = (size_t)j->bg_stride_px;
+
+    /* 1. Top slice: [by0 .. mid_y0) -> template rows [0 .. slice_t) */
+    int32_t ty0 = sc_imax(j->by0, y0);
+    int32_t ty1 = sc_imin(j->mid_y0, y1);
+    for (int32_t py = ty0; py < ty1; py++) {
+        uint32_t* drow = fb->px + (size_t)py * (size_t)fb->stride_px;
+        const uint8_t* mrow = e->mask + (size_t)(py - j->by0) * (size_t)e->tw;
+        if (bg_px != NULL) {
+            blit_shadow_row_from_bg(drow, bg_px + (size_t)py * bg_stride, mrow,
+                    j->bx0, j->bx1, e->slice_l, j->mid_x0, j->mid_x1, j->cx0, j->cx1, j->rgb, py >= j->oy);
+        } else {
+            blit_shadow_row(drow, mrow, j->bx0, j->bx1, e->slice_l,
+                    j->mid_x0, j->mid_x1, j->cx0, j->cx1, j->rgb, py >= j->oy);
+        }
+    }
+
+    /* 2. Middle vertical band: [mid_y0 .. mid_y1) -> repeats template row [slice_t] */
+    int32_t my0 = sc_imax(j->mid_y0, y0);
+    int32_t my1 = sc_imin(j->mid_y1, y1);
+    if (my1 > my0 && (j->cx0 < j->mid_x0 || j->cx1 > j->mid_x1)) {
+        const uint8_t* mrow = e->mask + (size_t)e->slice_t * (size_t)e->tw;
+        for (int32_t py = my0; py < my1; py++) {
+            uint32_t* drow = fb->px + (size_t)py * (size_t)fb->stride_px;
+            if (bg_px != NULL) {
+                blit_shadow_row_from_bg(drow, bg_px + (size_t)py * bg_stride, mrow,
+                        j->bx0, j->bx1, e->slice_l, j->mid_x0, j->mid_x1, j->cx0, j->cx1, j->rgb, true);
+            } else {
+                blit_shadow_row(drow, mrow, j->bx0, j->bx1, e->slice_l,
+                        j->mid_x0, j->mid_x1, j->cx0, j->cx1, j->rgb, true);
+            }
+        }
+    }
+
+    /* 3. Bottom slice: [mid_y1 .. by1) -> template rows [slice_t + 1 .. th) */
+    int32_t by_s0 = sc_imax(j->mid_y1, y0);
+    int32_t by_s1 = sc_imin(j->by1, y1);
+    for (int32_t py = by_s0; py < by_s1; py++) {
+        uint32_t* drow = fb->px + (size_t)py * (size_t)fb->stride_px;
+        const uint8_t* mrow = e->mask + (size_t)(e->slice_t + 1 + (py - j->mid_y1)) * (size_t)e->tw;
+        if (bg_px != NULL) {
+            blit_shadow_row_from_bg(drow, bg_px + (size_t)py * bg_stride, mrow,
+                    j->bx0, j->bx1, e->slice_l, j->mid_x0, j->mid_x1, j->cx0, j->cx1, j->rgb, py < j->oy1);
+        } else {
+            blit_shadow_row(drow, mrow, j->bx0, j->bx1, e->slice_l,
+                    j->mid_x0, j->mid_x1, j->cx0, j->cx1, j->rgb, py < j->oy1);
+        }
+    }
+}
+
+bool desk_shadow_bounds(int32_t ox, int32_t oy, int32_t ow, int32_t oh,
+        int32_t r, int32_t blur, int32_t dy, uint32_t argb,
+        int32_t* out_x0, int32_t* out_y0, int32_t* out_x1, int32_t* out_y1) {
+    if (blur <= 0 || ow <= 0 || oh <= 0)
+        return false;
+    uint8_t base_a = (uint8_t)(argb >> 24);
+    if (base_a == 0u)
+        return false;
+    if (r < 0) r = 0;
+    shadow_entry_t* e = get_or_build_shadow(r, blur, dy, base_a);
+    if (e == NULL || ow < 2 * e->corner_w + 1 || oh < e->top_in + e->bot_in + 1)
+        return false;
+    if (out_x0) *out_x0 = ox - e->side_pad;
+    if (out_y0) *out_y0 = oy - e->top_pad;
+    if (out_x1) *out_x1 = ox + ow + e->side_pad;
+    if (out_y1) *out_y1 = oy + oh + e->bot_pad;
+    return true;
+}
+
+static void shadow_draw_cached_impl(gfx_t* fb,
+        const uint32_t* bg_px, int32_t bg_stride_px,
         int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
         int32_t ox, int32_t oy, int32_t ow, int32_t oh,
         int32_t r, int32_t blur, int32_t dy, uint32_t argb) {
@@ -480,39 +594,77 @@ void desk_shadow_draw_cached(gfx_t* fb,
     if (cx0 >= cx1 || cy0 >= cy1)
         return;
 
-    uint32_t rgb = argb & 0x00FFFFFFu;
     int32_t mid_x0 = bx0 + e->slice_l;
     int32_t mid_x1 = bx1 - e->slice_l;
     int32_t mid_y0 = by0 + e->slice_t;
     int32_t mid_y1 = by1 - e->slice_b;
 
-    /* 1. Top slice: [by0 .. mid_y0) -> template rows [0 .. slice_t) */
+    shadow_draw_job_t job = {
+        .fb           = fb,
+        .bg_px        = bg_px,
+        .bg_stride_px = bg_stride_px,
+        .e            = e,
+        .oy           = oy,
+        .oy1          = oy + oh,
+        .bx0          = bx0,
+        .by0          = by0,
+        .bx1          = bx1,
+        .by1          = by1,
+        .mid_x0       = mid_x0,
+        .mid_x1       = mid_x1,
+        .mid_y0       = mid_y0,
+        .mid_y1       = mid_y1,
+        .cx0          = cx0,
+        .cx1          = cx1,
+        .rgb          = argb & 0x00FFFFFFu,
+    };
+
+    int32_t span_w = cx1 - cx0;
     int32_t ty0 = sc_imax(by0, cy0);
     int32_t ty1 = sc_imin(mid_y0, cy1);
-    for (int32_t py = ty0; py < ty1; py++) {
-        uint32_t* drow = fb->px + (size_t)py * (size_t)fb->stride_px;
-        const uint8_t* mrow = e->mask + (size_t)(py - by0) * (size_t)e->tw;
-        blit_shadow_row(drow, mrow, bx0, bx1, e->slice_l, mid_x0, mid_x1, cx0, cx1, rgb, false);
+    if (ty1 > ty0) {
+        if ((ty1 - ty0) >= 16 && (int64_t)(ty1 - ty0) * (int64_t)span_w >= 12288)
+            desk_mt_parallel_rows(ty0, ty1, 8, shadow_draw_strip_cb, &job);
+        else
+            shadow_draw_strip_cb(ty0, ty1, &job);
     }
 
-    /* 2. Middle vertical band: [mid_y0 .. mid_y1) -> repeats template row [slice_t],
-     *    skipping the entire interior window area! */
     int32_t my0 = sc_imax(mid_y0, cy0);
     int32_t my1 = sc_imin(mid_y1, cy1);
     if (my1 > my0 && (cx0 < mid_x0 || cx1 > mid_x1)) {
-        const uint8_t* mrow = e->mask + (size_t)e->slice_t * (size_t)e->tw;
-        for (int32_t py = my0; py < my1; py++) {
-            uint32_t* drow = fb->px + (size_t)py * (size_t)fb->stride_px;
-            blit_shadow_row(drow, mrow, bx0, bx1, e->slice_l, mid_x0, mid_x1, cx0, cx1, rgb, true);
-        }
+        int32_t edge_w = sc_imax(0, sc_imin(mid_x0, cx1) - cx0) +
+                         sc_imax(0, cx1 - sc_imax(mid_x1, cx0));
+        if ((my1 - my0) >= 32 && (int64_t)(my1 - my0) * (int64_t)edge_w >= 16384)
+            desk_mt_parallel_rows(my0, my1, 16, shadow_draw_strip_cb, &job);
+        else
+            shadow_draw_strip_cb(my0, my1, &job);
     }
 
-    /* 3. Bottom slice: [mid_y1 .. by1) -> template rows [slice_t + 1 .. th) */
     int32_t by_s0 = sc_imax(mid_y1, cy0);
     int32_t by_s1 = sc_imin(by1, cy1);
-    for (int32_t py = by_s0; py < by_s1; py++) {
-        uint32_t* drow = fb->px + (size_t)py * (size_t)fb->stride_px;
-        const uint8_t* mrow = e->mask + (size_t)(e->slice_t + 1 + (py - mid_y1)) * (size_t)e->tw;
-        blit_shadow_row(drow, mrow, bx0, bx1, e->slice_l, mid_x0, mid_x1, cx0, cx1, rgb, false);
+    if (by_s1 > by_s0) {
+        if ((by_s1 - by_s0) >= 16 && (int64_t)(by_s1 - by_s0) * (int64_t)span_w >= 12288)
+            desk_mt_parallel_rows(by_s0, by_s1, 8, shadow_draw_strip_cb, &job);
+        else
+            shadow_draw_strip_cb(by_s0, by_s1, &job);
     }
+}
+
+void desk_shadow_draw_cached(gfx_t* fb,
+        int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
+        int32_t ox, int32_t oy, int32_t ow, int32_t oh,
+        int32_t r, int32_t blur, int32_t dy, uint32_t argb) {
+    shadow_draw_cached_impl(fb, NULL, 0,
+            clip_x0, clip_y0, clip_x1, clip_y1,
+            ox, oy, ow, oh, r, blur, dy, argb);
+}
+
+void desk_shadow_draw_cached_from_bg(gfx_t* fb,
+        const uint32_t* bg_px, int32_t bg_stride_px,
+        int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
+        int32_t ox, int32_t oy, int32_t ow, int32_t oh,
+        int32_t r, int32_t blur, int32_t dy, uint32_t argb) {
+    shadow_draw_cached_impl(fb, bg_px, bg_stride_px,
+            clip_x0, clip_y0, clip_x1, clip_y1,
+            ox, oy, ow, oh, r, blur, dy, argb);
 }

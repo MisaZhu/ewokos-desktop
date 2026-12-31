@@ -632,7 +632,7 @@ static void upsample_blur_rect(uint32_t* fb_px, int32_t stride_px,
         .tb_a          = (eff_tint & 0xFFu) * ta + 128u,
     };
 
-    if ((int64_t)(x1 - x0) * (int64_t)(y1 - y0) >= 262144) {
+    if ((int64_t)(x1 - x0) * (int64_t)(y1 - y0) >= 65536 && (y1 - y0) >= 32) {
         desk_mt_parallel_rows(y0, y1, 16, upsample_strip, &job);
     } else {
         upsample_strip(y0, y1, &job);
@@ -641,6 +641,57 @@ static void upsample_blur_rect(uint32_t* fb_px, int32_t stride_px,
 
 void desk_fx_wp_invalidate(void) {
     g_wp_valid = false;
+}
+
+bool desk_fx_build_blur_buf(const uint32_t* src_px, int32_t src_stride_px,
+        int32_t src_w, int32_t src_h, uint32_t radius,
+        uint32_t* blur_out, int32_t* out_dw, int32_t* out_dh) {
+    if (src_px == NULL || blur_out == NULL || src_w <= 0 || src_h <= 0)
+        return false;
+    if (radius == 0u) radius = 12u;
+    if (radius > 48u) radius = 48u;
+    int32_t dw = (src_w + 3) >> 2;
+    int32_t dh = (src_h + 3) >> 2;
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    size_t npix = (size_t)dw * (size_t)dh;
+    uint32_t* tmp_buf = (npix <= g_blur_cap && g_blur_buf1 != NULL)
+            ? g_blur_buf1
+            : (uint32_t*)desk_big_alloc(npix * sizeof(uint32_t));
+    if (tmp_buf == NULL)
+        return false;
+    downsample_and_blur(src_px, src_stride_px, src_w, src_h,
+            0, 0, dw, dh, radius, blur_out, tmp_buf);
+    if (tmp_buf != g_blur_buf1)
+        desk_big_free(tmp_buf, npix * sizeof(uint32_t));
+    if (out_dw != NULL) *out_dw = dw;
+    if (out_dh != NULL) *out_dh = dh;
+    return true;
+}
+
+void desk_fx_apply_backdrop_from_buf(uint32_t* fb_px, int32_t stride_px,
+        int32_t fb_w, int32_t fb_h,
+        int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
+        int32_t rx, int32_t ry, int32_t rw, int32_t rh,
+        uint32_t style, uint32_t tint_argb, int32_t corner_radius,
+        const uint32_t* blur_buf, int32_t blur_dw, int32_t blur_dh) {
+    if (fb_px == NULL || blur_buf == NULL || style == DESK_BACKDROP_NONE ||
+            rw <= 0 || rh <= 0 || blur_dw <= 0 || blur_dh <= 0)
+        return;
+    int32_t c_x0 = fx_clamp(clip_x0, 0, fb_w);
+    int32_t c_y0 = fx_clamp(clip_y0, 0, fb_h);
+    int32_t c_x1 = fx_clamp(clip_x1, 0, fb_w);
+    int32_t c_y1 = fx_clamp(clip_y1, 0, fb_h);
+    int32_t x0 = fx_clamp(rx, c_x0, c_x1);
+    int32_t y0 = fx_clamp(ry, c_y0, c_y1);
+    int32_t x1 = fx_clamp(rx + rw, c_x0, c_x1);
+    int32_t y1 = fx_clamp(ry + rh, c_y0, c_y1);
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    uint32_t eff_tint = (style == DESK_BACKDROP_ACRYLIC || (tint_argb >> 24) != 0u)
+            ? tint_argb : 0u;
+    upsample_blur_rect(fb_px, stride_px, blur_buf, 0, 0, blur_dw, blur_dh,
+            x0, y0, x1, y1, rx, ry, rw, rh, corner_radius, eff_tint);
 }
 
 bool desk_fx_apply_backdrop_from_wp(uint32_t* fb_px, int32_t stride_px,

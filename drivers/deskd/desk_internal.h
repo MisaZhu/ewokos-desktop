@@ -1,4 +1,4 @@
-/* desk_internal.h — Internal shared state and module interfaces for deskd. */
+/* desk_internal.h — OS-agnostic internal shared state and module interfaces for deskd. */
 #ifndef DESKD_INTERNAL_H
 #define DESKD_INTERNAL_H
 
@@ -9,28 +9,10 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
-#include <poll.h>
 #include <pthread.h>
-#include <sys/shm.h>
 #include <sys/time.h>
 
-#include <ewoksys/vdevice.h>
-#include <ewoksys/vfs.h>
-#include <ewoksys/vfsc.h>
-#include <ewoksys/proto.h>
-#include <ewoksys/proc.h>
-#include <ewoksys/kernel_tic.h>
-#include <ewoksys/klog.h>
-#include <ewoksys/keydef.h>
-
-#include <displayman/displayman.h>
-#include <display/display.h>
-#include <graph/graph.h>
-#include <mouse/mouse.h>
-#include <keyb/keyb.h>
-#include <hid/hid_touch.h>
-#include <g2dclient/g2dclient.h>
-
+#include <desk_os/desk_os.h>
 #include "desk.h"
 #include "gfx.h"
 #include "desk_bigbuf.h"
@@ -42,6 +24,7 @@
 #include "desk_anim.h"
 #include "desk_ring.h"
 #include "desk_policy.h"
+#include "backends/desk_backend.h"
 #include "dui/desk_simd.h"
 #include "dui/font.h"
 #include "dui/dui_draw.h"
@@ -55,12 +38,11 @@
 #define RING_SLOTS       256
 #define FRAME_US_ACTIVE  2000u   /* low-latency input/animation wakeup */
 #define FRAME_US_IDLE    250000u /* 4 Hz idle safety wakeup (events signal g_wake_cond immediately) */
-#define FRAME_PACE_US    8000u   /* 125 Hz presentation ceiling: coalesces concurrent app commits */
-/* Theme tokens (spec §5): cached once at startup from <dui/theme.h>
- * (compiled-in macos-light fallbacks live in include/desk/theme.h). Drawing
- * code reads g_th only — no colour literals below except alpha helpers. */
+#define FRAME_PACE_US    6000u   /* ~166 Hz coalescing guard: never clips 120 fps video/3D on tick quantization */
+
+/* Theme tokens (spec §5): cached once at startup from <dui/theme.h>. */
 typedef struct {
-    int32_t  title_h, win_border, win_radius;
+    int32_t  title_h, win_border, win_radius, widget_radius;
     uint32_t title_active_top, title_active_bottom;
     uint32_t title_inactive_top, title_inactive_bottom;
     uint32_t title_highlight, title_hairline;
@@ -76,7 +58,6 @@ typedef struct {
     uint32_t tl_glyph, tl_highlight;
     int32_t  tl_d, tl_pitch, tl_pad, tl_hit, tl_hover_pct, tl_glyph_alpha_disabled;
     bool     tl_mono;
-    /* v2 parameterized window chrome layout & button style */
     uint8_t  btn_side;       /* 0 = left (macOS), 1 = right (Windows/Linux) */
     uint8_t  btn_style;      /* 0 = traffic-light, 1 = caption, 2 = pill */
     uint8_t  title_align;    /* 0 = center, 1 = left */
@@ -87,25 +68,19 @@ typedef struct {
     uint32_t btn_close_hover_bg, btn_close_hover_fg;
     int32_t  title_font_px, menubar_h;
     char     title_font[24];
-    /* Display output color filter (0=none, 1=mono, 2=duotone) */
     uint8_t  display_color_mode;
     uint8_t  display_tint_r, display_tint_g, display_tint_b;
     uint8_t  display_shadow_r, display_shadow_g, display_shadow_b;
 } desk_theme_t;
 
-
 extern uint32_t g_scale;
 
-/* Theme JSON pixel tokens are authored at the 2.0x Retina baseline (2000);
- * scale them proportionally for the active g_scale. */
 static inline int32_t scale_tok_px(int32_t px2x) {
     if (px2x <= 0) return px2x;
     int32_t v = (int32_t)(((int64_t)px2x * (int64_t)g_scale + 1000) / 2000);
     return v > 0 ? v : 1;
 }
 
-
-/* Decoration geometry macros read the cached theme tokens. */
 #define TITLE_H          (g_th.title_h)
 #define WIN_BORDER       (g_th.win_border)
 #define WIN_RADIUS       (g_th.win_radius)
@@ -113,7 +88,7 @@ static inline int32_t scale_tok_px(int32_t px2x) {
 
 /* ---- types ----------------------------------------------------------------- */
 
-typedef struct {
+struct conn {
     bool used;
     int fd;
     int main_pid;
@@ -125,16 +100,21 @@ typedef struct {
     desk_evt_ring_hdr_t* ring;
     desk_ring_writer_t ring_writer;
     int32_t ring_shm_id;
+    int     ring_fd;        /* POSIX memfd/shm fd (-1 on EwokOS) */
     uint32_t ring_size;
-    uint32_t evt_node;
-    uint32_t caps;          /* effective server caps advertised at HELLO */
-    uint32_t caps_hi;       /* v1.2: extended server caps (DESK_CAP2_*) */
-    bool subscribed;        /* WIN_SUBSCRIBE active (v0.2) */
-    uint32_t sub_filter;    /* DESK_WIN_LIST_* filter for WIN_INFO */
-    bool resync;            /* pushing a RESYNC marker (guards recursion) */
-    /* v1.2: per-connection reusable screen-capture SHM (zero-alloc hot path,
-     * automatically reclaimed after idle timeout or disconnect) */
+    uint32_t evt_node;      /* EwokOS VFS event node (0 on POSIX) */
+    int     wake_fd;        /* POSIX eventfd or pipe read-end sent to client (-1 on EwokOS) */
+    int     wake_wr_fd;     /* POSIX eventfd or pipe write-end held by server (-1 on EwokOS) */
+    int     reply_fds[DESK_TRANSPORT_MAX_FDS];
+    uint32_t reply_fd_count;
+    uint32_t caps;
+    uint32_t caps_hi;
+    bool subscribed;
+    uint32_t sub_filter;
+    bool resync;
+    /* v1.2: per-connection reusable screen-capture SHM */
     int32_t cap_shm_id;
+    int     cap_shm_fd;
     uint32_t* cap_shm_px;
     uint32_t cap_shm_bytes;
     uint64_t cap_shm_last_us;
@@ -147,30 +127,32 @@ typedef struct {
     int32_t  cap_track_y;
     int32_t  cap_track_w;
     int32_t  cap_track_h;
-} conn_t;
+};
 
 typedef struct {
     bool used;
     conn_t* conn;
     int32_t id;
     uint32_t w, h, stride, format, flags;
+    uint32_t shm_bytes;
     int32_t shm_id;
+    int     shm_fd;
     uint32_t* px;
-    /* v1.1 zero-copy double-buffered swapchain (DESK_SURFACE_FLAG_DOUBLE_BUFFER).
-     * When active, bufs[0] = px, bufs[1] = back_px, and SURFACE_COMMIT flips
-     * front_idx without copying a single pixel. */
+    /* v1.1 zero-copy double-buffered swapchain */
     int32_t back_shm_id;
+    int     back_shm_fd;
     uint32_t* back_px;
     uint32_t front_idx;
     bool double_buffered;
-    ewokos_addr_t phy_addr[2];
+    uint64_t phy_addr[2];
     bool gpu_dma;
-    /* Deskd-owned snapshot of the last committed frame for single-buffered
-     * surfaces so compose_region never reads a half-drawn frame. */
+    /* Deskd-owned snapshot of last committed frame for single-buffered surfaces */
     int32_t snap_shm_id;
+    int     snap_shm_fd;
     uint32_t* snap;
     bool snap_valid;
     bool committed;
+    uint32_t commit_gen;
     int32_t bound_win;
     int32_t bound_subsurf;
     bool pending_frame;
@@ -198,8 +180,8 @@ typedef struct {
     uint32_t req_flags;
     uint32_t flags;
     uint32_t state;
-    uint32_t prev_state;         /* state before MINIMIZED (restore target) */
-    int32_t x, y, w, h;          /* content geometry in display coords */
+    uint32_t prev_state;
+    int32_t x, y, w, h;
     uint32_t epoch;
     bool mapped;
     bool focused;
@@ -208,19 +190,17 @@ typedef struct {
     uint32_t cursor_id;
     uint32_t z;
     bool has_restore;
-    int32_t rx, ry, rw, rh;      /* pre-maximize / pre-fullscreen geometry */
-    int32_t parent_id;           /* v1.0: transient/modal parent (0 = none) */
-    uint32_t parent_flags;       /* DESK_PARENT_* */
-    uint32_t strut_edge;         /* v1.0: PANEL exclusive edge (DESK_EDGE_*) */
-    int32_t strut_size;          /* pixels reserved from strut_edge */
-    uint8_t info_vis[2];         /* last WIN_INFO set membership per filter
-                                  * mode: [0] default, [1] INCLUDE_ALL */
-    /* v1.2: atomic configure, size hints, backdrop blur, opaque/input regions */
+    int32_t rx, ry, rw, rh;
+    int32_t parent_id;
+    uint32_t parent_flags;
+    uint32_t strut_edge;
+    int32_t strut_size;
+    uint8_t info_vis[2];
     uint32_t acked_epoch;
     int32_t min_w, min_h;
     int32_t max_w, max_h;
     int32_t step_w, step_h;
-    uint32_t backdrop_style;     /* DESK_BACKDROP_* */
+    uint32_t backdrop_style;
     uint32_t backdrop_radius;
     uint32_t backdrop_tint;
     uint32_t backdrop_corner;
@@ -229,30 +209,30 @@ typedef struct {
     bool has_input_region;
     uint32_t input_count;
     desk_rect_t input_rects[DESK_REGION_MAX];
-    desk_anim_state_t anim;      /* v1.2: logical-vs-visual transform/animation */
-    bool has_committed;          /* true after first SURFACE_COMMIT */
-    bool pending_open_anim;      /* trigger macOS open animation on first commit */
-    bool pending_genie_in;       /* defer Genie-in restore until pixels are committed */
-    uint32_t* title_snap;        /* persistent cached native titlebar pixels */
+    desk_anim_state_t anim;
+    bool has_committed;
+    bool pending_open_anim;
+    bool pending_genie_in;
+    uint32_t* title_snap;
     int32_t title_snap_w;
     int32_t title_snap_h;
-    uint64_t title_snap_key;     /* hash of width/focus/hover/press/theme/title */
-    /* Last committed frame, shown until the resized surface commits. Borrowed
-     * from the old surface; owned only once that surface has been released. */
+    uint64_t title_snap_key;
     const uint32_t* resize_snap;
     uint32_t resize_snap_w;
     uint32_t resize_snap_h;
     uint32_t resize_snap_stride;
-    int32_t resize_snap_shm_id;  /* valid when resize_snap_owned */
+    int32_t resize_snap_shm_id;
+    int     resize_snap_shm_fd;
+    uint32_t resize_snap_shm_bytes;
     bool resize_snap_owned;
     bool resize_snap_gpu_dma;
     bool resize_snap_alpha;
-    uint32_t lifecycle;          /* v1.3: DESK_LIFECYCLE_* */
-    bool auto_maximized;         /* true iff maximized automatically by mobile/kiosk WM policy */
-    bool mobile_minimized;       /* true iff minimized by mobile/kiosk Home switch (not user desktop minimize) */
-    bool detached_opaque;        /* remembers OPAQUE flag while surface is detached in background */
-    bool has_min_target;         /* true iff Shell bound an explicit Genie icon rect for this window */
-    desk_rect_t min_target;      /* screen-space physical px rect of the app's Dock/Taskbar icon */
+    uint32_t lifecycle;
+    bool auto_maximized;
+    bool mobile_minimized;
+    bool detached_opaque;
+    bool has_min_target;
+    desk_rect_t min_target;
 } win_t;
 
 typedef struct {
@@ -267,30 +247,28 @@ typedef struct {
     uint32_t next_notify;
 } server_t;
 
-
 typedef struct {
     uint64_t frames;
     uint64_t compose_us;
     uint64_t backdrop_us;
     uint64_t shadow_us;
     uint64_t blit_us;
+    uint64_t drag_bg_us;
+    uint64_t halo_us;
     uint64_t flush_us;
     uint64_t max_frame_us;
     uint64_t wp_blur_hits;
     uint64_t live_blur_hits;
+    uint64_t drag_bg_hits;
+    uint64_t drag_bg_builds;
 } desk_perf_t;
 
-
 static inline uint64_t perf_now_us(void) {
-    uint64_t ns = 0;
-    if (kernel_tic_nsec(&ns) == 0)
-        return ns / 1000ull;
-    return kernel_tic_ms(0) * 1000ull;
+    return desk_os_time_us();
 }
 
 #define DAMAGE_MAX 8
 
-/* v1.0 global key & gesture grabs (Shell) */
 typedef struct {
     bool used;
     conn_t* conn;
@@ -307,8 +285,6 @@ typedef struct {
     uint32_t grab_id;
 } gesture_grab_t;
 
-
-/* v1.0 multi-touch tracking state */
 typedef struct {
     bool active;
     bool claimed_by_grab;
@@ -319,7 +295,6 @@ typedef struct {
     uint64_t down_ms;
 } touch_slot_t;
 
-/* multi-MIME clipboard */
 #define MAX_CLIP_SLOTS 4
 typedef struct {
     bool valid;
@@ -331,8 +306,8 @@ typedef struct {
 
 typedef struct {
     win_t* win;
-    int part;       /* 0 content, 1 titlebar, 2 close, 3 maximize, 4 minimize, 5 resize */
-    uint32_t edges; /* DESK_EDGE_* mask when part == HIT_RESIZE */
+    int part;
+    uint32_t edges;
 } hit_t;
 
 #define HIT_CONTENT      0
@@ -344,8 +319,6 @@ typedef struct {
 #define HIT_WIDGET_BAR   6
 #define HIT_WIDGET_CLOSE 7
 
-/* HiDPI-scaled resize grab zones so edges and corners remain effortless to hit
- * on @2x displays (e.g. iPhone Air / iPad Pro) even when near screen edges. */
 static inline int32_t resize_outer_pad(void) {
     int32_t v = scale_tok_px(14);
     return v < 6 ? 6 : v;
@@ -387,11 +360,10 @@ extern pthread_mutex_t g_lock;
 extern pthread_mutex_t g_fb_lock;
 extern pthread_cond_t  g_wake_cond;
 extern uint64_t        g_last_activity_us;
-extern display_t g_display;
-extern graph_t* g_disp_graph;
+extern desk_be_display_info_t g_disp;
 extern gfx_t g_fb;
 extern int32_t g_w, g_h;
-#define FB_HIST_N 32
+#define FB_HIST_N 128
 typedef struct {
     uint64_t seq;
     int32_t  x0, y0, x1, y1;
@@ -400,6 +372,7 @@ typedef struct {
 extern uint32_t g_wp_gen;
 extern uint64_t g_fb_seq;
 extern fb_hist_entry_t g_fb_hist[FB_HIST_N];
+extern uint64_t g_last_capture_us;
 extern desk_perf_t g_perf;
 extern desk_rotation_t g_rotation;
 extern bool g_has_touch;
@@ -413,7 +386,7 @@ extern desk_rect_t g_damage[DAMAGE_MAX];
 extern int g_damage_n;
 extern bool g_damage_all;
 extern bool g_damage_non_hud;
-extern grect_t g_flush_rects[DAMAGE_MAX];
+extern desk_rect_t g_flush_rects[DAMAGE_MAX];
 extern uint32_t g_flush_n;
 extern bool g_flush_all;
 extern bool g_frames_pending;
@@ -506,8 +479,8 @@ subsurface_t* subsurface_for_surface(int32_t surface_id);
 uint32_t count_active_subsurfaces(void);
 int count_wins(conn_t* c);
 int count_surfaces(conn_t* c);
-int32_t shm_alloc(uint32_t size);
-void shm_free(int32_t id, void* ptr);
+bool desk_shm_alloc(uint32_t size, int32_t* out_id, int* out_fd, void** out_ptr);
+void desk_shm_free(int32_t id, int fd, void* ptr, uint32_t size);
 void conn_push_event(conn_t* c, uint16_t type, const void* payload, uint32_t plen, uint16_t flags);
 void flush_all_event_rings_locked(void);
 bool conn_ensure_ring(conn_t* c);
@@ -575,12 +548,11 @@ void shape_spans_init(void);
 void win_free_title_snap(win_t* w);
 void win_free_resize_snap(win_t* w);
 void win_capture_resize_snap(win_t* w, const surface_t* old);
-void surface_buf_release(int32_t shm_id, uint32_t* px, bool gpu_dma);
+void surface_buf_release(int32_t shm_id, int shm_fd, uint32_t* px, uint32_t bytes, bool gpu_dma);
 void surface_drop_snapshot(surface_t* s);
 bool win_is_covered(const win_t* w);
-void display_drop_shadow_buffer(void);
 void win_capture_title_snap(win_t* w);
-void comp_defer_or_shm_free(int32_t shm_id, void* p, bool gpu_dma);
+void comp_defer_or_shm_free(int32_t shm_id, int shm_fd, void* p, uint32_t bytes, bool gpu_dma);
 void find_dock_genie_target(const win_t* w, desk_rect_t* out);
 void free_halo_save(void);
 void compose_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
@@ -592,7 +564,6 @@ void pointer_update_hover(bool send_motion, int32_t oldx, int32_t oldy, int32_t 
 void pointer_send_axis(win_t* w, uint32_t axis, int32_t value);
 void dnd_send(win_t* target, uint16_t type, bool with_data);
 void dnd_cancel(void);
-void handle_mouse_event(const mouse_evt_t* m);
 void handle_pointer_motion_logical(int32_t x, int32_t y, int32_t relx, int32_t rely);
 void handle_pointer_button_logical(int32_t x, int32_t y, uint32_t bit, bool down);
 bool emit_gesture_phased(uint32_t kind, uint32_t phase, int32_t x, int32_t y, int32_t dx, int32_t dy, int32_t scale, int32_t rotation, uint32_t fingers, win_t* fallback_win);
@@ -600,14 +571,10 @@ bool gesture_has_grab(uint32_t kind, uint32_t fingers);
 int32_t gesture_handoff_begin(win_t* w, uint32_t kind, int32_t local_start_x, int32_t local_start_y);
 void gesture_handoff_cancel(bool emit_cancel);
 void auto_feed_clear(void);
-void handle_touch_frame(const touch_mt_evt_t* frame);
 void destroy_subsurface(subsurface_t* ss);
 void release_surface_locked(surface_t* s, bool emit_damage);
 desk_rect_t work_area(void);
 int32_t handle_request(conn_t* c, uint16_t type, const unsigned char* p, uint32_t plen, unsigned char* rep, uint32_t rep_cap, uint32_t* rep_len, uint16_t* rep_flags);
-void* mouse_thread(void* arg);
-void* kbd_thread(void* arg);
-void* touch_thread(void* arg);
 
 /* ---- cross-module inline helpers ------------------------------------------- */
 static inline int32_t i_min2(int32_t a, int32_t b) { return a < b ? a : b; }
@@ -627,7 +594,6 @@ static inline void wake_compositor_locked(void) {
 static inline bool win_is_pending_anim(const win_t* w) {
     return w != NULL && (w->pending_open_anim || w->pending_genie_in);
 }
-
 static inline const uint32_t* surface_front_pixels(const surface_t* s) {
     if (s->double_buffered && s->back_px != NULL)
         return (s->front_idx == 1u) ? s->back_px : s->px;

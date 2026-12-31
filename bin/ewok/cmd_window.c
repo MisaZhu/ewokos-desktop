@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef __ewokos__
+#ifdef EWOK_HAVE_LIBDESK
 #include <desk/client.h>
 
 static const char* win_state_name(uint32_t s) {

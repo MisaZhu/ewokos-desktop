@@ -21,6 +21,10 @@
 extern "C" {
 #endif
 
+#if defined(__ewokos__) && !defined(EWOK_HAVE_LIBDESK)
+#define EWOK_HAVE_LIBDESK 1
+#endif
+
 #define EWOK_CLI_VERSION        "0.1.0"
 #define EWOK_APPS_DIR           "/apps"
 #define EWOK_STAGING_DIR        "/apps/.staging"

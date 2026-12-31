@@ -1,25 +1,13 @@
-/* deskd.c — Global state, vdevice glue, main compositor loop, dev.cmd, and startup. */
+/* deskd.c — OS-agnostic Desk Protocol v1.3 compositor core, lifecycle, and startup.
+ *
+ * All OS-specific display scan-out, IPC transport, and raw input devices live in
+ * `drivers/deskd/backends/<os>/backend_<os>.c` behind `backends/desk_backend.h`.
+ */
 #include "desk_internal.h"
 
-/* deskd — Desk Protocol v0.1 compositor / input / display-shape daemon.
- *
- * Standard EwokOS vdevice daemon (device_run, mounted at /dev/desk,
- * FS_TYPE_CHAR | FS_TYPE_ANNOUNIMOUS, 0666, multi_task=true) exactly like
- * xserverd was mounted at /dev/x. It owns the display through libdisplayman /
- * libdisplay (/dev/disp0 -> fbdisplayd), reads the raw mouse / keyboard
- * drivers (/dev/mouse0, /dev/keyb0) and implements the Desk Protocol v0.1
- * surface / window / input / event-ring contract from include/desk headers.
- *
- * Scope of this build: minimal built-in WM policy (placement, decoration
- * drawing, focus, raise, titlebar drag + close button) so the desktop is
- * usable before the separate WM policy process exists (v0.1 phase A).
- */
 desk_theme_t g_th;
 uint32_t g_scale = 2000;
 
-/* Compute default logical HiDPI scale (milli-units: 2000 = 2.0x, 1500 = 1.5x,
- * 1000 = 1.0x) from physical display geometry so every display lands in a
- * consistent logical desktop workspace (~1067..1440 pt wide). */
 uint32_t default_scale_for_mode(int32_t w, int32_t h) {
     return desk_default_scale_for_mode(w, h);
 }
@@ -41,9 +29,9 @@ void apply_display_filter_tokens(const dui_app_theme_t* app_th) {
 void theme_apply_tokens(void) {
     const char* name = dui_theme_name();
     if (name != NULL && name[0] != 0)
-        klog("theme: loaded %s (scale=%u.%02ux)\n", name, g_scale / 1000u, (g_scale % 1000u) / 10u);
+        desk_os_log("theme: loaded %s (scale=%u.%02ux)\n", name, g_scale / 1000u, (g_scale % 1000u) / 10u);
     else
-        klog("theme: defaults (scale=%u.%02ux)\n", g_scale / 1000u, (g_scale % 1000u) / 10u);
+        desk_os_log("theme: defaults (scale=%u.%02ux)\n", g_scale / 1000u, (g_scale % 1000u) / 10u);
 
     g_th.title_h  = scale_tok_px(dui_theme_px(T_TOK_TITLE_H));
     g_th.win_border = dui_theme_px(T_TOK_WIN_BORDER);
@@ -51,6 +39,8 @@ void theme_apply_tokens(void) {
     if (g_th.title_h < 22) g_th.title_h = 22;
     if (g_th.win_border < 0) g_th.win_border = T_WIN_BORDER;
     if (g_th.win_radius < 0) g_th.win_radius = T_WIN_RADIUS;
+    int32_t wr_raw = dui_theme_px(T_TOK_WIDGET_RADIUS);
+    g_th.widget_radius = (wr_raw >= 0) ? scale_tok_px(wr_raw) : g_th.win_radius;
     g_th.title_active_top = dui_theme_color(T_TOK_TITLEBAR_ACTIVE_TOP);
     g_th.title_active_bottom = dui_theme_color(T_TOK_TITLEBAR_ACTIVE_BOTTOM);
     g_th.title_inactive_top = dui_theme_color(T_TOK_TITLEBAR_INACTIVE_TOP);
@@ -91,7 +81,6 @@ void theme_apply_tokens(void) {
     g_th.tl_mono = (mono_s != NULL && (strcmp(mono_s, "true") == 0 || strcmp(mono_s, "1") == 0)) ||
                    (((g_th.tl_close >> 8) & 0xFFu) > ((g_th.tl_close >> 16) & 0xFFu) + 40u);
 
-    /* v2 parameterized window chrome layout & button style */
     const char* side_s = dui_theme_str(T_TOK_WIN_BTN_SIDE, "left");
     g_th.btn_side = (side_s != NULL && strcmp(side_s, "right") == 0) ? 1u : 0u;
     const char* style_s = dui_theme_str(T_TOK_WIN_BTN_STYLE, "traffic-light");
@@ -104,7 +93,6 @@ void theme_apply_tokens(void) {
     const char* align_s = dui_theme_str(T_TOK_WIN_TITLE_ALIGN, "center");
     g_th.title_align = (align_s != NULL && strcmp(align_s, "left") == 0) ? 1u : 0u;
 
-    /* Parse comma-separated button order; always guarantee HIT_CLOSE is present. */
     g_th.btn_order[0] = (g_th.btn_side == 1u) ? HIT_MINIMIZE : HIT_CLOSE;
     g_th.btn_order[1] = (g_th.btn_side == 1u) ? HIT_MAXIMIZE : HIT_MINIMIZE;
     g_th.btn_order[2] = (g_th.btn_side == 1u) ? HIT_CLOSE    : HIT_MAXIMIZE;
@@ -164,8 +152,6 @@ void theme_apply_tokens(void) {
     dui_theme_resolve_app_current(&app_th);
     apply_display_filter_tokens(&app_th);
 
-    /* Pre-warm active & inactive window 9-slice shadows off the hot 120 FPS
-     * frame path so opening or focusing the first window incurs 0 ms miss. */
     if (g_th.shadow_blur > 0) {
         uint32_t act_a = (uint32_t)g_th.shadow_alpha_active * 2u;
         if (act_a > 210u) act_a = 210u;
@@ -190,7 +176,6 @@ static void theme_load(void) {
 
 server_t g_srv;
 
-/* v1.1 hardware /dev/g2d capability probe cached at startup. */
 bool     g_g2d_available = false;
 bool     g_g2d_blit_supported = true;
 uint32_t g_gpu_version = 0;
@@ -199,7 +184,6 @@ bool     g_pgl_3d_available = false;
 uint32_t g_g2d_blits = 0;
 uint32_t g_cpu_blits = 0;
 
-/* v1.2 display power, global cursor visibility, theme generation, uptime. */
 uint32_t g_power_state = DESK_POWER_ON;
 bool     g_power_blank_pending = false;
 bool     g_cursor_visible = true;
@@ -211,8 +195,8 @@ char     g_theme_name[DESK_MAX_THEME_NAME] = "macos";
 bool     g_theme_rpc_active = false;
 static uint64_t g_start_ms = 0;
 static uint64_t g_last_present_us = 0;
+uint64_t g_last_capture_us = 0;
 
-/* v1.3 shell-configured WM policy & dynamic safe-area / keyboard insets. */
 desk_wm_policy_t g_wm_policy = { DESK_WM_POLICY_DESKTOP, 0u, {0, 0, 0, 0} };
 desk_evt_insets_changed_t g_insets = { 0, 0, 0, 0, 0, 0, 0, 0 };
 desk_gesture_rec_t g_gesture_rec;
@@ -223,9 +207,7 @@ pthread_mutex_t g_fb_lock;
 pthread_cond_t  g_wake_cond;
 uint64_t        g_last_activity_us = 0;
 
-/* display / framebuffer */
-display_t g_display;
-graph_t* g_disp_graph;
+desk_be_display_info_t g_disp;
 static uint32_t* g_cpu_fb = NULL;
 static size_t    g_cpu_fb_cap = 0;
 gfx_t g_fb;
@@ -237,36 +219,16 @@ fb_hist_entry_t g_fb_hist[FB_HIST_N];
 desk_perf_t g_perf;
 size_t g_bigbuf_bytes = 0;
 
-/* libdisplay pairs the scan-out canvas `g` with a second full-screen SHM
- * `cache_g` (22 MiB at 2752x2064) and copies between them on every flush
- * through /dev/g2d, whose attach cache then maps both as well. That indirection
- * hides half-drawn frames from a panel that reads `g` on its own. fbdisplayd
- * never does: it copies `g` to its own DMA buffer inside the flush call, and
- * deskd always waits for that call before composing again. Compose straight into
- * `g` there. Real GPUs (g_gpu_version > 0) keep the libdisplay default. */
-void display_drop_shadow_buffer(void) {
-    if (g_gpu_version != 0 || g_display.g == NULL || g_display.cache_g == NULL)
-        return;
-    graph_free(g_display.cache_g);
-    g_display.cache_g = NULL;
-    g_disp_graph = g_display.g;
-}
-
-
 void init_fb_buffers(void) {
-    /* On QEMU virt software ramfb (g_gpu_version == 0) with 0° rotation,
-     * g_disp_graph is fbdisplayd's own write-back cached canvas (see
-     * display_drop_shadow_buffer). Composing directly into it needs no shadow
-     * framebuffer and no sync_cpu_fb_to_disp(). Keep
-     * g_cpu_fb for real hardware GPUs (SHM_NOCACHE) or software rotation. */
     bool need_rot_buf = (g_rotation != DESK_ROTATE_0);
-    if (!need_rot_buf && g_gpu_version == 0 && g_disp_graph != NULL && g_disp_graph->buffer != NULL) {
+    if (!need_rot_buf && g_disp.direct_cached && g_disp.buffer != NULL &&
+            g_disp.stride_px == g_w) {
         if (g_cpu_fb != NULL) {
             desk_big_free(g_cpu_fb, g_cpu_fb_cap * sizeof(uint32_t));
             g_cpu_fb = NULL;
             g_cpu_fb_cap = 0;
         }
-        gfx_init(&g_fb, g_disp_graph->buffer, (uint32_t)g_w, (uint32_t)g_h, (uint32_t)g_w * 4u);
+        gfx_init(&g_fb, g_disp.buffer, (uint32_t)g_w, (uint32_t)g_h, (uint32_t)g_w * 4u);
         desk_fx_wp_invalidate();
         return;
     }
@@ -277,15 +239,13 @@ void init_fb_buffers(void) {
         g_cpu_fb = (uint32_t*)desk_big_alloc(npix * sizeof(uint32_t));
         g_cpu_fb_cap = (g_cpu_fb != NULL) ? npix : 0;
     }
-    uint32_t* target = (g_cpu_fb != NULL) ? g_cpu_fb : g_disp_graph->buffer;
+    uint32_t* target = (g_cpu_fb != NULL) ? g_cpu_fb : g_disp.buffer;
     gfx_init(&g_fb, target, (uint32_t)g_w, (uint32_t)g_h, (uint32_t)g_w * 4u);
     desk_fx_wp_invalidate();
 }
 
 void sync_cpu_fb_to_disp(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
-    if (g_cpu_fb == NULL || g_disp_graph == NULL || g_disp_graph->buffer == NULL)
-        return;
-    if (g_cpu_fb == g_disp_graph->buffer)
+    if (g_cpu_fb == NULL || g_disp.buffer == NULL || g_cpu_fb == g_disp.buffer)
         return;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
@@ -293,25 +253,28 @@ void sync_cpu_fb_to_disp(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     if (y1 > g_h) y1 = g_h;
     if (x0 >= x1 || y0 >= y1)
         return;
-    uint32_t* dst_base = g_disp_graph->buffer;
-    int32_t pw = g_disp_graph->w;
-    int32_t ph = g_disp_graph->h;
+    uint32_t* dst_base = g_disp.buffer;
+    int32_t pw = g_disp.w;
+    int32_t ph = g_disp.h;
+    int32_t pstride = g_disp.stride_px > 0 ? g_disp.stride_px : pw;
+
     if (g_rotation == DESK_ROTATE_0) {
-        if (x0 == 0 && x1 == g_w) {
+        if (x0 == 0 && x1 == g_w && pstride == g_w) {
             size_t off = (size_t)y0 * (size_t)g_w;
             size_t bytes = (size_t)(y1 - y0) * (size_t)g_w * 4u;
             desk_simd_memcpy(dst_base + off, g_cpu_fb + off, bytes);
         } else {
             size_t row_bytes = (size_t)(x1 - x0) * 4u;
             for (int32_t y = y0; y < y1; y++) {
-                size_t off = (size_t)y * (size_t)g_w + (size_t)x0;
-                desk_simd_memcpy(dst_base + off, g_cpu_fb + off, row_bytes);
+                desk_simd_memcpy(dst_base + (size_t)y * (size_t)pstride + (size_t)x0,
+                                 g_cpu_fb + (size_t)y * (size_t)g_w + (size_t)x0,
+                                 row_bytes);
             }
         }
     } else if (g_rotation == DESK_ROTATE_180) {
         for (int32_t y = y0; y < y1; y++) {
             const uint32_t* srow = g_cpu_fb + (size_t)y * (size_t)g_w;
-            uint32_t* drow = dst_base + (size_t)(ph - 1 - y) * (size_t)pw;
+            uint32_t* drow = dst_base + (size_t)(ph - 1 - y) * (size_t)pstride;
             for (int32_t x = x0; x < x1; x++)
                 drow[pw - 1 - x] = srow[x];
         }
@@ -322,7 +285,7 @@ void sync_cpu_fb_to_disp(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
             if (dx < 0 || dx >= pw) continue;
             for (int32_t x = x0; x < x1; x++) {
                 if (x >= 0 && x < ph)
-                    dst_base[(size_t)x * (size_t)pw + (size_t)dx] = srow[x];
+                    dst_base[(size_t)x * (size_t)pstride + (size_t)dx] = srow[x];
             }
         }
     } else if (g_rotation == DESK_ROTATE_270) {
@@ -333,13 +296,13 @@ void sync_cpu_fb_to_disp(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
             for (int32_t x = x0; x < x1; x++) {
                 int32_t dy = ph - 1 - x;
                 if (dy >= 0 && dy < ph)
-                    dst_base[(size_t)dy * (size_t)pw + (size_t)dx] = srow[x];
+                    dst_base[(size_t)dy * (size_t)pstride + (size_t)dx] = srow[x];
             }
         }
     }
 }
+
 desk_rotation_t g_rotation = DESK_ROTATE_0;
-/* g_scale is declared above theme_apply_tokens() */
 bool g_has_touch = false;
 bool g_has_hw_keyboard = false;
 bool g_hw_keyboard_active = false;
@@ -348,74 +311,44 @@ bool g_shape_nonrect;
 desk_rect_t g_safe;
 bool g_flush_pending = false;
 
-/* ---- vdevice callbacks ----------------------------------------------------- */
+/* ---- connection lifecycle & RPC framing (called by active OS backend) ----- */
 
-static void reply_send(proto_t* out, uint16_t type, uint32_t seq, int32_t status,
-        const void* payload, uint32_t plen, uint16_t flags) {
-    uint32_t total = (DESK_MSG_HEADER_SIZE + plen + 7u) & ~7u;
-    if (total > DESK_MAX_MSG_SIZE) {
-        plen = 0;
-        total = DESK_MSG_HEADER_SIZE;
-        status = DESK_ERR_TOOBIG;
-        flags = 0;
-    }
-    unsigned char* buf = (unsigned char*)calloc(1, total);
-    if (buf == NULL)
-        return;
-    desk_msg_hdr_init((desk_msg_hdr_t*)buf, type, seq, total);
-    desk_msg_hdr_t* h = (desk_msg_hdr_t*)buf;
-    h->flags = (uint16_t)(DESK_MSG_FLAG_REPLY | flags);
-    h->status = status;
-    if (plen > 0 && payload != NULL)
-        memcpy(buf + DESK_MSG_HEADER_SIZE, payload, plen);
-    PF->add(out, buf, total);
-    free(buf);
-}
-
-static int main_pid_of(int from_pid) {
-    int p = proc_getpid(from_pid);
-    return p > 0 ? p : from_pid;
-}
-
-static conn_t* conn_alloc(int fd, int from_pid) {
+static conn_t* conn_alloc_locked(int fd, int raw_pid) {
     for (int i = 0; i < MAX_CONNS; i++) {
         conn_t* c = &g_srv.conns[i];
         if (c->used) continue;
         memset(c, 0, sizeof(*c));
         c->used = true;
         c->fd = fd;
-        c->main_pid = main_pid_of(from_pid);
-        procinfo_t pinfo;
-        if (proc_info(c->main_pid, &pinfo) == 0)
-            c->uid = pinfo.uid;
-        else
-            c->uid = 65534;
-        c->uuid = proc_get_uuid(c->main_pid);
         c->ring_shm_id = -1;
+        c->ring_fd = -1;
+        c->wake_fd = -1;
+        c->wake_wr_fd = -1;
         c->cap_shm_id = -1;
+        c->cap_shm_fd = -1;
+        desk_be_conn_fill_cred(c, raw_pid);
         return c;
     }
     return NULL;
 }
 
-static conn_t* find_conn(int fd, int from_pid) {
-    int mpid = main_pid_of(from_pid);
+static conn_t* find_conn_locked(int fd, int raw_pid) {
     for (int i = 0; i < MAX_CONNS; i++) {
         conn_t* c = &g_srv.conns[i];
-        if (c->used && c->fd == fd && c->main_pid == mpid)
+        if (c->used && c->fd == fd && (raw_pid <= 0 || c->main_pid == raw_pid))
             return c;
     }
-    /* the fd number is only meaningful per process; a client that closed and
-     * reopened the device may reuse the same fd - match by pid then */
-    for (int i = 0; i < MAX_CONNS; i++) {
-        conn_t* c = &g_srv.conns[i];
-        if (c->used && c->main_pid == mpid)
-            return c;
+    if (raw_pid > 0) {
+        for (int i = 0; i < MAX_CONNS; i++) {
+            conn_t* c = &g_srv.conns[i];
+            if (c->used && c->main_pid == raw_pid)
+                return c;
+        }
     }
     return NULL;
 }
 
-static void teardown_conn(conn_t* c) {
+static void teardown_conn_locked(conn_t* c) {
     bool need_focus = false;
     if (g_ime_conn == c) {
         g_ime_conn = NULL;
@@ -488,10 +421,11 @@ static void teardown_conn(conn_t* c) {
         if (!s->used || s->conn != c) continue;
         release_surface_locked(s, false);
     }
-    if (c->cap_shm_px != NULL || c->cap_shm_id > 0) {
-        shm_free(c->cap_shm_id, c->cap_shm_px);
+    if (c->cap_shm_px != NULL || c->cap_shm_id > 0 || c->cap_shm_fd >= 0) {
+        desk_shm_free(c->cap_shm_id, c->cap_shm_fd, c->cap_shm_px, c->cap_shm_bytes);
         c->cap_shm_px = NULL;
         c->cap_shm_id = -1;
+        c->cap_shm_fd = -1;
         c->cap_shm_bytes = 0;
         c->cap_last_fb_seq = 0;
         c->cap_last_w = 0;
@@ -509,93 +443,127 @@ static void teardown_conn(conn_t* c) {
     damage_all();
 }
 
-static int desk_open(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
-        int oflag, void* p) {
-    (void)dev; (void)info; (void)oflag; (void)p;
-    if (fd < 0) return -1;
+conn_t* desk_core_conn_open(int fd, int raw_pid) {
     pthread_mutex_lock(&g_lock);
-    conn_t* c = conn_alloc(fd, from_pid);
+    conn_t* c = conn_alloc_locked(fd, raw_pid);
     pthread_mutex_unlock(&g_lock);
-    return c != NULL ? 0 : -1;
+    return c;
 }
 
-static int desk_close(vdevice_t* dev, int fd, int from_pid, ewokos_addr_t node,
-        fsinfo_t* fsinfo, void* p) {
-    (void)dev; (void)node; (void)fsinfo; (void)p;
+conn_t* desk_core_conn_find(int fd, int raw_pid) {
     pthread_mutex_lock(&g_lock);
-    conn_t* c = find_conn(fd, from_pid);
-    if (c != NULL)
-        teardown_conn(c);
+    conn_t* c = find_conn_locked(fd, raw_pid);
     pthread_mutex_unlock(&g_lock);
-    return 0;
+    return c;
 }
 
-static int desk_fcntl(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
-        int cmd, proto_t* in, proto_t* out, void* p) {
-    (void)dev; (void)info; (void)p;
-    int ret = 0;
+void desk_core_conn_close(conn_t* c) {
+    if (c == NULL) return;
     pthread_mutex_lock(&g_lock);
-    conn_t* c = find_conn(fd, from_pid);
-    if (c == NULL)
-        c = conn_alloc(fd, from_pid);
-    if (c == NULL) {
-        pthread_mutex_unlock(&g_lock);
-        return -1;
+    if (c->used)
+        teardown_conn_locked(c);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static uint32_t build_reply_frame(uint8_t* out_buf, uint32_t out_cap,
+        uint16_t type, uint32_t seq, int32_t status,
+        const void* payload, uint32_t plen, uint16_t flags) {
+    uint32_t total = (DESK_MSG_HEADER_SIZE + plen + 7u) & ~7u;
+    if (total > DESK_MAX_MSG_SIZE || total > out_cap) {
+        plen = 0;
+        total = DESK_MSG_HEADER_SIZE;
+        status = DESK_ERR_TOOBIG;
+        flags = 0;
     }
+    memset(out_buf, 0, total);
+    desk_msg_hdr_t* h = (desk_msg_hdr_t*)out_buf;
+    desk_msg_hdr_init(h, type, seq, total);
+    h->flags = (uint16_t)(DESK_MSG_FLAG_REPLY | flags);
+    h->status = status;
+    if (plen > 0u && payload != NULL)
+        memcpy(out_buf + DESK_MSG_HEADER_SIZE, payload, plen);
+    return total;
+}
 
-    if (cmd == DESK_CNTL_CALL) {
-        int32_t sz = 0;
-        void* data = in != NULL ? proto_read(in, &sz) : NULL;
-        if (data == NULL || sz < (int32_t)DESK_MSG_HEADER_SIZE) {
-            reply_send(out, 0, 0, DESK_ERR_INVAL, NULL, 0, 0);
-        } else {
-            const desk_msg_hdr_t* hdr = (const desk_msg_hdr_t*)data;
-            uint16_t rtype = hdr->type;
-            uint32_t rseq = hdr->seq;
-            int32_t v = desk_msg_validate(data, (uint32_t)sz);
-            if (v != DESK_OK) {
-                if (hdr->magic == DESK_MSG_MAGIC)
-                    reply_send(out, rtype, rseq, v, NULL, 0, 0);
-                else
-                    reply_send(out, 0, 0, DESK_ERR_INVAL, NULL, 0, 0);
-            } else {
-                unsigned char* rep = (unsigned char*)calloc(1, DESK_MAX_MSG_SIZE);
-                uint32_t rlen = 0;
-                uint16_t rflags = 0;
-                int32_t st = handle_request(c, rtype,
-                        (const unsigned char*)data + DESK_MSG_HEADER_SIZE,
-                        hdr->size - DESK_MSG_HEADER_SIZE,
-                        rep, DESK_MAX_MSG_SIZE, &rlen, &rflags);
-                if (st == DESK_OK && rflags == 0 && rlen != 0)
-                    rflags = 0;
-                reply_send(out, rtype, rseq, st,
-                        (st == DESK_OK || rlen > 0) ? rep : NULL,
-                        (st == DESK_OK || rlen > 0) ? rlen : 0,
-                        rflags);
-                free(rep);
-            }
-        }
-    } else if (cmd == DESK_CNTL_GET_EVT_RING) {
-        if (conn_ensure_ring(c)) {
-            desk_evt_ring_info_t ri;
-            memset(&ri, 0, sizeof(ri));
-            ri.shm_id = c->ring_shm_id;
-            ri.ring_size = c->ring_size;
-            ri.evt_node = c->evt_node;
-            PF->add(out, &ri, sizeof(ri));
-        } else {
-            ret = -1;
-        }
-    } else if (cmd == DESK_CNTL_GET_EVT_NODE) {
-        if (conn_ensure_ring(c))
-            PF->addi(out, (int32_t)c->evt_node);
-        else
-            ret = -1;
+uint32_t desk_core_dispatch_msg(conn_t* c, const void* in_buf, uint32_t in_len,
+        uint8_t* out_buf, uint32_t out_cap) {
+    if (c == NULL || out_buf == NULL || out_cap < DESK_MSG_HEADER_SIZE)
+        return 0u;
+
+    pthread_mutex_lock(&g_lock);
+    c->reply_fd_count = 0u;
+    uint32_t out_len = 0u;
+
+    if (in_buf == NULL || in_len < DESK_MSG_HEADER_SIZE) {
+        out_len = build_reply_frame(out_buf, out_cap, 0, 0, DESK_ERR_INVAL, NULL, 0, 0);
     } else {
-        ret = -1;
+        const desk_msg_hdr_t* hdr = (const desk_msg_hdr_t*)in_buf;
+        uint16_t rtype = hdr->type;
+        uint32_t rseq  = hdr->seq;
+        int32_t v = desk_msg_validate(in_buf, in_len);
+        if (v != DESK_OK) {
+            if (hdr->magic == DESK_MSG_MAGIC)
+                out_len = build_reply_frame(out_buf, out_cap, rtype, rseq, v, NULL, 0, 0);
+            else
+                out_len = build_reply_frame(out_buf, out_cap, 0, 0, DESK_ERR_INVAL, NULL, 0, 0);
+        } else if (rtype == DESK_TRANSPORT_REQ_GET_EVT_RING) {
+            /* Portable stream-socket event ring bootstrap (identical to DESK_CNTL_GET_EVT_RING). */
+            if (conn_ensure_ring(c)) {
+                desk_evt_ring_info_t ri;
+                memset(&ri, 0, sizeof(ri));
+                ri.shm_id    = c->ring_shm_id;
+                ri.ring_size = c->ring_size;
+                ri.evt_node  = c->evt_node;
+                if (c->ring_fd >= 0) desk_be_reply_attach_fd(c, c->ring_fd);
+                if (c->wake_fd >= 0) desk_be_reply_attach_fd(c, c->wake_fd);
+                out_len = build_reply_frame(out_buf, out_cap, rtype, rseq, DESK_OK,
+                        &ri, sizeof(ri), 0);
+            } else {
+                out_len = build_reply_frame(out_buf, out_cap, rtype, rseq, DESK_ERR_NOMEM,
+                        NULL, 0, 0);
+            }
+        } else {
+            /* Held under g_lock: reuse a static zeroed reply buffer instead of
+             * calloc(1, 65536) + free() on every single SURFACE_COMMIT IPC. */
+            static unsigned char s_rep_buf[DESK_MAX_MSG_SIZE];
+            static uint32_t s_rep_dirty = 0u;
+            if (s_rep_dirty > 0u) {
+                memset(s_rep_buf, 0, s_rep_dirty);
+                s_rep_dirty = 0u;
+            }
+            uint32_t rlen = 0;
+            uint16_t rflags = 0;
+            int32_t st = handle_request(c, rtype,
+                    (const unsigned char*)in_buf + DESK_MSG_HEADER_SIZE,
+                    hdr->size - DESK_MSG_HEADER_SIZE,
+                    s_rep_buf, DESK_MAX_MSG_SIZE, &rlen, &rflags);
+            if (rlen > 0u)
+                s_rep_dirty = (rlen <= DESK_MAX_MSG_SIZE) ? rlen : DESK_MAX_MSG_SIZE;
+            out_len = build_reply_frame(out_buf, out_cap, rtype, rseq, st,
+                    (st == DESK_OK || rlen > 0u) ? s_rep_buf : NULL,
+                    (st == DESK_OK || rlen > 0u) ? rlen : 0u,
+                    rflags);
+        }
     }
     pthread_mutex_unlock(&g_lock);
-    return ret;
+    return out_len;
+}
+
+bool desk_core_get_evt_ring(conn_t* c, desk_evt_ring_info_t* out_info,
+        int* out_ring_fd, int* out_wake_fd) {
+    if (c == NULL || out_info == NULL) return false;
+    pthread_mutex_lock(&g_lock);
+    bool ok = conn_ensure_ring(c);
+    if (ok) {
+        memset(out_info, 0, sizeof(*out_info));
+        out_info->shm_id    = c->ring_shm_id;
+        out_info->ring_size = c->ring_size;
+        out_info->evt_node  = c->evt_node;
+        if (out_ring_fd) *out_ring_fd = c->ring_fd;
+        if (out_wake_fd) *out_wake_fd = c->wake_fd;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ok;
 }
 
 /* ---- compositor loop ------------------------------------------------------- */
@@ -615,10 +583,6 @@ static void maybe_reload_theme(uint64_t now_ms) {
     static uint32_t s_last_settings_hash = 0;
     static bool s_boot_polled = false;
     bool forced = g_theme_reload_requested;
-    /* Once DESK_REQ_SET_THEME RPC is active, Settings & Shell broadcast all
-     * theme/wallpaper/glass updates directly via Desk Protocol RPC, so avoid
-     * periodic VFS file polling completely unless explicitly forced. Before
-     * the first RPC, fall back to a low-frequency 2 s check on ramfs only. */
     if (!forced && g_theme_rpc_active)
         return;
     if (!forced && s_boot_polled && now_ms - s_last_check_ms < 2000u)
@@ -630,7 +594,7 @@ static void maybe_reload_theme(uint64_t now_ms) {
     bool theme_changed = false;
     if (forced || !g_theme_rpc_active) {
         int sz = 0;
-        uint8_t* data = vfs_readfile("/tmp/desk-theme.txt", &sz);
+        uint8_t* data = desk_os_readfile("/tmp/desk-theme.txt", &sz);
         if (data != NULL && sz > 0) {
             int n = (sz < (int)sizeof(nm) - 1) ? sz : (int)sizeof(nm) - 1;
             memcpy(nm, data, (size_t)n);
@@ -640,16 +604,16 @@ static void maybe_reload_theme(uint64_t now_ms) {
             if (n > 0 && strcmp(nm, s_last_name) != 0)
                 theme_changed = true;
         }
-        if (data != NULL) free(data);
+        free(data);
     }
 
     bool settings_changed = false;
     int ssz = 0;
-    uint8_t* sdata = vfs_readfile("/tmp/desk-settings.json", &ssz);
+    uint8_t* sdata = desk_os_readfile("/tmp/desk-settings.json", &ssz);
     if (!s_boot_polled && (sdata == NULL || ssz <= 0)) {
-        if (sdata != NULL) free(sdata);
+        free(sdata);
         ssz = 0;
-        sdata = vfs_readfile("/etc/desk/settings.json", &ssz);
+        sdata = desk_os_readfile("/etc/desk/settings.json", &ssz);
     }
     if (sdata != NULL && ssz > 0) {
         uint32_t h = fnv1a_32(sdata, ssz);
@@ -658,7 +622,7 @@ static void maybe_reload_theme(uint64_t now_ms) {
         s_last_settings_hash = h;
     }
     s_boot_polled = true;
-    if (sdata != NULL) free(sdata);
+    free(sdata);
 
     if (!theme_changed && !settings_changed)
         return;
@@ -686,11 +650,6 @@ static void maybe_reload_theme(uint64_t now_ms) {
     pthread_mutex_unlock(&g_lock);
 }
 
-/* Reclaim idle compositor caches (off the hot 120 FPS path, runs once/sec):
- * - per-connection CAPTURE_FRAME SHM idle > 2s (up to 22.7 MiB each)
- * - g_halo_save scratch idle > 2s
- * - private frame snapshots of covered single-buffered windows
- * - desk_fx blur caches when no mapped window uses backdrop blur */
 static void reclaim_idle_caches_locked(uint64_t now_us) {
     static uint64_t s_last_reclaim_us = 0;
     if (now_us - s_last_reclaim_us < 1000000ull)
@@ -702,9 +661,10 @@ static void reclaim_idle_caches_locked(uint64_t now_us) {
         if (!c->used || c->cap_shm_px == NULL) continue;
         if (now_us >= c->cap_shm_last_us &&
                 (now_us - c->cap_shm_last_us) >= 2000000ull) {
-            shm_free(c->cap_shm_id, c->cap_shm_px);
+            desk_shm_free(c->cap_shm_id, c->cap_shm_fd, c->cap_shm_px, c->cap_shm_bytes);
             c->cap_shm_px = NULL;
             c->cap_shm_id = -1;
+            c->cap_shm_fd = -1;
             c->cap_shm_bytes = 0;
             c->cap_shm_last_us = 0;
             c->cap_last_fb_seq = 0;
@@ -728,8 +688,6 @@ static void reclaim_idle_caches_locked(uint64_t now_us) {
         free_halo_save();
     }
 
-    /* Release ~2.8 MiB live-blur scratch buffers after 2 s without a live blur
-     * even while wallpaper-only glass windows (Dock / AssistiveButton) stay mapped. */
     if (now_us >= g_live_blur_last_us &&
             (now_us - g_live_blur_last_us) >= 2000000ull) {
         desk_fx_release_scratch();
@@ -749,8 +707,7 @@ static void reclaim_idle_caches_locked(uint64_t now_us) {
     }
 }
 
-static int desk_step(vdevice_t* dev, void* p) {
-    (void)dev; (void)p;
+int desk_core_compositor_step(void) {
     uint64_t t0_us = perf_now_us();
     uint64_t t0 = t0_us / 1000ull;
     bool need_flush = false;
@@ -761,33 +718,42 @@ static int desk_step(vdevice_t* dev, void* p) {
     pthread_mutex_lock(&g_lock);
     reclaim_idle_caches_locked(t0_us);
     if (g_power_state == DESK_POWER_OFF) {
-        if (g_power_blank_pending) {
-            g_power_blank_pending = false;
-            set_clip(0, 0, g_w, g_h);
-            fill_clipped(0, 0, g_w, g_h, GFX_ARGB(255, 0, 0, 0));
-            g_flush_all = true;
-            g_flush_n = 0;
-            need_flush = true;
-        }
+        bool blank = g_power_blank_pending;
         pthread_mutex_unlock(&g_lock);
-        if (need_flush) {
-            sync_cpu_fb_to_disp(0, 0, g_w, g_h);
-            display_set_dirty(&g_display, NULL, 0);
-            display_flush(&g_display, true);
-            g_flush_all = false;
+        if (blank) {
+            /* g_fb_lock keeps a concurrent mode switch from replacing the
+             * scan-out buffer while it is being blanked and flushed. */
+            pthread_mutex_lock(&g_fb_lock);
+            pthread_mutex_lock(&g_lock);
+            if (g_power_state == DESK_POWER_OFF && g_power_blank_pending) {
+                g_power_blank_pending = false;
+                set_clip(0, 0, g_w, g_h);
+                fill_clipped(0, 0, g_w, g_h, GFX_ARGB(255, 0, 0, 0));
+                need_flush = true;
+            }
+            pthread_mutex_unlock(&g_lock);
+            if (need_flush) {
+                sync_cpu_fb_to_disp(0, 0, g_w, g_h);
+                desk_be_display_flush(NULL, 0, true);
+                g_flush_all = false;
+            }
+            pthread_mutex_unlock(&g_fb_lock);
         }
-        usleep(100000);
+        desk_os_sleep_us(100000u);
         return 0;
     }
 
-    if (display_busy(&g_display)) {
+    /* Only yield on display_busy when there is NO new damage to compose
+     * (waiting to push the final resting frame). When new damage is pending,
+     * compose the next frame in parallel while fbdisplayd drains the previous
+     * VRAM transfer! */
+    if (!(g_damage_all || g_damage_n > 0 || g_drag_dirty) &&
+            g_flush_pending && desk_be_display_busy()) {
         pthread_mutex_unlock(&g_lock);
-        usleep(2000);
+        desk_os_sleep_us(500u);
         return 0;
     }
 
-    /* Tick long-press recognition on active touch points and flush queued
-     * overflow events back into client rings as space opens up. */
     {
         desk_gesture_out_t gouts[2];
         uint32_t ng = desk_gesture_rec_tick(&g_gesture_rec, t0, g_scale, gouts, 2);
@@ -824,11 +790,35 @@ static int desk_step(vdevice_t* dev, void* p) {
         }
     }
 
-    /* Frame pacing: coalesce multiple rapid client commits within FRAME_PACE_US
-     * (~125 Hz cap) so dual media/animation windows don't compose at 250+ FPS. */
     bool has_damage = g_damage_all || g_damage_n > 0 || g_drag_dirty;
-    uint64_t since_present = (t0_us >= g_last_present_us) ? (t0_us - g_last_present_us) : FRAME_PACE_US;
-    if (has_damage && !g_dragging && !g_resizing && since_present < FRAME_PACE_US) {
+    /* Only enforce strict 30 Hz pacing during interactive drag/resize when a
+     * VNC capture client is active. Normal rendering (desktop, 3D, video,
+     * audio visualizers, animations, and local drag/resize) keeps the original
+     * low-latency wakeup path for full 100+ fps throughput. */
+    bool vnc_active = (g_last_capture_us != 0 &&
+            t0_us >= g_last_capture_us && (t0_us - g_last_capture_us) < 2000000ull);
+    bool vnc_drag_pace = vnc_active && (g_dragging || g_resizing);
+    uint64_t since_present = (t0_us >= g_last_present_us)
+            ? (t0_us - g_last_present_us) : 33000u;
+    if (vnc_drag_pace) {
+        while (has_damage && g_power_state != DESK_POWER_OFF && since_present < 33000u) {
+            uint64_t wait_us = 33000u - since_present;
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            uint64_t abs_us = (uint64_t)tv.tv_sec * 1000000ull + (uint64_t)tv.tv_usec + wait_us;
+            struct timespec ts;
+            ts.tv_sec  = (time_t)(abs_us / 1000000ull);
+            ts.tv_nsec = (long)((abs_us % 1000000ull) * 1000ull);
+            int wrc = pthread_cond_timedwait(&g_wake_cond, &g_lock, &ts);
+            t0_us = perf_now_us();
+            has_damage = g_damage_all || g_damage_n > 0 || g_drag_dirty;
+            if (wrc == ETIMEDOUT)
+                break;
+            since_present = (t0_us >= g_last_present_us)
+                    ? (t0_us - g_last_present_us) : 33000u;
+        }
+    } else if (!g_dragging && !g_resizing && has_damage &&
+            g_power_state != DESK_POWER_OFF && since_present < FRAME_PACE_US) {
         uint64_t wait_us = FRAME_PACE_US - since_present;
         struct timeval tv;
         gettimeofday(&tv, NULL);
@@ -840,8 +830,6 @@ static int desk_step(vdevice_t* dev, void* p) {
         t0_us = perf_now_us();
     }
 
-    /* Fast idle exit: skip g_fb_lock & compose_damage() completely when there
-     * is no pending screen damage or display flush. */
     has_damage = g_damage_all || g_damage_n > 0 || g_drag_dirty;
     if (!has_damage && !g_flush_pending) {
         if (g_frames_pending) {
@@ -867,32 +855,26 @@ static int desk_step(vdevice_t* dev, void* p) {
         return 0;
     }
 
-    /* Acquire g_fb_lock outside g_lock around compose_damage() + display_flush()
-     * so display mode switches / captures never race the framebuffer while
-     * compose_damage() releases g_lock for concurrent input & RPC handling. */
     pthread_mutex_unlock(&g_lock);
     pthread_mutex_lock(&g_fb_lock);
     pthread_mutex_lock(&g_lock);
+    desk_mt_set_max_threads((vnc_active && (g_dragging || g_resizing)) ? 1 : 4);
+    uint64_t comp_start_us = perf_now_us();
     need_flush = compose_damage();
     if (need_flush)
-        g_last_present_us = perf_now_us();
-    /* a commit that damaged nothing on screen still gets its FRAME_DONE */
-    if (!need_flush && !g_flush_pending && g_frames_pending) {
+        g_last_present_us = comp_start_us;
+    /* compose_damage() has already finished reading every client surface into
+     * g_fb; release FRAME_DONE now so double-buffered media/3D clients can
+     * decode/render the next frame on another core while fbdisplayd flushes. */
+    if (g_frames_pending) {
         g_frames_pending = false;
         emit_frame_done();
     }
     pthread_mutex_unlock(&g_lock);
 
     if (need_flush || g_flush_pending) {
-        if (g_flush_all)
-            display_set_dirty(&g_display, NULL, 0);
-        else
-            display_set_dirty(&g_display, g_flush_rects, g_flush_n);
-        /* Synchronous off-lock flush: g_lock is released so input threads keep
-         * coalescing drag motion, while waiting for fbdisplayd guarantees we
-         * never overwrite display->g or race ctrl->dirty_num mid-copy. */
         uint64_t ft0 = perf_now_us();
-        int r = display_flush(&g_display, true);
+        int r = desk_be_display_flush(g_flush_rects, g_flush_n, g_flush_all);
         uint64_t fdt = perf_now_us() - ft0;
         if (r == 1) {
             g_flush_pending = true;
@@ -902,8 +884,6 @@ static int desk_step(vdevice_t* dev, void* p) {
             g_perf.flush_us += fdt;
             g_flush_all = false;
             g_flush_n = 0;
-            g_frames_pending = false;
-            emit_frame_done();
             pthread_mutex_unlock(&g_lock);
         }
     }
@@ -931,15 +911,9 @@ static int desk_step(vdevice_t* dev, void* p) {
     return 0;
 }
 
-/* ---- dev.cmd runtime control & diagnostics --------------------------------- */
+/* ---- runtime control & diagnostics ---------------------------------------- */
 
-/* EwokOS libgloss heap census (no public header). */
-extern void ewok_heap_stat(uint32_t* blocks, uint32_t* free_blocks,
-        uint32_t* used_bytes, uint32_t* free_bytes,
-        uint32_t* free_list_len, uint32_t* free_list_max);
-
-static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, void* p) {
-    (void)dev; (void)from_pid; (void)p;
+char* desk_core_dev_cmd(int argc, char** argv) {
     char* out = (char*)calloc(1, 4096);
     if (out == NULL) return NULL;
     size_t cap = 4096, len = 0;
@@ -965,7 +939,7 @@ static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, v
         }
         for (int i = 0; i < MAX_SURFACES; i++) if (g_srv.surfaces[i].used) n_surfs++;
         for (int i = 0; i < MAX_SUBSURFACES; i++) if (g_srv.subsurfaces[i].used) n_sub++;
-        uint64_t up_s = (kernel_tic_ms(0) - g_start_ms) / 1000u;
+        uint64_t up_s = (desk_os_time_ms() - g_start_ms) / 1000u;
         const char* pstr = (g_power_state == DESK_POWER_OFF) ? "OFF"
                          : (g_power_state == DESK_POWER_DIM) ? "DIM" : "ON";
         uint64_t ring_coal = 0, ring_drop = 0, ring_resync = 0;
@@ -1004,8 +978,7 @@ static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, v
     } else if (strcmp(sub, "bufs") == 0) {
         len += (size_t)snprintf(out + len, cap - len,
                 "display_fb: %dx%d shm_id=%d g2d_blits=%u cpu_blits=%u\n",
-                g_w, g_h, g_disp_graph ? g_disp_graph->shm_id : -1,
-                g_g2d_blits, g_cpu_blits);
+                g_w, g_h, g_disp.shm_id, g_g2d_blits, g_cpu_blits);
         for (int i = 0; i < MAX_SURFACES && len + 128 < cap; i++) {
             surface_t* s = &g_srv.surfaces[i];
             if (!s->used) continue;
@@ -1016,15 +989,13 @@ static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, v
                     s->snap_shm_id, s->bound_win);
         }
     } else if (strcmp(sub, "mem") == 0) {
-        /* Break vs. live bytes: a large gap means freed buffers are pinned
-         * below the sbrk break by a small live block. */
-        uint32_t blocks = 0, free_blocks = 0, used_b = 0, free_b = 0;
-        uint32_t list_len = 0, list_max = 0;
-        ewok_heap_stat(&blocks, &free_blocks, &used_b, &free_b, &list_len, &list_max);
+        desk_os_heap_info_t hs;
+        desk_os_heap_stat(&hs);
         snprintf(out, cap,
                 "heap: used_kb=%u free_kb=%u blocks=%u free_blocks=%u\n"
                 "scratch: mapped_kb=%u\n",
-                used_b / 1024u, free_b / 1024u, blocks, free_blocks,
+                hs.used_kb, hs.free_kb,
+                hs.blocks, hs.free_blocks,
                 (uint32_t)(g_bigbuf_bytes / 1024u));
     } else if (strcmp(sub, "perf") == 0) {
         if (argc >= 2 && strcmp(argv[1], "reset") == 0) {
@@ -1035,18 +1006,23 @@ static char* desk_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv, v
             snprintf(out, cap,
                     "frames=%lu  cpu_fb=%s\n"
                     "avg_compose_ms=%.2f  max_compose_ms=%.2f  avg_flush_ms=%.2f\n"
-                    "avg_backdrop_ms=%.2f  avg_shadow_ms=%.2f\n"
-                    "wp_blur_hits=%lu  live_blur_hits=%lu\n",
+                    "avg_backdrop_ms=%.2f  avg_shadow_ms=%.2f  avg_blit_ms=%.2f  avg_drag_bg_ms=%.2f  avg_halo_ms=%.2f\n"
+                    "wp_blur_hits=%lu  live_blur_hits=%lu  drag_bg_hits=%lu  drag_bg_builds=%lu\n",
                     (unsigned long)g_perf.frames,
                     (g_cpu_fb != NULL && g_fb.px == g_cpu_fb) ? "cpu_shadow"
-                    : (g_gpu_version == 0 ? "direct_cached" : "shm_nocache"),
+                    : (g_disp.direct_cached ? "direct_cached" : "shm_nocache"),
                     (double)g_perf.compose_us / (1000.0 * (double)f),
                     (double)g_perf.max_frame_us / 1000.0,
                     (double)g_perf.flush_us / (1000.0 * (double)f),
                     (double)g_perf.backdrop_us / (1000.0 * (double)f),
                     (double)g_perf.shadow_us / (1000.0 * (double)f),
+                    (double)g_perf.blit_us / (1000.0 * (double)f),
+                    (double)g_perf.drag_bg_us / (1000.0 * (double)f),
+                    (double)g_perf.halo_us / (1000.0 * (double)f),
                     (unsigned long)g_perf.wp_blur_hits,
-                    (unsigned long)g_perf.live_blur_hits);
+                    (unsigned long)g_perf.live_blur_hits,
+                    (unsigned long)g_perf.drag_bg_hits,
+                    (unsigned long)g_perf.drag_bg_builds);
         }
     } else {
         snprintf(out, cap,
@@ -1083,36 +1059,31 @@ static void load_shape_config(void) {
     }
 
     int sz = 0;
-    uint8_t* data = vfs_readfile("/etc/desk.json", &sz);
+    uint8_t* data = desk_os_readfile("/etc/desk.json", &sz);
     if (data != NULL && sz > 0) {
-        char* txt = (char*)malloc((size_t)sz + 1);
-        if (txt != NULL) {
-            memcpy(txt, data, (size_t)sz);
-            txt[sz] = 0;
-            const char* sp = strstr(txt, "\"shape\"");
+        char* txt = (char*)data;
+        const char* sp = strstr(txt, "\"shape\"");
+        if (sp != NULL) {
+            sp = strchr(sp, ':');
             if (sp != NULL) {
-                sp = strchr(sp, ':');
+                sp = strchr(sp, '"');
                 if (sp != NULL) {
-                    sp = strchr(sp, '"');
-                    if (sp != NULL) {
-                        sp++;
-                        if (strncmp(sp, "rounded", 7) == 0)
-                            g_shape.type = DESK_SHAPE_ROUNDED_RECT;
-                        else if (strncmp(sp, "round", 5) == 0)
-                            g_shape.type = DESK_SHAPE_ROUND;
-                    }
+                    sp++;
+                    if (strncmp(sp, "rounded", 7) == 0)
+                        g_shape.type = DESK_SHAPE_ROUNDED_RECT;
+                    else if (strncmp(sp, "round", 5) == 0)
+                        g_shape.type = DESK_SHAPE_ROUND;
                 }
             }
-            int radius = json_int_after(txt, "\"radius\"", -1);
-            if (g_shape.type == DESK_SHAPE_ROUND) {
-                g_shape.radius = radius;
-            } else if (g_shape.type == DESK_SHAPE_ROUNDED_RECT) {
-                for (int i = 0; i < 4; i++) g_shape.corner[i] = radius;
-            }
-            g_shape.center_x = json_int_after(txt, "\"center_x\"", -1);
-            g_shape.center_y = json_int_after(txt, "\"center_y\"", -1);
-            free(txt);
         }
+        int radius = json_int_after(txt, "\"radius\"", -1);
+        if (g_shape.type == DESK_SHAPE_ROUND) {
+            g_shape.radius = radius;
+        } else if (g_shape.type == DESK_SHAPE_ROUNDED_RECT) {
+            for (int i = 0; i < 4; i++) g_shape.corner[i] = radius;
+        }
+        g_shape.center_x = json_int_after(txt, "\"center_x\"", -1);
+        g_shape.center_y = json_int_after(txt, "\"center_y\"", -1);
         free(data);
     }
     g_shape_nonrect = (g_shape.type != DESK_SHAPE_RECT);
@@ -1121,86 +1092,29 @@ static void load_shape_config(void) {
     set_clip(0, 0, g_w, g_h);
 }
 
-/* ---- mounted hook / main --------------------------------------------------- */
-
-static int desk_mounted(vdevice_t* dev, ewokos_addr_t node, void* p) {
-    (void)dev; (void)node; (void)p;
-    pthread_t t;
-    if (pthread_create(&t, NULL, mouse_thread, NULL) == 0)
-        pthread_detach(t);
-    if (pthread_create(&t, NULL, kbd_thread, NULL) == 0)
-        pthread_detach(t);
-    /* Boards whose touch panel speaks a legacy record protocol (e.g. 8gen3
-     * goodixd emits 6-byte touch_record_t, not 66-byte touch_mt_evt_t) route
-     * touch through xtouch -> xdeskd injection instead. The native reader
-     * would consume and discard those records, starving the bridge, so skip
-     * it when the board opts in. Touch still arrives via DESK_INJECT_TOUCH. */
-    const char* no_native_touch = getenv("DESK_NO_NATIVE_TOUCH");
-    if (no_native_touch != NULL && no_native_touch[0] != '\0' &&
-            strcmp(no_native_touch, "0") != 0) {
-        g_has_touch = true; /* touch is provided by the X bridge */
-        klog("deskd: native touch reader disabled (DESK_NO_NATIVE_TOUCH)\n");
-    } else {
-        if (pthread_create(&t, NULL, touch_thread, NULL) == 0)
-            pthread_detach(t);
-    }
-    klog("deskd: mounted %s\n", DESK_DEV_PATH);
-    return 0;
-}
+/* ---- main ------------------------------------------------------------------ */
 
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
-    g_start_ms = kernel_tic_ms(0);
-    klog("deskd: starting (Desk Protocol v1.2: Power/Backdrop/Regions/Transform/Capture/G2D)\n");
+    g_start_ms = desk_os_time_ms();
+    desk_os_log("deskd: starting (Desk Protocol v1.3 multi-OS compositor)\n");
     pthread_mutex_init(&g_lock, NULL);
     pthread_mutex_init(&g_fb_lock, NULL);
     pthread_cond_init(&g_wake_cond, NULL);
 
-    /* Probe hardware /dev/g2d engine if mounted (Raspi5 V3D / virt g2dd).
-     * Note: libg2dclient's has_g2d() returns 0 when /dev/g2d is available, -1 otherwise. */
-    g_g2d_available = (has_g2d() == 0);
-    if (g_g2d_available) {
-        uint32_t ver = 0, clk = 0;
-        if (g2d_get_version(&ver) == G2D_OK) {
-            g_gpu_version = ver;
-            g_pgl_3d_available = (ver > 0);
-        }
-        if (g2d_get_clock(&clk) == G2D_OK)
-            g_gpu_clock_hz = clk;
-        /* Only offload blits to /dev/g2d over IPC when backed by a real
-         * hardware 2D accelerator (gpu_version > 0); QEMU virt software g2dd
-         * is slower than local 4-core ARM64 NEON compositing. */
-        if (g_gpu_version == 0)
-            g_g2d_blit_supported = false;
-    }
-    klog("deskd: g2d=%d gpu_ver=%u clock_hz=%u pgl3d=%d\n",
+    desk_be_gpu_probe(&g_g2d_available, &g_g2d_blit_supported,
+            &g_gpu_version, &g_gpu_clock_hz, &g_pgl_3d_available);
+    desk_os_log("deskd: g2d=%d gpu_ver=%u clock_hz=%u pgl3d=%d\n",
             g_g2d_available ? 1 : 0, g_gpu_version, g_gpu_clock_hz,
             g_pgl_3d_available ? 1 : 0);
 
-    bool opened = false;
-    display_t disp;
-    memset(&disp, 0, sizeof(disp));
-    for (int attempt = 0; attempt < 100; attempt++) {
-        if (displayman_open("/dev/displayman", 0, &disp) == 0) {
-            graph_t* g = display_fetch_graph(&disp);
-            if (g != NULL) {
-                g_display = disp;
-                g_disp_graph = g;
-                opened = true;
-                break;
-            }
-            display_close(&disp);
-        }
-        usleep(100000);
-    }
-    if (!opened) {
-        klog("deskd: failed to open display via /dev/displayman\n");
+    if (!desk_be_display_open(&g_disp) || g_disp.w <= 0 || g_disp.h <= 0) {
+        desk_os_log("deskd: failed to open display backend\n");
         return -1;
     }
 
-    display_drop_shadow_buffer();
-    g_phys_w = g_disp_graph->w;
-    g_phys_h = g_disp_graph->h;
+    g_phys_w = g_disp.w;
+    g_phys_h = g_disp.h;
     g_w = g_phys_w;
     g_h = g_phys_h;
     g_scale = default_scale_for_mode(g_w, g_h);
@@ -1212,11 +1126,11 @@ int main(int argc, char** argv) {
     theme_load();
     load_shape_config();
     if (dui_font_init())
-        klog("deskd: font title=%s ui=%s\n",
+        desk_os_log("deskd: font title=%s ui=%s\n",
                 dui_font_name(dui_font_role(DUI_FONT_ROLE_TITLE)),
                 dui_font_name(dui_font_role(DUI_FONT_ROLE_UI)));
     else
-        klog("deskd: fontd unavailable, using bitmap fallback\n");
+        desk_os_log("deskd: font backend unavailable, using bitmap fallback\n");
 
     g_ptr_x = g_w / 2;
     g_ptr_y = g_h / 2;
@@ -1225,22 +1139,12 @@ int main(int argc, char** argv) {
     g_srv.next_z = 0;
     g_srv.next_notify = 0;
 
-    klog("deskd: display %dx%d shape=%d safe=%d,%d %dx%d\n",
+    desk_os_log("deskd: display %dx%d shape=%d safe=%d,%d %dx%d\n",
             g_w, g_h, (int)g_shape.type,
             g_safe.x, g_safe.y, g_safe.w, g_safe.h);
 
-    vdevice_t dev;
-    memset(&dev, 0, sizeof(dev));
-    strcpy(dev.desc, "desk");
-    dev.open = desk_open;
-    dev.close = desk_close;
-    dev.fcntl = desk_fcntl;
-    dev.cmd = desk_dev_cmd;
-    dev.mounted = desk_mounted;
-    dev.loop_step = desk_step;
-
-    int r = device_run(&dev, DESK_DEV_PATH,
-            FS_TYPE_CHAR | FS_TYPE_ANNOUNIMOUS, 0666, true);
+    int r = desk_be_run();
+    desk_be_display_close();
     pthread_cond_destroy(&g_wake_cond);
     pthread_mutex_destroy(&g_fb_lock);
     pthread_mutex_destroy(&g_lock);

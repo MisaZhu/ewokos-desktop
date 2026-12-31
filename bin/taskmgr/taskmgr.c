@@ -16,11 +16,66 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(DESK_OS_EWOKOS)
 #include <ewoksys/proc.h>
 #include <ewoksys/sys.h>
 #include <ewoksys/syscall.h>
 #include <procinfo.h>
 #include <sysinfo.h>
+#else
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/utsname.h>
+#include <desk_os/desk_os.h>
+
+#ifndef MAX_CORE_NUM
+#define MAX_CORE_NUM 32
+#endif
+#ifndef PROC_INFO_MAX_CMD_LEN
+#define PROC_INFO_MAX_CMD_LEN 256
+#endif
+#ifndef SYS_SIG_KILL
+#define SYS_SIG_KILL SIGKILL
+#endif
+
+enum {
+    UNUSED = 0,
+    CREATED,
+    SLEEPING,
+    WAIT,
+    BLOCK,
+    READY,
+    RUNNING,
+    ZOMBIE
+};
+
+typedef struct {
+    uint32_t cores;
+    uint32_t page_size;
+    char machine[64];
+    char arch[32];
+} sys_info_t;
+
+typedef struct {
+    uint64_t kernel_usec;
+    uint32_t svc_total;
+} sys_state_t;
+
+typedef struct {
+    int32_t  pid;
+    int32_t  father_pid;
+    int32_t  uid;
+    int32_t  state;
+    int32_t  wait_for;
+    uint32_t core;
+    uint32_t priority;
+    uint32_t start_sec;
+    uint32_t run_usec;
+    uint64_t heap_size;
+    uint64_t shm_size;
+    char     cmd[PROC_INFO_MAX_CMD_LEN];
+} procinfo_t;
+#endif
 
 #include <desk/client.h>
 #include "dui/dui_draw.h"
@@ -612,6 +667,7 @@ static void rebuild_view(app_t* a) {
 
 /* ---- kernel telemetry sampling -------------------------------------------- */
 
+#if defined(DESK_OS_EWOKOS)
 static void sample_system(app_t* a) {
     sys_info_t info;
     sys_state_t st;
@@ -788,6 +844,341 @@ static void sample_system(app_t* a) {
     rebuild_view(a);
     a->dirty = true;
 }
+#else
+typedef struct {
+    int32_t  pid;
+    uint64_t ticks;
+} proc_tick_prev_t;
+
+static uint64_t         g_linux_prev_core_total[MAX_CORE_NUM];
+static uint64_t         g_linux_prev_core_idle[MAX_CORE_NUM];
+static bool             g_linux_prev_core_valid[MAX_CORE_NUM];
+static proc_tick_prev_t g_linux_prev_proc[MAX_ROWS];
+static int              g_linux_prev_proc_n = 0;
+static uint64_t         g_linux_prev_sample_us = 0;
+
+static uint64_t find_prev_proc_ticks(int32_t pid, bool* found) {
+    for (int i = 0; i < g_linux_prev_proc_n; i++) {
+        if (g_linux_prev_proc[i].pid == pid) {
+            *found = true;
+            return g_linux_prev_proc[i].ticks;
+        }
+    }
+    *found = false;
+    return 0;
+}
+
+static int map_linux_state(char ch) {
+    switch (ch) {
+    case 'R': return RUNNING;
+    case 'S': return SLEEPING;
+    case 'D': return BLOCK;
+    case 'Z': return ZOMBIE;
+    case 'T':
+    case 't': return WAIT;
+    case 'I': return SLEEPING;
+    default:  return SLEEPING;
+    }
+}
+
+static void sample_system(app_t* a) {
+    struct utsname u;
+    memset(&u, 0, sizeof(u));
+    (void)uname(&u);
+
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) pg = 4096;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu <= 0) ncpu = 1;
+    if (ncpu > MAX_CORE_NUM) ncpu = MAX_CORE_NUM;
+    long clk_tck = sysconf(_SC_CLK_TCK);
+    if (clk_tck <= 0) clk_tck = 100;
+
+    a->sys_info.cores = (uint32_t)ncpu;
+    a->sys_info.page_size = (uint32_t)pg;
+    snprintf(a->sys_info.machine, sizeof(a->sys_info.machine), "%s",
+             u.sysname[0] ? u.sysname : "Linux");
+    snprintf(a->sys_info.arch, sizeof(a->sys_info.arch), "%s",
+             u.machine[0] ? u.machine : "aarch64");
+
+    double up_sec = 0.0;
+    {
+        FILE* f = fopen("/proc/uptime", "r");
+        if (f != NULL) {
+            if (fscanf(f, "%lf", &up_sec) != 1 || up_sec < 0.0) up_sec = 0.0;
+            fclose(f);
+        }
+    }
+    a->uptime_sec = (uint32_t)up_sec;
+    a->sys_state.kernel_usec = (uint64_t)(up_sec * 1000000.0);
+
+    uint64_t mem_total = 0, mem_avail = 0, mem_free = 0, mem_shm = 0, mem_slab = 0;
+    {
+        FILE* f = fopen("/proc/meminfo", "r");
+        if (f != NULL) {
+            char line[128];
+            while (fgets(line, sizeof(line), f) != NULL) {
+                unsigned long long v = 0;
+                if (sscanf(line, "MemTotal: %llu kB", &v) == 1)          mem_total = v * 1024ull;
+                else if (sscanf(line, "MemAvailable: %llu kB", &v) == 1) mem_avail = v * 1024ull;
+                else if (sscanf(line, "MemFree: %llu kB", &v) == 1)      mem_free  = v * 1024ull;
+                else if (sscanf(line, "Shmem: %llu kB", &v) == 1)        mem_shm   = v * 1024ull;
+                else if (sscanf(line, "Slab: %llu kB", &v) == 1)         mem_slab  = v * 1024ull;
+            }
+            fclose(f);
+        }
+    }
+    if (mem_avail == 0) mem_avail = mem_free;
+    uint64_t mem_used = (mem_total >= mem_avail) ? (mem_total - mem_avail) : 0ull;
+
+    a->mem_managed      = mem_total;
+    a->mem_core         = mem_slab;
+    a->mem_heap_ram     = (mem_total >= mem_slab) ? (mem_total - mem_slab) : mem_total;
+    a->mem_free_total   = mem_avail;
+    a->mem_used_total   = mem_used;
+    a->mem_shm          = mem_shm;
+    a->mem_dma          = 0;
+    a->mem_kmalloc_used = mem_slab;
+    uint64_t accounted  = mem_slab + mem_shm;
+    a->mem_user_est     = (mem_used > accounted) ? (mem_used - accounted) : 0ull;
+
+    /* Per-core CPU usage from /proc/stat */
+    uint32_t busy_sum = 0;
+    for (uint32_t i = 0; i < a->sys_info.cores; i++) a->core_busy_x10[i] = 0;
+    {
+        FILE* f = fopen("/proc/stat", "r");
+        if (f != NULL) {
+            char line[256];
+            while (fgets(line, sizeof(line), f) != NULL) {
+                if (strncmp(line, "cpu", 3) != 0 || !isdigit((unsigned char)line[3])) continue;
+                int idx = atoi(line + 3);
+                if (idx < 0 || (uint32_t)idx >= a->sys_info.cores) continue;
+                const char* sp = strchr(line, ' ');
+                if (sp == NULL) continue;
+                unsigned long long usr = 0, nice = 0, sys = 0, idle = 0, iow = 0, irq = 0, sirq = 0, st = 0;
+                if (sscanf(sp, "%llu %llu %llu %llu %llu %llu %llu %llu",
+                           &usr, &nice, &sys, &idle, &iow, &irq, &sirq, &st) < 4)
+                    continue;
+                uint64_t idle_all = (uint64_t)(idle + iow);
+                uint64_t total = (uint64_t)(usr + nice + sys + idle + iow + irq + sirq + st);
+                if (g_linux_prev_core_valid[idx] && total > g_linux_prev_core_total[idx]) {
+                    uint64_t dt = total - g_linux_prev_core_total[idx];
+                    uint64_t di = (idle_all >= g_linux_prev_core_idle[idx])
+                                      ? (idle_all - g_linux_prev_core_idle[idx]) : 0ull;
+                    uint64_t busy = (dt > di) ? (dt - di) : 0ull;
+                    uint32_t bx10 = (uint32_t)((busy * 1000ull) / dt);
+                    if (bx10 > 1000u) bx10 = 1000u;
+                    a->core_busy_x10[idx] = bx10;
+                }
+                g_linux_prev_core_total[idx] = total;
+                g_linux_prev_core_idle[idx]  = idle_all;
+                g_linux_prev_core_valid[idx] = true;
+            }
+            fclose(f);
+        }
+    }
+    for (uint32_t i = 0; i < a->sys_info.cores; i++) busy_sum += a->core_busy_x10[i];
+    a->cpu_total_x10 = (a->sys_info.cores > 0) ? (busy_sum / a->sys_info.cores) : 0u;
+
+    uint32_t mem_pct_x10 = (mem_total > 0) ? (uint32_t)((mem_used * 1000ull) / mem_total) : 0u;
+    if (mem_pct_x10 > 1000u) mem_pct_x10 = 1000u;
+
+    if (a->hist_count < HIST_LEN) {
+        a->cpu_hist[a->hist_count] = a->cpu_total_x10;
+        a->mem_hist[a->hist_count] = mem_pct_x10;
+        a->hist_count++;
+    } else {
+        memmove(&a->cpu_hist[0], &a->cpu_hist[1], (HIST_LEN - 1) * sizeof(uint32_t));
+        memmove(&a->mem_hist[0], &a->mem_hist[1], (HIST_LEN - 1) * sizeof(uint32_t));
+        a->cpu_hist[HIST_LEN - 1] = a->cpu_total_x10;
+        a->mem_hist[HIST_LEN - 1] = mem_pct_x10;
+    }
+
+    uint64_t now_us = desk_os_time_us();
+    uint64_t elapsed_us = (g_linux_prev_sample_us > 0 && now_us > g_linux_prev_sample_us)
+                              ? (now_us - g_linux_prev_sample_us) : 1000000ull;
+    g_linux_prev_sample_us = now_us;
+
+    a->total_tasks_raw = 0;
+    a->running_count = 0;
+    a->sleeping_count = 0;
+    memset(a->kinds, 0, sizeof(a->kinds));
+
+    int32_t zygote_pid = read_first_pid("/tmp/nsh.zygote.pid");
+    int32_t shell_pid  = read_first_pid("/tmp/nsh.shell.pid");
+
+    static proc_tick_prev_t next_prev[MAX_ROWS];
+    int next_prev_n = 0;
+    int out_n = 0;
+
+    DIR* pd = opendir("/proc");
+    if (pd != NULL) {
+        struct dirent* de;
+        while ((de = readdir(pd)) != NULL && out_n < MAX_ROWS) {
+            if (!isdigit((unsigned char)de->d_name[0])) continue;
+            int32_t pid = (int32_t)strtol(de->d_name, NULL, 10);
+            if (pid <= 0) continue;
+
+            char path[128];
+            char stat_buf[1024];
+            snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+            int fd = open(path, O_RDONLY);
+            if (fd < 0) continue;
+            ssize_t nr = read(fd, stat_buf, sizeof(stat_buf) - 1);
+            close(fd);
+            if (nr <= 0) continue;
+            stat_buf[nr] = '\0';
+
+            char* lp = strchr(stat_buf, '(');
+            char* rp = strrchr(stat_buf, ')');
+            if (lp == NULL || rp == NULL || rp <= lp) continue;
+
+            char comm[64];
+            size_t comm_len = (size_t)(rp - lp - 1);
+            if (comm_len >= sizeof(comm)) comm_len = sizeof(comm) - 1;
+            memcpy(comm, lp + 1, comm_len);
+            comm[comm_len] = '\0';
+
+            char state_ch = 'S';
+            int ppid = 0, pgrp = 0, sess = 0, tty_nr = 0, tpgid = 0;
+            unsigned flags = 0;
+            unsigned long minflt = 0, cminflt = 0, majflt = 0, cmajflt = 0;
+            unsigned long utime = 0, stime = 0;
+            long cutime = 0, cstime = 0, priority = 0, nice_v = 0, num_threads = 1, itreal = 0;
+            unsigned long long starttime = 0;
+            unsigned long vsize = 0;
+            long rss = 0;
+            unsigned long rsslim = 0, scode = 0, ecode = 0, sstk = 0, kesp = 0, keip = 0;
+            unsigned long sig = 0, blk = 0, ign = 0, caught = 0, wchan = 0, nswap = 0, cnswap = 0;
+            int exit_sig = 0, processor = 0;
+
+            int parsed = sscanf(rp + 2,
+                "%c %d %d %d %d %d %u %lu %lu %lu %lu %lu %lu %ld %ld %ld %ld %ld %ld %llu "
+                "%lu %ld %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %d %d",
+                &state_ch, &ppid, &pgrp, &sess, &tty_nr, &tpgid, &flags,
+                &minflt, &cminflt, &majflt, &cmajflt, &utime, &stime,
+                &cutime, &cstime, &priority, &nice_v, &num_threads, &itreal, &starttime,
+                &vsize, &rss, &rsslim, &scode, &ecode, &sstk, &kesp, &keip,
+                &sig, &blk, &ign, &caught, &wchan, &nswap, &cnswap, &exit_sig, &processor);
+            if (parsed < 20) continue;
+
+            int st_mapped = map_linux_state(state_ch);
+            a->total_tasks_raw += (num_threads > 0 ? (int)num_threads : 1);
+            if (st_mapped == RUNNING || st_mapped == READY) a->running_count++;
+            else a->sleeping_count++;
+
+            row_t* r = &a->all_rows[out_n++];
+            memset(r, 0, sizeof(*r));
+            r->pid = pid;
+            r->ppid = ppid;
+            r->state = st_mapped;
+            r->core = (processor >= 0) ? (uint32_t)processor : 0u;
+            r->priority = (priority >= 0) ? (uint32_t)priority : 0u;
+            r->threads = (num_threads > 1) ? (uint32_t)(num_threads - 1) : 0u;
+            r->start_sec = (uint32_t)(starttime / (unsigned long long)clk_tck);
+            r->uptime_sec = (a->uptime_sec >= r->start_sec) ? (a->uptime_sec - r->start_sec) : 0u;
+
+            uint64_t total_ticks = (uint64_t)utime + (uint64_t)stime;
+            bool had_prev = false;
+            uint64_t prev_ticks = find_prev_proc_ticks(pid, &had_prev);
+            if (had_prev && total_ticks >= prev_ticks && elapsed_us > 0) {
+                uint64_t dticks = total_ticks - prev_ticks;
+                uint64_t cpu_us = (dticks * 1000000ull) / (uint64_t)clk_tck;
+                r->run_usec = (uint32_t)((cpu_us * 1000000ull) / elapsed_us);
+                r->cpu_x10  = (uint32_t)((cpu_us * 1000ull) / elapsed_us);
+                if (r->cpu_x10 > a->sys_info.cores * 1000u)
+                    r->cpu_x10 = a->sys_info.cores * 1000u;
+            }
+            if (next_prev_n < MAX_ROWS) {
+                next_prev[next_prev_n].pid = pid;
+                next_prev[next_prev_n].ticks = total_ticks;
+                next_prev_n++;
+            }
+
+            /* Private RSS vs Shared pages from /proc/<pid>/statm */
+            unsigned long st_size = 0, st_res = 0, st_shr = 0;
+            snprintf(path, sizeof(path), "/proc/%d/statm", (int)pid);
+            FILE* fm = fopen(path, "r");
+            if (fm != NULL) {
+                if (fscanf(fm, "%lu %lu %lu", &st_size, &st_res, &st_shr) >= 2) {
+                    uint64_t res_b = (uint64_t)st_res * (uint64_t)pg;
+                    uint64_t shr_b = (uint64_t)st_shr * (uint64_t)pg;
+                    if (shr_b > res_b) shr_b = res_b;
+                    r->heap_bytes = res_b - shr_b;
+                    r->shm_bytes  = shr_b;
+                    r->total_bytes = res_b;
+                }
+                fclose(fm);
+            } else if (rss > 0) {
+                r->heap_bytes  = (uint64_t)rss * (uint64_t)pg;
+                r->total_bytes = r->heap_bytes;
+            }
+
+            /* UID from /proc/<pid>/status */
+            r->uid = 0;
+            snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+            FILE* fs = fopen(path, "r");
+            if (fs != NULL) {
+                char sline[128];
+                while (fgets(sline, sizeof(sline), fs) != NULL) {
+                    int uid_v = 0;
+                    if (sscanf(sline, "Uid: %d", &uid_v) == 1) {
+                        r->uid = uid_v;
+                        break;
+                    }
+                }
+                fclose(fs);
+            }
+
+            /* Full command line from /proc/<pid>/cmdline */
+            snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+            int cfd = open(path, O_RDONLY);
+            ssize_t cnr = 0;
+            if (cfd >= 0) {
+                cnr = read(cfd, r->cmd, sizeof(r->cmd) - 1);
+                close(cfd);
+            }
+            if (cnr > 0) {
+                while (cnr > 0 && r->cmd[cnr - 1] == '\0') cnr--;
+                for (ssize_t k = 0; k < cnr; k++) {
+                    if (r->cmd[k] == '\0') r->cmd[k] = ' ';
+                }
+                r->cmd[cnr] = '\0';
+            } else {
+                snprintf(r->cmd, sizeof(r->cmd), "[%s]", comm);
+                if (ppid == 2 || pid == 2) r->uid = -1;
+            }
+
+            procinfo_t pi;
+            memset(&pi, 0, sizeof(pi));
+            pi.pid = r->pid;
+            pi.father_pid = r->ppid;
+            pi.uid = r->uid;
+            pi.state = r->state;
+            snprintf(pi.cmd, sizeof(pi.cmd), "%s", r->cmd);
+
+            extract_basename(r->cmd, r->name, sizeof(r->name));
+            r->kind = classify_proc(&pi, r->name);
+            if (r->kind == KIND_NSH || r->pid == zygote_pid || r->pid == shell_pid) {
+                enrich_nsh_proc_row(r, zygote_pid, shell_pid);
+            }
+
+            a->kinds[r->kind].count++;
+            a->kinds[r->kind].heap_bytes += r->heap_bytes;
+            a->kinds[r->kind].shm_bytes  += r->shm_bytes;
+            a->kinds[r->kind].cpu_x10    += r->cpu_x10;
+        }
+        closedir(pd);
+    }
+
+    memcpy(g_linux_prev_proc, next_prev, (size_t)next_prev_n * sizeof(proc_tick_prev_t));
+    g_linux_prev_proc_n = next_prev_n;
+
+    a->all_count = out_n;
+    rebuild_view(a);
+    a->dirty = true;
+}
+#endif
 
 /* ---- drawing helpers ------------------------------------------------------ */
 

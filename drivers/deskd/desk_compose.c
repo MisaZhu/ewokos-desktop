@@ -16,12 +16,16 @@ typedef struct {
     int32_t widget_hover_id;
     bool widget_close_hover;
     int32_t widget_close_id;
+    int32_t widget_resize_id;
+    int32_t drag_win_id;
 } comp_snap_t;
 
 typedef struct {
-    int32_t shm_id;
-    void*   ptr;
-    bool    gpu_dma;
+    int32_t  shm_id;
+    int      shm_fd;
+    void*    ptr;
+    uint32_t bytes;
+    bool     gpu_dma;
 } comp_deferred_shm_t;
 
 /* Compact dynamic active-only compositor snapshots: saves ~175 KiB static .bss
@@ -83,20 +87,21 @@ static void comp_defer_or_free(void* p) {
     free(p);
 }
 
-void comp_defer_or_shm_free(int32_t shm_id, void* p, bool gpu_dma) {
-    if (p == NULL && shm_id <= 0) return;
+void comp_defer_or_shm_free(int32_t shm_id, int shm_fd, void* p, uint32_t bytes, bool gpu_dma) {
+    if (p == NULL && shm_id <= 0 && shm_fd < 0) return;
     if (g_comp_snap.active && g_comp_deferred_shm_n < COMP_DEFERRED_FREE_MAX) {
         comp_deferred_shm_t* e = &g_comp_deferred_shms[g_comp_deferred_shm_n++];
-        e->shm_id = shm_id;
-        e->ptr = p;
+        e->shm_id  = shm_id;
+        e->shm_fd  = shm_fd;
+        e->ptr     = p;
+        e->bytes   = bytes;
         e->gpu_dma = gpu_dma;
         return;
     }
     if (gpu_dma) {
-        if (p != NULL) g2d_shm_free(p);
-        if (shm_id > 0) shmctl(shm_id, IPC_RMID, NULL);
+        desk_be_g2d_shm_free(shm_id, p);
     } else {
-        shm_free(shm_id, p);
+        desk_shm_free(shm_id, shm_fd, p, bytes);
     }
 }
 
@@ -109,10 +114,9 @@ static void comp_drain_deferred_frees_locked(void) {
     for (int i = 0; i < g_comp_deferred_shm_n; i++) {
         comp_deferred_shm_t* e = &g_comp_deferred_shms[i];
         if (e->gpu_dma) {
-            if (e->ptr != NULL) g2d_shm_free(e->ptr);
-            if (e->shm_id > 0) shmctl(e->shm_id, IPC_RMID, NULL);
+            desk_be_g2d_shm_free(e->shm_id, e->ptr);
         } else {
-            shm_free(e->shm_id, e->ptr);
+            desk_shm_free(e->shm_id, e->shm_fd, e->ptr, e->bytes);
         }
     }
     g_comp_deferred_shm_n = 0;
@@ -237,6 +241,9 @@ void update_widget_hover(int32_t x, int32_t y) {
         new_close = (desk_widget_hit_bar(&lo, x, y) == DESK_WIDGET_HIT_CLOSE);
     } else if (g_dragging && g_drag_win != NULL && win_has_widget_bar(g_drag_win)) {
         new_hover = g_drag_win;
+        new_close = false;
+    } else if (g_resizing && g_resize_win != NULL && win_has_widget_bar(g_resize_win)) {
+        new_hover = g_resize_win;
         new_close = false;
     } else {
         hit_t h = hit_at(x, y);
@@ -897,6 +904,32 @@ static void draw_title_strip(const win_t* w, int32_t ox, int32_t oy, int32_t ow)
     blend_title_span(w, ox, oy, ow - right, ow, sw - ow, false);
 }
 
+/* True when a decorated non-backdrop window can fuse its opaque `body_col`
+ * backing directly into the 4-core NEON `blit_surface` pass (avoiding the
+ * expensive single-core `dui_draw_rrect_fill` over the full window interior). */
+static bool win_can_fuse_body_bg(const win_t* w, const surface_t* s) {
+    if (w == NULL || s == NULL || !is_decorated(w) ||
+            w->backdrop_style != DESK_BACKDROP_NONE || w->has_input_region)
+        return false;
+    if (s->format == DESK_FORMAT_NV12 ||
+            (int32_t)s->w < w->w || (int32_t)s->h < w->h)
+        return false;
+    int sub_limit = g_comp_snap.active ? g_comp_sub_n : MAX_SUBSURFACES;
+    subsurface_t* sub_pool = g_comp_snap.active ? g_comp_subsurfaces : g_srv.subsurfaces;
+    for (int k = 0; k < sub_limit; k++) {
+        const subsurface_t* ss = &sub_pool[k];
+        if (!ss->used || ss->parent_win_id != w->id) continue;
+        if ((ss->flags & DESK_SUBSURF_FLAG_VISIBLE) == 0) continue;
+        if (ss->z_order < 0)
+            return false;
+    }
+    return true;
+}
+
+static bool win_can_fuse_drag_shadow(const win_t* w,
+        const uint32_t** out_bg, int32_t* out_stride,
+        int32_t* out_x0, int32_t* out_y0, int32_t* out_x1, int32_t* out_y1);
+
 static void draw_window_frame(win_t* w) {
     if (!is_decorated(w))
         return;
@@ -917,8 +950,16 @@ static void draw_window_frame(win_t* w) {
     win_shadow_params(w, &sh_blur, &sh_dy, &sh_col);
     int32_t r = WIN_RADIUS;
     uint64_t st0 = perf_now_us();
-    desk_shadow_draw_cached(&g_fb, g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
-            ox, oy, ow, oh, r, sh_blur, sh_dy, sh_col);
+    const uint32_t* dbg_px = NULL;
+    int32_t dbg_stride = 0;
+    if (win_can_fuse_drag_shadow(w, &dbg_px, &dbg_stride, NULL, NULL, NULL, NULL)) {
+        desk_shadow_draw_cached_from_bg(&g_fb, dbg_px, dbg_stride,
+                g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                ox, oy, ow, oh, r, sh_blur, sh_dy, sh_col);
+    } else {
+        desk_shadow_draw_cached(&g_fb, g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                ox, oy, ow, oh, r, sh_blur, sh_dy, sh_col);
+    }
     g_perf.shadow_us += perf_now_us() - st0;
 
     /* opaque body backing: skipped when compositor backdrop blur or a
@@ -947,8 +988,9 @@ static void draw_window_frame(win_t* w) {
         }
     }
     uint32_t body_col = (w->focused ? g_th.title_active_bottom : g_th.title_inactive_bottom) | 0xFF000000u;
+    bool fuse_body_bg = !opaque_content && win_can_fuse_body_bg(w, s);
     if (!has_backdrop && !w->has_input_region) {
-        if (!opaque_content) {
+        if (!opaque_content && !fuse_body_bg) {
             dui_draw_rrect_fill(&g_fb, ox, oy, ow, oh, WIN_RADIUS, body_col);
         } else {
             if (WIN_BORDER > 0) {
@@ -1051,6 +1093,8 @@ typedef struct {
     uint32_t        format;
     bool            alpha;
     bool            fade;
+    bool            use_bg_col;
+    uint32_t        bg_col;
     uint32_t        opacity;
     const desk_rect_t* clip_rr;
     int32_t         rr_radius;
@@ -1087,7 +1131,7 @@ static void blit_1to1_strip(int32_t y0, int32_t y1, void* arg) {
         }
         /* Left rounded-corner AA fringe [0, in0) */
         for (int32_t i = 0; i < in0; i++) {
-            uint32_t sp = src[i];
+            uint32_t sp = j->use_bg_col ? d_blend(j->bg_col, src[i]) | 0xFF000000u : src[i];
             float d = d_sdf((float)(x0 + i) + 0.5f, (float)yy + 0.5f,
                     (float)clip_rr->x, (float)clip_rr->y,
                     (float)clip_rr->w, (float)clip_rr->h, (float)rr_radius);
@@ -1111,14 +1155,18 @@ static void blit_1to1_strip(int32_t y0, int32_t y1, void* arg) {
                     desk_simd_or_alpha_ff(dst + in0, src + in0, span);
                 }
             } else if (!fade) {
-                desk_simd_blend_over_opaque(dst + in0, src + in0, span);
+                if (j->use_bg_col) {
+                    desk_simd_blend_over_color(dst + in0, src + in0, span, j->bg_col);
+                } else {
+                    desk_simd_blend_over_opaque(dst + in0, src + in0, span);
+                }
             } else {
                 desk_simd_blend_over_opaque_fade(dst + in0, src + in0, span, alpha, opacity);
             }
         }
         /* Right rounded-corner AA fringe [in1, n) */
         for (int32_t i = in1; i < n; i++) {
-            uint32_t sp = src[i];
+            uint32_t sp = j->use_bg_col ? d_blend(j->bg_col, src[i]) | 0xFF000000u : src[i];
             float d = d_sdf((float)(x0 + i) + 0.5f, (float)yy + 0.5f,
                     (float)clip_rr->x, (float)clip_rr->y,
                     (float)clip_rr->w, (float)clip_rr->h, (float)rr_radius);
@@ -1548,30 +1596,16 @@ static void blit_surface_scaled_op(const surface_t* s, int32_t dx, int32_t dy,
         int32_t bh = y1 - y0;
         int32_t src_shm = surface_front_shm_id(s);
         if (g_g2d_available && g_g2d_blit_supported && !fade && clip_rr == NULL &&
-                g_disp_graph != NULL && g_fb.px == g_disp_graph->buffer &&
-                g_disp_graph->shm_id > 0 && src_shm > 0 &&
+                g_disp.buffer != NULL && g_fb.px == g_disp.buffer &&
+                g_disp.shm_id > 0 && src_shm > 0 &&
                 s->stride == s->w * 4u && (int64_t)bw * (int64_t)bh >= 4096) {
-            g2d_canvas_t dst_c, src_c;
-            memset(&dst_c, 0, sizeof(dst_c));
-            memset(&src_c, 0, sizeof(src_c));
-            dst_c.shm_id = g_disp_graph->shm_id;
-            dst_c.size = (uint32_t)g_w * (uint32_t)g_h * 4u;
-            dst_c.w = (uint32_t)g_w;
-            dst_c.h = (uint32_t)g_h;
-            src_c.shm_id = src_shm;
-            src_c.size = s->w * s->h * 4u;
-            src_c.w = s->w;
-            src_c.h = s->h;
-            g2d_rect_t sr = { x0 - dx, y0 - dy, bw, bh };
-            g2d_rect_t dr = { x0, y0, bw, bh };
-            g2d_blit_req_t req;
-            g2d_blit_req_init(&req, dst_c, src_c, sr, dr, 0xFF);
-            int gr = alpha ? g2d_blit_alpha(&req) : g2d_blit(&req);
-            if (gr == G2D_OK) {
+            int gr = desk_be_g2d_blit(g_disp.shm_id, (uint32_t)g_w, (uint32_t)g_h,
+                    src_shm, s->w, s->h, x0 - dx, y0 - dy, x0, y0, bw, bh, alpha);
+            if (gr == 0) {
                 g_g2d_blits++;
                 return;
             }
-            if (gr == G2D_ERR_NOT_SUPPORTED)
+            if (gr == -2)
                 g_g2d_blit_supported = false;
         }
         g_cpu_blits++;
@@ -1590,11 +1624,13 @@ static void blit_surface_scaled_op(const surface_t* s, int32_t dx, int32_t dy,
             .rr_radius = rr_radius,
         };
         int64_t area = (int64_t)(x1 - x0) * (int64_t)(y1 - y0);
+        uint64_t blt0 = perf_now_us();
         if (area >= 65536) {
             desk_mt_parallel_rows(y0, y1, 16, blit_1to1_strip, &job);
         } else {
             blit_1to1_strip(y0, y1, &job);
         }
+        g_perf.blit_us += perf_now_us() - blt0;
         return;
     }
 
@@ -1652,6 +1688,54 @@ static void blit_surface(const surface_t* s, int32_t dx, int32_t dy, bool alpha,
         const desk_rect_t* clip_rr, int32_t rr_radius) {
     blit_surface_scaled(s, dx, dy, (int32_t)s->w, (int32_t)s->h, alpha,
             clip_rr, rr_radius, NULL);
+}
+
+/* Blit a 1:1 ARGB surface fused over a constant opaque backing `bg_col`
+ * (ZERO dst reads, 4-core NEON write-only pass). */
+static void blit_surface_over_bg(const surface_t* s, int32_t dx, int32_t dy,
+        const desk_rect_t* clip_rr, int32_t rr_radius, uint32_t bg_col) {
+    if (s == NULL || s->w == 0 || s->h == 0 || s->format == DESK_FORMAT_NV12)
+        return;
+    int32_t x0 = i_max(dx, g_clip_x0);
+    int32_t y0 = i_max(dy, g_clip_y0);
+    int32_t x1 = i_min(dx + (int32_t)s->w, g_clip_x1);
+    int32_t y1 = i_min(dy + (int32_t)s->h, g_clip_y1);
+    if (clip_rr != NULL) {
+        x0 = i_max(x0, clip_rr->x);
+        y0 = i_max(y0, clip_rr->y);
+        x1 = i_min(x1, clip_rr->x + clip_rr->w);
+        y1 = i_min(y1, clip_rr->y + clip_rr->h);
+    }
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    const uint32_t* px = surface_front_pixels(s);
+    if (px == NULL)
+        return;
+    g_cpu_blits++;
+    blit_1to1_job_t job = {
+        .px         = px,
+        .spx        = (int32_t)(s->stride / 4u),
+        .dx         = dx,
+        .dy         = dy,
+        .x0         = x0,
+        .x1         = x1,
+        .format     = s->format,
+        .alpha      = true,
+        .fade       = false,
+        .use_bg_col = true,
+        .bg_col     = bg_col | 0xFF000000u,
+        .opacity    = 255u,
+        .clip_rr    = clip_rr,
+        .rr_radius  = rr_radius,
+    };
+    int64_t area = (int64_t)(x1 - x0) * (int64_t)(y1 - y0);
+    uint64_t blt0 = perf_now_us();
+    if (area >= 65536) {
+        desk_mt_parallel_rows(y0, y1, 16, blit_1to1_strip, &job);
+    } else {
+        blit_1to1_strip(y0, y1, &job);
+    }
+    g_perf.blit_us += perf_now_us() - blt0;
 }
 
 static void compose_window_subsurfaces_scaled(const win_t* w, bool above_parent,
@@ -1857,7 +1941,8 @@ void win_free_title_snap(win_t* w) {
 void win_free_resize_snap(win_t* w) {
     if (w == NULL) return;
     if (w->resize_snap != NULL && w->resize_snap_owned) {
-        comp_defer_or_shm_free(w->resize_snap_shm_id, (void*)w->resize_snap,
+        comp_defer_or_shm_free(w->resize_snap_shm_id, w->resize_snap_shm_fd,
+                (void*)w->resize_snap, w->resize_snap_shm_bytes,
                 w->resize_snap_gpu_dma);
     }
     w->resize_snap = NULL;
@@ -1865,6 +1950,8 @@ void win_free_resize_snap(win_t* w) {
     w->resize_snap_h = 0;
     w->resize_snap_stride = 0;
     w->resize_snap_shm_id = -1;
+    w->resize_snap_shm_fd = -1;
+    w->resize_snap_shm_bytes = 0;
     w->resize_snap_owned = false;
     w->resize_snap_gpu_dma = false;
     w->resize_snap_alpha = false;
@@ -1890,7 +1977,7 @@ void win_capture_resize_snap(win_t* w, const surface_t* old) {
 
 /* Release one surface pixel buffer, or hand it to the window still showing it
  * as its resize placeholder. */
-void surface_buf_release(int32_t shm_id, uint32_t* px, bool gpu_dma) {
+void surface_buf_release(int32_t shm_id, int shm_fd, uint32_t* px, uint32_t bytes, bool gpu_dma) {
     if (px != NULL) {
         for (int i = 0; i < MAX_WINDOWS; i++) {
             win_t* w = &g_srv.wins[i];
@@ -1898,11 +1985,13 @@ void surface_buf_release(int32_t shm_id, uint32_t* px, bool gpu_dma) {
                 continue;
             w->resize_snap_owned = true;
             w->resize_snap_shm_id = shm_id;
+            w->resize_snap_shm_fd = shm_fd;
+            w->resize_snap_shm_bytes = bytes;
             w->resize_snap_gpu_dma = gpu_dma;
             return;
         }
     }
-    comp_defer_or_shm_free(shm_id, px, gpu_dma);
+    comp_defer_or_shm_free(shm_id, shm_fd, px, bytes, gpu_dma);
 }
 
 /* Pre-renders a window's exact themed native titlebar (gradient, rounded top
@@ -1945,7 +2034,7 @@ void win_capture_title_snap(win_t* w) {
     int32_t ow = w->w + 2 * WIN_BORDER;
     int32_t oh = w->h + TITLE_H + WIN_BORDER;
     int32_t th = TITLE_H;
-    if (ow <= 0 || th <= 0 || ow > 4096 || th > 128)
+    if (ow <= 0 || th <= 0 || ow > 8192 || th > 128)
         return;
 
     bool group_hover = false;
@@ -2334,6 +2423,278 @@ static void blit_genie_window(win_t* w, const surface_t* s) {
     }
 }
 
+/* Interactive drag under-layer cache: during active window drag (`g_dragging`),
+ * snapshots the static composition strictly below `g_drag_win` (wallpaper +
+ * lower windows + their shadows & backdrops) plus a 4x world-space pre-blurred
+ * copy for `g_drag_win`'s own backdrop. Automatically validated every frame via
+ * a structural + commit_gen signature over all lower windows/surfaces so any
+ * live background update (video, 3D, terminal) immediately invalidates it with
+ * zero stale pixels, and freed immediately when dragging ends. */
+typedef struct {
+    bool      valid;
+    int32_t   drag_win_id;
+    int32_t   w, h;
+    uint32_t  drag_layer;
+    uint32_t  drag_z;
+    uint64_t  under_sig;
+    uint32_t* bg_px;
+    size_t    bg_bytes;
+    uint32_t* blur_px;
+    size_t    blur_bytes;
+    int32_t   blur_dw, blur_dh;
+    uint32_t  blur_radius;
+    bool      blur_valid;
+    uint32_t  sig_changes;
+    bool      have_sig;
+} drag_bg_cache_t;
+
+static drag_bg_cache_t g_drag_bg;
+static bool            g_drag_bg_building     = false;
+static int32_t         g_drag_bg_build_win_id = 0;
+static uint32_t        g_drag_bg_build_layer  = 0;
+static uint32_t        g_drag_bg_build_z      = 0;
+
+static void drag_bg_release(void) {
+    if (g_drag_bg.bg_px != NULL) {
+        desk_big_free(g_drag_bg.bg_px, g_drag_bg.bg_bytes);
+        g_drag_bg.bg_px = NULL;
+        g_drag_bg.bg_bytes = 0;
+    }
+    if (g_drag_bg.blur_px != NULL) {
+        desk_big_free(g_drag_bg.blur_px, g_drag_bg.blur_bytes);
+        g_drag_bg.blur_px = NULL;
+        g_drag_bg.blur_bytes = 0;
+    }
+    memset(&g_drag_bg, 0, sizeof(g_drag_bg));
+}
+
+static inline uint64_t drag_sig_mix(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static uint64_t drag_bg_compute_under_sig(const win_t* drag_w) {
+    uint64_t h = 14695981039346656037ULL;
+    uint32_t dl = win_layer(drag_w);
+    uint32_t dz = drag_w->z;
+    int win_limit = g_comp_snap.active ? g_comp_win_n : MAX_WINDOWS;
+    win_t* win_pool = g_comp_snap.active ? g_comp_wins : g_srv.wins;
+    h = drag_sig_mix(h, (uint64_t)g_w);
+    h = drag_sig_mix(h, (uint64_t)g_h);
+    h = drag_sig_mix(h, (uint64_t)g_wp_gen);
+    h = drag_sig_mix(h, (uint64_t)g_color_scheme);
+    h = drag_sig_mix(h, (uint64_t)g_theme_generation);
+    for (int i = 0; i < win_limit; i++) {
+        const win_t* w = &win_pool[i];
+        if (!w->used || win_is_pending_anim(w)) continue;
+        bool genie = desk_anim_is_genie(&w->anim);
+        if (!w->mapped && !genie) continue;
+        if (!genie && w->anim.opacity == 0u) continue;
+        if (w->id == drag_w->id) continue;
+        uint32_t wl = win_layer(w);
+        if (wl > dl || (wl == dl && w->z >= dz)) continue;
+        const surface_t* s = comp_find_surface(w->surface_id);
+        h = drag_sig_mix(h, (uint64_t)(uint32_t)w->id);
+        h = drag_sig_mix(h, ((uint64_t)(uint32_t)w->x << 32) | (uint32_t)w->y);
+        h = drag_sig_mix(h, ((uint64_t)(uint32_t)w->w << 32) | (uint32_t)w->h);
+        h = drag_sig_mix(h, ((uint64_t)wl << 32) | w->z);
+        h = drag_sig_mix(h, ((uint64_t)w->flags << 32) | w->state);
+        h = drag_sig_mix(h, ((uint64_t)w->backdrop_style << 32) | w->backdrop_radius);
+        h = drag_sig_mix(h, ((uint64_t)w->backdrop_tint << 32) | (uint32_t)w->anim.opacity);
+        h = drag_sig_mix(h, (desk_anim_is_identity(&w->anim) ? 1u : 0u) |
+                (w->focused ? 2u : 0u) | (w->has_input_region ? 4u : 0u));
+        /* Server-drawn titlebars change without any surface commit. */
+        if (is_decorated(w)) {
+            for (const unsigned char* p = (const unsigned char*)w->title; *p != 0; p++)
+                h = drag_sig_mix(h, *p);
+        }
+        if (s != NULL) {
+            h = drag_sig_mix(h, ((uint64_t)(uint32_t)s->id << 32) | s->commit_gen);
+            h = drag_sig_mix(h, ((uint64_t)s->front_idx << 32) | s->flags);
+        }
+        int sub_limit = g_comp_snap.active ? g_comp_sub_n : MAX_SUBSURFACES;
+        subsurface_t* sub_pool = g_comp_snap.active ? g_comp_subsurfaces : g_srv.subsurfaces;
+        for (int k = 0; k < sub_limit; k++) {
+            const subsurface_t* ss = &sub_pool[k];
+            if (!ss->used || ss->parent_win_id != w->id) continue;
+            if ((ss->flags & DESK_SUBSURF_FLAG_VISIBLE) == 0) continue;
+            const surface_t* sub_s = comp_find_surface(ss->surface_id);
+            h = drag_sig_mix(h, ((uint64_t)(uint32_t)ss->x << 32) | (uint32_t)ss->y);
+            h = drag_sig_mix(h, ((uint64_t)ss->w << 32) | ss->h);
+            if (sub_s != NULL)
+                h = drag_sig_mix(h, ((uint64_t)(uint32_t)sub_s->id << 32) | sub_s->commit_gen);
+        }
+    }
+    return h;
+}
+
+typedef struct {
+    uint32_t*       dst_px;
+    size_t          dst_stride;
+    const uint32_t* src_px;
+    size_t          src_stride;
+    int32_t         x0;
+    size_t          row_bytes;
+} bg_copy_job_t;
+
+static void bg_copy_strip_cb(int32_t y0, int32_t y1, void* arg) {
+    const bg_copy_job_t* j = (const bg_copy_job_t*)arg;
+    for (int32_t y = y0; y < y1; y++) {
+        desk_simd_memcpy(j->dst_px + (size_t)y * j->dst_stride + (size_t)j->x0,
+                         j->src_px + (size_t)y * j->src_stride + (size_t)j->x0,
+                         j->row_bytes);
+    }
+}
+
+static void drag_bg_copy_rect(int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1) {
+    if (rx0 >= rx1 || ry0 >= ry1 || g_drag_bg.bg_px == NULL)
+        return;
+    bg_copy_job_t job = {
+        .dst_px     = g_fb.px,
+        .dst_stride = (size_t)g_fb.stride_px,
+        .src_px     = g_drag_bg.bg_px,
+        .src_stride = (size_t)g_drag_bg.w,
+        .x0         = rx0,
+        .row_bytes  = (size_t)(rx1 - rx0) * sizeof(uint32_t),
+    };
+    int32_t rh = ry1 - ry0;
+    if (rh >= 32 && (int64_t)(rx1 - rx0) * (int64_t)rh >= 65536) {
+        desk_mt_parallel_rows(ry0, ry1, 16, bg_copy_strip_cb, &job);
+    } else {
+        bg_copy_strip_cb(ry0, ry1, &job);
+    }
+}
+
+static bool drag_bg_active(void) {
+    return g_drag_bg.valid && !g_drag_bg_building &&
+           g_comp_snap.active && g_comp_snap.drag_win_id > 0 &&
+           g_comp_snap.drag_win_id == g_drag_bg.drag_win_id &&
+           g_drag_bg.w == g_w && g_drag_bg.h == g_h;
+}
+
+static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
+
+static void drag_bg_prepare(void) {
+    if (!g_comp_snap.active || g_comp_snap.drag_win_id <= 0) {
+        if (g_drag_bg.bg_px != NULL || g_drag_bg.blur_px != NULL || g_drag_bg.valid)
+            drag_bg_release();
+        return;
+    }
+    const win_t* dw = NULL;
+    for (int i = 0; i < g_comp_win_n; i++) {
+        if (g_comp_wins[i].id == g_comp_snap.drag_win_id) {
+            dw = &g_comp_wins[i];
+            break;
+        }
+    }
+    if (dw == NULL || !desk_anim_is_identity(&dw->anim) ||
+            comp_find_surface(dw->surface_id) == NULL) {
+        drag_bg_release();
+        return;
+    }
+
+    uint32_t dl = win_layer(dw);
+    uint32_t dz = dw->z;
+    uint64_t sig = drag_bg_compute_under_sig(dw);
+    uint32_t want_radius = dw->backdrop_radius ? dw->backdrop_radius : 12u;
+    if (want_radius > 48u) want_radius = 48u;
+
+    if (g_drag_bg.valid && g_drag_bg.drag_win_id == dw->id &&
+            g_drag_bg.w == g_w && g_drag_bg.h == g_h &&
+            g_drag_bg.drag_layer == dl && g_drag_bg.drag_z == dz &&
+            g_drag_bg.under_sig == sig) {
+        if (dw->backdrop_style != DESK_BACKDROP_NONE &&
+                (!g_drag_bg.blur_valid || g_drag_bg.blur_radius != want_radius)) {
+            int32_t bdw = (g_w + 3) >> 2;
+            int32_t bdh = (g_h + 3) >> 2;
+            size_t bbytes = (size_t)bdw * (size_t)bdh * sizeof(uint32_t);
+            if (g_drag_bg.blur_bytes < bbytes) {
+                if (g_drag_bg.blur_px != NULL)
+                    desk_big_free(g_drag_bg.blur_px, g_drag_bg.blur_bytes);
+                g_drag_bg.blur_px = (uint32_t*)desk_big_alloc(bbytes);
+                g_drag_bg.blur_bytes = g_drag_bg.blur_px ? bbytes : 0;
+            }
+            if (g_drag_bg.blur_px != NULL &&
+                    desk_fx_build_blur_buf(g_drag_bg.bg_px, g_w, g_w, g_h,
+                        want_radius, g_drag_bg.blur_px, &g_drag_bg.blur_dw, &g_drag_bg.blur_dh)) {
+                g_drag_bg.blur_radius = want_radius;
+                g_drag_bg.blur_valid = true;
+            }
+        }
+        return;
+    }
+
+    if (g_drag_bg.have_sig && g_drag_bg.drag_win_id == dw->id &&
+            g_drag_bg.under_sig != sig) {
+        g_drag_bg.sig_changes++;
+        g_drag_bg.under_sig = sig;
+        g_drag_bg.valid = false;
+        if (g_drag_bg.sig_changes >= 2u)
+            return;
+    } else if (!g_drag_bg.have_sig || g_drag_bg.drag_win_id != dw->id) {
+        g_drag_bg.sig_changes = 0;
+    }
+
+    size_t bg_bytes = (size_t)g_w * (size_t)g_h * sizeof(uint32_t);
+    if (g_drag_bg.bg_px == NULL || g_drag_bg.bg_bytes != bg_bytes) {
+        if (g_drag_bg.bg_px != NULL)
+            desk_big_free(g_drag_bg.bg_px, g_drag_bg.bg_bytes);
+        g_drag_bg.bg_px = (uint32_t*)desk_big_alloc(bg_bytes);
+        g_drag_bg.bg_bytes = g_drag_bg.bg_px ? bg_bytes : 0;
+        if (g_drag_bg.bg_px == NULL) {
+            g_drag_bg.valid = false;
+            return;
+        }
+    }
+
+    uint64_t bt0 = perf_now_us();
+    g_drag_bg.valid = false;
+    g_drag_bg_building = true;
+    g_drag_bg_build_win_id = dw->id;
+    g_drag_bg_build_layer = dl;
+    g_drag_bg_build_z = dz;
+
+    gfx_t saved_fb = g_fb;
+    g_fb.px = g_drag_bg.bg_px;
+    g_fb.w = g_w;
+    g_fb.h = g_h;
+    g_fb.stride_px = g_w;
+    compose_region_inner(0, 0, g_w, g_h);
+    g_fb = saved_fb;
+
+    g_drag_bg_building = false;
+    g_drag_bg.drag_win_id = dw->id;
+    g_drag_bg.w = g_w;
+    g_drag_bg.h = g_h;
+    g_drag_bg.drag_layer = dl;
+    g_drag_bg.drag_z = dz;
+    g_drag_bg.under_sig = sig;
+    g_drag_bg.have_sig = true;
+    g_drag_bg.blur_valid = false;
+
+    if (dw->backdrop_style != DESK_BACKDROP_NONE) {
+        int32_t bdw = (g_w + 3) >> 2;
+        int32_t bdh = (g_h + 3) >> 2;
+        size_t bbytes = (size_t)bdw * (size_t)bdh * sizeof(uint32_t);
+        if (g_drag_bg.blur_px == NULL || g_drag_bg.blur_bytes != bbytes) {
+            if (g_drag_bg.blur_px != NULL)
+                desk_big_free(g_drag_bg.blur_px, g_drag_bg.blur_bytes);
+            g_drag_bg.blur_px = (uint32_t*)desk_big_alloc(bbytes);
+            g_drag_bg.blur_bytes = g_drag_bg.blur_px ? bbytes : 0;
+        }
+        if (g_drag_bg.blur_px != NULL &&
+                desk_fx_build_blur_buf(g_drag_bg.bg_px, g_w, g_w, g_h,
+                    want_radius, g_drag_bg.blur_px, &g_drag_bg.blur_dw, &g_drag_bg.blur_dh)) {
+            g_drag_bg.blur_radius = want_radius;
+            g_drag_bg.blur_valid = true;
+        }
+    }
+    g_drag_bg.valid = true;
+    g_perf.drag_bg_builds++;
+    g_perf.drag_bg_us += perf_now_us() - bt0;
+}
+
 /* Apply backdrop blur for window order[idx] over rectangle `bd` (corner radius
  * `cr`). When ONLY the desktop wallpaper sits behind `bd` (clipped to the
  * active damage rect), use the pre-blurred world-space wallpaper cache for
@@ -2349,6 +2710,19 @@ static void apply_win_backdrop(win_t* const* order, int idx,
     int32_t ry1 = i_min2(bd->y + bd->h, g_clip_y1);
     if (rx0 >= rx1 || ry0 >= ry1)
         return;
+
+    if (drag_bg_active() && w->id == g_drag_bg.drag_win_id && g_drag_bg.blur_valid) {
+        uint64_t bt0 = perf_now_us();
+        desk_fx_apply_backdrop_from_buf(
+                g_fb.px, (int32_t)g_fb.stride_px, g_w, g_h,
+                g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1,
+                bd->x, bd->y, bd->w, bd->h,
+                w->backdrop_style, w->backdrop_tint, cr,
+                g_drag_bg.blur_px, g_drag_bg.blur_dw, g_drag_bg.blur_dh);
+        g_perf.wp_blur_hits++;
+        g_perf.backdrop_us += perf_now_us() - bt0;
+        return;
+    }
 
     int32_t pad = desk_fx_backdrop_halo(w->backdrop_radius);
     int32_t check_x0 = rx0 - pad;
@@ -2377,9 +2751,31 @@ static void apply_win_backdrop(win_t* const* order, int idx,
             break;
         }
     }
+    /* When drag_bg_active() is true, lower windows (including DESKTOP wallpaper)
+     * were omitted from `order[]`; look up the wallpaper surface directly so
+     * overlying glass panels (menubar/dock) can still use cached wp_blur. */
+    if (wp_surf == NULL && drag_bg_active()) {
+        win_t* win_pool = g_comp_snap.active ? g_comp_wins : g_srv.wins;
+        int win_limit = g_comp_snap.active ? g_comp_win_n : MAX_WINDOWS;
+        for (int j = 0; j < win_limit; j++) {
+            const win_t* lo = &win_pool[j];
+            if (lo->used && lo->mapped && lo->type == DESK_WIN_TYPE_DESKTOP &&
+                    lo->x == 0 && lo->y == 0 && lo->w == g_w && lo->h == g_h) {
+                const surface_t* ls = comp_find_surface(lo->surface_id);
+                if (ls != NULL && (int32_t)ls->w == g_w && (int32_t)ls->h == g_h &&
+                        ls->format != DESK_FORMAT_NV12) {
+                    wp_surf = ls;
+                    break;
+                }
+            }
+        }
+    }
 
     uint64_t bt0 = perf_now_us();
-    if (!has_lower_window && wp_surf != NULL) {
+    /* During active interactive drag/resize, reuse the cached wallpaper blur for
+     * overlying glass panels (menubar/dock) instead of running full live blur on
+     * every motion frame; release restores live blur via damage_win(). */
+    if ((!has_lower_window || drag_bg_active()) && wp_surf != NULL) {
         const uint32_t* wp_px = surface_front_pixels(wp_surf);
         if (wp_px != NULL && desk_fx_apply_backdrop_from_wp(
                 g_fb.px, (int32_t)g_fb.stride_px, g_w, g_h,
@@ -2468,6 +2864,23 @@ static bool win_opaque_inner_rect(const win_t* hi,
     const surface_t* hs = comp_find_surface(hi->surface_id);
     if (hs == NULL)
         return false;
+    /* Any decorated non-backdrop, non-portal window paints an opaque body
+     * backing (body_col | 0xFF000000) across its entire frame interior, so
+     * [outer.x, outer.x + outer.w) x [outer.y + WIN_RADIUS, outer.y + outer.h - WIN_RADIUS)
+     * is 100% opaque regardless of whether the client marked OPAQUE. */
+    if (is_decorated(hi) && !hi->has_input_region && hi->w > 0 && hi->h > 0) {
+        desk_rect_t outer;
+        win_outer_rect(hi, &outer);
+        int32_t oy0 = outer.y + WIN_RADIUS;
+        int32_t oy1 = outer.y + outer.h - WIN_RADIUS;
+        if (oy1 > oy0) {
+            *out_x0 = outer.x;
+            *out_y0 = oy0;
+            *out_x1 = outer.x + outer.w;
+            *out_y1 = oy1;
+            return true;
+        }
+    }
     if (hi->opaque_count > 0) {
         int64_t best_area = 0;
         int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
@@ -2554,8 +2967,38 @@ static bool win_opaque_covers_rect(const win_t* hi,
 
 /* Recomposes the region [x0, x1) x [y0, y1): the background, every mapped
  * window that paints into it bottom to top, the pointer, the panel shape. */
+static bool win_can_fuse_drag_shadow(const win_t* w,
+        const uint32_t** out_bg, int32_t* out_stride,
+        int32_t* out_x0, int32_t* out_y0, int32_t* out_x1, int32_t* out_y1) {
+    if (!drag_bg_active() || w->id != g_drag_bg.drag_win_id || g_drag_bg.bg_px == NULL)
+        return false;
+    if (!is_decorated(w) || w->backdrop_style != DESK_BACKDROP_NONE ||
+            w->has_input_region || !desk_anim_is_identity(&w->anim))
+        return false;
+    int32_t ix0, iy0, ix1, iy1;
+    if (!win_opaque_inner_rect(w, &ix0, &iy0, &ix1, &iy1))
+        return false;
+    int32_t ox = w->x - WIN_BORDER;
+    int32_t oy = w->y - TITLE_H;
+    int32_t ow = w->w + 2 * WIN_BORDER;
+    int32_t oh = w->h + TITLE_H + WIN_BORDER;
+    int32_t sh_blur = 0, sh_dy = 0;
+    uint32_t sh_col = 0;
+    win_shadow_params(w, &sh_blur, &sh_dy, &sh_col);
+    if (!desk_shadow_bounds(ox, oy, ow, oh, WIN_RADIUS, sh_blur, sh_dy, sh_col,
+            out_x0, out_y0, out_x1, out_y1))
+        return false;
+    if (out_bg) *out_bg = g_drag_bg.bg_px;
+    if (out_stride) *out_stride = g_drag_bg.w;
+    return true;
+}
+
 static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     set_clip(x0, y0, x1, y1);
+
+    /* When building the static drag under-layer cache, skip the dragged window
+     * and everything above it so bg_px holds strictly the lower layers. */
+    bool use_drag_bg = drag_bg_active();
 
     /* collect and sort mapped windows by (layer, z) ascending */
     win_t* win_pool = g_comp_snap.active ? g_comp_wins : g_srv.wins;
@@ -2570,6 +3013,20 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
         if (!w->mapped && !genie) continue;
         if (!genie && w->anim.opacity == 0u) continue;
         if (comp_find_surface(w->surface_id) == NULL) continue;
+        if (g_drag_bg_building) {
+            if (w->id == g_drag_bg_build_win_id) continue;
+            uint32_t wl = win_layer(w);
+            if (wl > g_drag_bg_build_layer ||
+                    (wl == g_drag_bg_build_layer && w->z >= g_drag_bg_build_z))
+                continue;
+        } else if (use_drag_bg) {
+            if (w->id != g_drag_bg.drag_win_id) {
+                uint32_t wl = win_layer(w);
+                if (wl < g_drag_bg.drag_layer ||
+                        (wl == g_drag_bg.drag_layer && w->z < g_drag_bg.drag_z))
+                    continue;
+            }
+        }
         desk_rect_t ext;
         win_extent(w, &ext);
         if (!clip_touches(ext.x, ext.y, ext.w, ext.h)) continue;
@@ -2589,20 +3046,131 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
         order[j + 1] = key;
     }
 
-    /* Top-down opaque occlusion culling: find highest window whose opaque area
-     * covers the entire compose rect [x0, x1) x [y0, y1). When found, skip the
-     * clear fill AND skip every lower window in O(1). */
     int start_idx = 0;
-    bool covered_by_opaque = false;
-    for (int j = n - 1; j >= 0; j--) {
-        if (win_opaque_covers_rect(order[j], x0, y0, x1, y1)) {
-            start_idx = j;
-            covered_by_opaque = true;
+    if (use_drag_bg) {
+        uint64_t dbg_t0 = perf_now_us();
+        g_perf.drag_bg_hits++;
+        /* Restore static under-layer from g_drag_bg.bg_px, skipping the solid
+         * interior of drag_win that will be 100% overwritten by drag_win's own
+         * pre-blurred backdrop or opaque surface. */
+        int32_t sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
+        bool has_skip = false;
+        for (int i = 0; i < n; i++) {
+            const win_t* dw = order[i];
+            if (dw->id != g_drag_bg.drag_win_id)
+                continue;
+            const surface_t* ds = comp_find_surface(dw->surface_id);
+            if (dw->backdrop_style != DESK_BACKDROP_NONE && g_drag_bg.blur_valid) {
+                /* Frosted-glass backdrop fills the full outer rect from
+                 * g_drag_bg.blur_px regardless of whether the client's surface
+                 * has already caught up during an interactive enlarge resize. */
+                desk_rect_t bd;
+                int32_t cr = win_effective_corner(dw);
+                if (is_decorated(dw)) {
+                    win_outer_rect(dw, &bd);
+                    cr = WIN_RADIUS;
+                } else {
+                    bd.x = dw->x; bd.y = dw->y; bd.w = dw->w; bd.h = dw->h;
+                }
+                int32_t iy0 = bd.y + cr;
+                int32_t iy1 = bd.y + bd.h - cr;
+                if (iy1 > iy0) {
+                    sx0 = i_max2(bd.x, x0);
+                    sy0 = i_max2(iy0, y0);
+                    sx1 = i_min2(bd.x + bd.w, x1);
+                    sy1 = i_min2(iy1, y1);
+                    if (sx0 < sx1 && sy0 < sy1)
+                        has_skip = true;
+                }
+            } else if (ds != NULL && (int32_t)ds->w >= dw->w && (int32_t)ds->h >= dw->h) {
+                int32_t ox0, oy0, ox1, oy1;
+                if (win_can_fuse_drag_shadow(dw, NULL, NULL, &ox0, &oy0, &ox1, &oy1)) {
+                    sx0 = i_max2(ox0, x0);
+                    sy0 = i_max2(oy0, y0);
+                    sx1 = i_min2(ox1, x1);
+                    sy1 = i_min2(oy1, y1);
+                    if (sx0 < sx1 && sy0 < sy1)
+                        has_skip = true;
+                } else if (win_opaque_inner_rect(dw, &ox0, &oy0, &ox1, &oy1)) {
+                    sx0 = i_max2(ox0, x0);
+                    sy0 = i_max2(oy0, y0);
+                    sx1 = i_min2(ox1, x1);
+                    sy1 = i_min2(oy1, y1);
+                    if (sx0 < sx1 && sy0 < sy1)
+                        has_skip = true;
+                }
+            }
             break;
         }
+        if (has_skip) {
+            if (sy0 > y0) drag_bg_copy_rect(x0, y0, x1, sy0);
+            if (y1 > sy1) drag_bg_copy_rect(x0, sy1, x1, y1);
+            if (sx0 > x0) drag_bg_copy_rect(x0, sy0, sx0, sy1);
+            if (x1 > sx1) drag_bg_copy_rect(sx1, sy0, x1, sy1);
+        } else {
+            drag_bg_copy_rect(x0, y0, x1, y1);
+        }
+        g_perf.drag_bg_us += perf_now_us() - dbg_t0;
+    } else {
+        /* Top-down opaque occlusion culling: find highest window whose opaque
+         * area (or wallpaper-only pre-blurred backdrop) covers the entire
+         * compose rect [x0, x1) x [y0, y1). When found, skip the clear fill
+         * AND skip every lower window in O(1). */
+        bool covered_by_opaque = false;
+        for (int j = n - 1; j >= 0; j--) {
+            if (win_opaque_covers_rect(order[j], x0, y0, x1, y1)) {
+                start_idx = j;
+                covered_by_opaque = true;
+                break;
+            }
+            const win_t* gw = order[j];
+            if (gw->backdrop_style != DESK_BACKDROP_NONE &&
+                    desk_anim_is_identity(&gw->anim)) {
+                desk_rect_t bd;
+                int32_t cr = win_effective_corner(gw);
+                if (is_decorated(gw)) {
+                    win_outer_rect(gw, &bd);
+                    cr = WIN_RADIUS;
+                } else {
+                    bd.x = gw->x; bd.y = gw->y; bd.w = gw->w; bd.h = gw->h;
+                }
+                if (bd.x <= x0 && bd.y + cr <= y0 &&
+                        bd.x + bd.w >= x1 && bd.y + bd.h - cr >= y1) {
+                    int32_t pad = desk_fx_backdrop_halo(gw->backdrop_radius);
+                    int32_t cx0 = x0 - pad, cy0 = y0 - pad;
+                    int32_t cx1 = x1 + pad, cy1 = y1 + pad;
+                    bool has_wp = false, has_lo = false;
+                    for (int k = 0; k < j; k++) {
+                        const win_t* lo = order[k];
+                        if (lo->type == DESK_WIN_TYPE_DESKTOP) {
+                            if (lo->x == 0 && lo->y == 0 && lo->w == g_w && lo->h == g_h) {
+                                const surface_t* ls = comp_find_surface(lo->surface_id);
+                                if (ls != NULL && (int32_t)ls->w == g_w &&
+                                        (int32_t)ls->h == g_h &&
+                                        ls->format != DESK_FORMAT_NV12)
+                                    has_wp = true;
+                            }
+                            continue;
+                        }
+                        desk_rect_t ext;
+                        win_extent(lo, &ext);
+                        if (ext.x < cx1 && ext.x + ext.w > cx0 &&
+                                ext.y < cy1 && ext.y + ext.h > cy0) {
+                            has_lo = true;
+                            break;
+                        }
+                    }
+                    if (has_wp && !has_lo) {
+                        start_idx = j;
+                        covered_by_opaque = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!covered_by_opaque)
+            fill_clipped(x0, y0, x1 - x0, y1 - y0, GFX_ARGB(255, 18, 21, 26));
     }
-    if (!covered_by_opaque)
-        fill_clipped(x0, y0, x1 - x0, y1 - y0, GFX_ARGB(255, 18, 21, 26));
 
     for (int i = start_idx; i < n; i++) {
         win_t* w = order[i];
@@ -2859,7 +3427,12 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
             desk_rect_t outer;
             win_outer_rect(w, &outer);
             compose_window_subsurfaces(w, false, &outer, WIN_RADIUS);
-            blit_surface(s, w->x, w->y, win_alpha, &outer, WIN_RADIUS);
+            if (win_alpha && win_can_fuse_body_bg(w, s)) {
+                uint32_t body_col = (w->focused ? g_th.title_active_bottom : g_th.title_inactive_bottom) | 0xFF000000u;
+                blit_surface_over_bg(s, w->x, w->y, &outer, WIN_RADIUS, body_col);
+            } else {
+                blit_surface(s, w->x, w->y, win_alpha, &outer, WIN_RADIUS);
+            }
             compose_window_subsurfaces(w, true, &outer, WIN_RADIUS);
             draw_window_border(w);
         } else {
@@ -2884,9 +3457,33 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
                     dui_draw_rrect_outline(&g_fb, cbox.x + 1, cbox.y + 1,
                             cbox.w - 2, cbox.h - 2, cr - 1, 1, g_th.win_border_inner);
             }
+            bool widget_resizing = (w->type == DESK_WIN_TYPE_WIDGET) &&
+                    (g_comp_snap.active
+                        ? (w->id == g_comp_snap.widget_resize_id)
+                        : (g_resizing && g_resize_win == w));
+            if (widget_resizing && w->w > 4 && w->h > 4) {
+                /* Subtle theme-radius resize guide so even fully transparent
+                 * desktop widgets show crisp live edges while resizing. */
+                int32_t wr = g_th.widget_radius;
+                int32_t max_r = i_min2(w->w, w->h) / 2;
+                if (wr < 0) wr = 0;
+                if (wr > max_r) wr = max_r;
+                uint32_t guide_outer = (g_color_scheme == DESK_COLOR_SCHEME_DARK)
+                        ? 0x70FFFFFFu : 0x58000000u;
+                uint32_t guide_inner = (g_color_scheme == DESK_COLOR_SCHEME_DARK)
+                        ? 0x38000000u : 0x70FFFFFFu;
+                dui_draw_rrect_outline(&g_fb, w->x, w->y, w->w, w->h, wr, 1, guide_outer);
+                if (w->w > 2 && w->h > 2) {
+                    int32_t ir = wr > 1 ? wr - 1 : 0;
+                    dui_draw_rrect_outline(&g_fb, w->x + 1, w->y + 1,
+                            w->w - 2, w->h - 2, ir, 1, guide_inner);
+                }
+            }
             bool show_wbar = g_comp_snap.active
                     ? (win_has_widget_bar(w) &&
-                       (w->id == g_comp_snap.widget_hover_id || w->id == g_comp_snap.widget_close_id))
+                       (w->id == g_comp_snap.widget_hover_id ||
+                        w->id == g_comp_snap.widget_close_id ||
+                        w->id == g_comp_snap.widget_resize_id))
                     : widget_bar_visible(w);
             if (show_wbar) {
                 desk_widget_layout_t wlo;
@@ -2895,9 +3492,12 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
                     desk_widget_style_t wst;
                     bool is_glass = (w->backdrop_style != DESK_BACKDROP_NONE) ||
                             ((g_th.title_active_top >> 24) < 230u);
+                    bool dark_scheme = (g_color_scheme == DESK_COLOR_SCHEME_DARK);
                     desk_widget_style_from_theme(g_th.tl_close, g_th.shadow_color,
-                            g_color_scheme == DESK_COLOR_SCHEME_DARK,
-                            is_glass, &wst);
+                            dark_scheme, is_glass, &wst);
+                    desk_widget_style_apply_chrome(&wst, g_th.btn_style, g_th.widget_radius,
+                            g_th.btn_close_hover_bg, g_th.btn_close_hover_fg, g_th.btn_fg,
+                            dark_scheme, is_glass);
                     bool ch = g_comp_snap.active
                             ? (w->id == g_comp_snap.widget_hover_id && g_comp_snap.widget_close_hover)
                             : (g_widget_hover_win == w && g_widget_close_hover);
@@ -2912,8 +3512,10 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
         }
     }
 
-    draw_cursor();
-    mask_shape();
+    if (!g_drag_bg_building) {
+        draw_cursor();
+        mask_shape();
+    }
     set_clip(0, 0, g_w, g_h);
 }
 
@@ -3019,11 +3621,21 @@ static bool compute_live_backdrop_expand(int32_t x0, int32_t y0, int32_t x1, int
     }
 
     int32_t ex0 = x0, ey0 = y0, ex1 = x1, ey1 = y1;
-    int32_t total_halo = 0;
+    bool use_drag_bg = drag_bg_active();
+    bool expanded = false;
     for (int i = n - 1; i >= 0; i--) {
         const win_t* w = order[i];
         if (w->backdrop_style == DESK_BACKDROP_NONE)
             continue;
+        if (use_drag_bg) {
+            if (w->id == g_drag_bg.drag_win_id && g_drag_bg.blur_valid)
+                continue;
+            uint32_t wl = win_layer(w);
+            if (w->id != g_drag_bg.drag_win_id &&
+                    (wl < g_drag_bg.drag_layer ||
+                     (wl == g_drag_bg.drag_layer && w->z < g_drag_bg.drag_z)))
+                continue;
+        }
         desk_rect_t bd;
         if (!desk_anim_is_identity(&w->anim)) {
             win_extent(w, &bd);
@@ -3040,6 +3652,10 @@ static bool compute_live_backdrop_expand(int32_t x0, int32_t y0, int32_t x1, int
             continue;
 
         int32_t wh = desk_fx_backdrop_halo(w->backdrop_radius);
+        /* During active drag/resize with wallpaper available, overlying glass
+         * panels use cached wallpaper blur (no live-blur halo expansion needed). */
+        if (use_drag_bg && has_wp)
+            continue;
         bool needs_live = !has_wp;
         if (!needs_live) {
             int32_t cx0 = rx0 - wh, cy0 = ry0 - wh;
@@ -3060,15 +3676,20 @@ static bool compute_live_backdrop_expand(int32_t x0, int32_t y0, int32_t x1, int
         if (!needs_live)
             continue;
 
-        total_halo += wh;
-        if (total_halo > 192) total_halo = 192;
-        ex0 = i_clamp((x0 - total_halo) & ~3, 0, g_w);
-        ey0 = i_clamp((y0 - total_halo) & ~3, 0, g_h);
-        ex1 = i_clamp((x1 + total_halo + 3) & ~3, 0, g_w);
-        ey1 = i_clamp((y1 + total_halo + 3) & ~3, 0, g_h);
+        /* Expand ONLY the edges actually reached by this glass intersection +
+         * its blur halo (never blow up all 4 sides of a huge drag box just
+         * because a small Dock or Menubar touched one edge). */
+        int32_t nx0 = i_clamp((rx0 - wh) & ~3, 0, g_w);
+        int32_t ny0 = i_clamp((ry0 - wh) & ~3, 0, g_h);
+        int32_t nx1 = i_clamp((rx1 + wh + 3) & ~3, 0, g_w);
+        int32_t ny1 = i_clamp((ry1 + wh + 3) & ~3, 0, g_h);
+        if (nx0 < ex0) { ex0 = nx0; expanded = true; }
+        if (ny0 < ey0) { ey0 = ny0; expanded = true; }
+        if (nx1 > ex1) { ex1 = nx1; expanded = true; }
+        if (ny1 > ey1) { ey1 = ny1; expanded = true; }
     }
 
-    if (total_halo == 0 || (ex0 == x0 && ey0 == y0 && ex1 == x1 && ey1 == y1))
+    if (!expanded || (ex0 == x0 && ey0 == y0 && ex1 == x1 && ey1 == y1))
         return false;
     *out_x0 = ex0; *out_y0 = ey0; *out_x1 = ex1; *out_y1 = ey1;
     return true;
@@ -3142,16 +3763,31 @@ static void apply_display_color_filter(int32_t x0, int32_t y0, int32_t x1, int32
  * disjoint sub-rects around the topmost opaque window's interior so the 75-85%
  * occluded center skips fill_clipped, wallpaper, and every lower window! */
 static void compose_region_sub_opaque(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    /* When the interactive drag under-layer cache is active, compose_region_inner
+     * already restores only the non-overwritten border strips in a single pass. */
+    if (drag_bg_active()) {
+        compose_region_inner(x0, y0, x1, y1);
+        return;
+    }
     int64_t total_area = (int64_t)(x1 - x0) * (int64_t)(y1 - y0);
     if (total_area >= 65536) {
         win_t* win_pool = g_comp_snap.active ? g_comp_wins : g_srv.wins;
         int win_limit = g_comp_snap.active ? g_comp_win_n : MAX_WINDOWS;
         win_t* order[MAX_WINDOWS];
         int n = 0;
+        bool has_wp = false;
         for (int i = 0; i < win_limit; i++) {
             win_t* w = &win_pool[i];
             if (!w->used || win_is_pending_anim(w) || !w->mapped) continue;
-            if (w->type == DESK_WIN_TYPE_DESKTOP) continue;
+            if (w->type == DESK_WIN_TYPE_DESKTOP) {
+                if (w->x == 0 && w->y == 0 && w->w == g_w && w->h == g_h) {
+                    const surface_t* ls = comp_find_surface(w->surface_id);
+                    if (ls != NULL && (int32_t)ls->w == g_w && (int32_t)ls->h == g_h &&
+                            ls->format != DESK_FORMAT_NV12)
+                        has_wp = true;
+                }
+                continue;
+            }
             if (!desk_anim_is_identity(&w->anim)) continue;
             desk_rect_t ext;
             win_extent(w, &ext);
@@ -3174,10 +3810,51 @@ static void compose_region_sub_opaque(int32_t x0, int32_t y0, int32_t x1, int32_
         }
         for (int i = n - 1; i >= 0; i--) {
             const win_t* w = order[i];
-            if (w->backdrop_style != DESK_BACKDROP_NONE)
-                break;
-            int32_t ox0, oy0, ox1, oy1;
-            if (!win_opaque_inner_rect(w, &ox0, &oy0, &ox1, &oy1))
+            int32_t ox0 = 0, oy0 = 0, ox1 = 0, oy1 = 0;
+            bool got_rect = false;
+            if (w->backdrop_style != DESK_BACKDROP_NONE) {
+                /* A wallpaper-only glass window overwrites 100% of g_fb inside
+                 * its corner-inset interior via g_wp_blur, so splitting around
+                 * it skips fill_clipped + wallpaper blit for 70-85% of pixels. */
+                if (has_wp) {
+                    desk_rect_t bd;
+                    int32_t cr = win_effective_corner(w);
+                    if (is_decorated(w)) {
+                        win_outer_rect(w, &bd);
+                        cr = WIN_RADIUS;
+                    } else {
+                        bd.x = w->x; bd.y = w->y; bd.w = w->w; bd.h = w->h;
+                    }
+                    int32_t iy0 = bd.y + cr;
+                    int32_t iy1 = bd.y + bd.h - cr;
+                    if (iy1 > iy0) {
+                        int32_t tcx0 = i_max2(bd.x, x0), tcy0 = i_max2(iy0, y0);
+                        int32_t tcx1 = i_min2(bd.x + bd.w, x1), tcy1 = i_min2(iy1, y1);
+                        if (tcx0 < tcx1 && tcy0 < tcy1) {
+                            int32_t pad = desk_fx_backdrop_halo(w->backdrop_radius);
+                            bool has_lo = false;
+                            for (int k = 0; k < i; k++) {
+                                desk_rect_t lext;
+                                win_extent(order[k], &lext);
+                                if (lext.x < tcx1 + pad && lext.x + lext.w > tcx0 - pad &&
+                                        lext.y < tcy1 + pad && lext.y + lext.h > tcy0 - pad) {
+                                    has_lo = true;
+                                    break;
+                                }
+                            }
+                            if (!has_lo) {
+                                ox0 = bd.x; oy0 = iy0; ox1 = bd.x + bd.w; oy1 = iy1;
+                                got_rect = true;
+                            }
+                        }
+                    }
+                }
+                if (!got_rect)
+                    break;
+            } else {
+                got_rect = win_opaque_inner_rect(w, &ox0, &oy0, &ox1, &oy1);
+            }
+            if (!got_rect)
                 continue;
             int32_t cx0 = i_max2(ox0, x0), cy0 = i_max2(oy0, y0);
             int32_t cx1 = i_min2(ox1, x1), cy1 = i_min2(oy1, y1);
@@ -3226,19 +3903,23 @@ void compose_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
         return;
     }
 
+    uint64_t ht0 = perf_now_us();
     uint32_t* wptr = g_halo_save;
     fb_save_strip(&wptr, ex0, ey0, ex1, y0);
     fb_save_strip(&wptr, ex0, y1,  ex1, ey1);
     fb_save_strip(&wptr, ex0, y0,  x0,  y1);
     fb_save_strip(&wptr, x1,  y0,  ex1, y1);
+    g_perf.halo_us += perf_now_us() - ht0;
 
-    compose_region_inner(ex0, ey0, ex1, ey1);
+    compose_region_sub_opaque(ex0, ey0, ex1, ey1);
 
+    uint64_t ht1 = perf_now_us();
     const uint32_t* rptr = g_halo_save;
     fb_restore_strip(&rptr, ex0, ey0, ex1, y0);
     fb_restore_strip(&rptr, ex0, y1,  ex1, ey1);
     fb_restore_strip(&rptr, ex0, y0,  x0,  y1);
     fb_restore_strip(&rptr, x1,  y0,  ex1, y1);
+    g_perf.halo_us += perf_now_us() - ht1;
     apply_display_color_filter(x0, y0, x1, y1);
 }
 
@@ -3341,11 +4022,21 @@ bool compose_damage(void) {
     g_comp_snap.widget_close_hover = g_widget_close_hover;
     g_comp_snap.widget_close_id = (g_widget_close_win != NULL && g_widget_close_win->used)
             ? g_widget_close_win->id : 0;
+    g_comp_snap.widget_resize_id = (g_resizing && g_resize_win != NULL && g_resize_win->used &&
+            g_resize_win->type == DESK_WIN_TYPE_WIDGET)
+            ? g_resize_win->id : 0;
+    win_t* active_op_win = (g_dragging && g_drag_win != NULL && g_drag_win->used) ? g_drag_win
+                         : (g_resizing && g_resize_win != NULL && g_resize_win->used) ? g_resize_win
+                         : NULL;
+    g_comp_snap.drag_win_id = (active_op_win != NULL &&
+            active_op_win->mapped && desk_anim_is_identity(&active_op_win->anim))
+            ? active_op_win->id : 0;
     g_comp_snap.active = true;
 
     pthread_mutex_unlock(&g_lock);
 
     uint64_t ct0 = perf_now_us();
+    drag_bg_prepare();
     if (do_all) {
         compose_region(0, 0, g_w, g_h);
         sync_cpu_fb_to_disp(0, 0, g_w, g_h);
@@ -3407,9 +4098,7 @@ bool compose_damage(void) {
             if (!desk_rotate_rect_logical_to_phys(g_rotation, phys_w, phys_h, &dmg[i], &pr))
                 continue;
             if (g_flush_n < DAMAGE_MAX) {
-                grect_t* f = &g_flush_rects[g_flush_n++];
-                f->x = pr.x; f->y = pr.y;
-                f->w = pr.w; f->h = pr.h;
+                g_flush_rects[g_flush_n++] = pr;
             } else {
                 g_flush_all = true;
             }
@@ -3428,7 +4117,7 @@ void emit_frame_done(void) {
             desk_evt_frame_done_t ev;
             ev.win_id = w->id;
             ev.frame_id = s->pending_frame_id;
-            ev.presentation_us = (uint32_t)(kernel_tic_ms(0) * 1000u);
+            ev.presentation_us = (uint32_t)(desk_os_time_ms() * 1000u);
             ev.reserved = 0;
             conn_push_event(w->conn, DESK_EVT_FRAME_DONE, &ev, sizeof(ev), 0);
         } else {
@@ -3437,7 +4126,7 @@ void emit_frame_done(void) {
                 desk_evt_frame_done_t ev;
                 ev.win_id = ss->parent_win_id;
                 ev.frame_id = s->pending_frame_id;
-                ev.presentation_us = (uint32_t)(kernel_tic_ms(0) * 1000u);
+                ev.presentation_us = (uint32_t)(desk_os_time_ms() * 1000u);
                 ev.reserved = (uint32_t)ss->id;
                 conn_push_event(ss->conn, DESK_EVT_FRAME_DONE, &ev, sizeof(ev), 0);
             }

@@ -103,8 +103,10 @@ new_cntl = '''static bool disp_is_pi_zero2w(void) {
  * and an immediate data-abort on flush. */
 static void disp_release_vc_fb(void) {
     if(_fbinfo.pointer != 0 && _fbinfo.size_max > 0) {
-        syscall2(SYS_MEM_UNMAP, (ewokos_addr_t)_fbinfo.pointer,
-                 (ewokos_addr_t)_fbinfo.size_max);
+        ewokos_addr_t vbase = (ewokos_addr_t)_fbinfo.pointer & ~(ewokos_addr_t)0xFFFu;
+        syscall2(SYS_MEM_UNMAP, vbase, (ewokos_addr_t)_fbinfo.size_max);
+        _fbinfo.pointer = 0;
+        _fbinfo.size_max = 0;
     }
     bcm283x_mailbox_init();
     uint32_t* req = (uint32_t*)dma_alloc(8u * sizeof(uint32_t));
@@ -256,6 +258,135 @@ old_init = '    if(fbdisplayd->init(w, h, dep) != 0) {'
 new_init = '    disp_release_vc_fb();\n    if(fbdisplayd->init(w, h, dep) != 0) {'
 assert s.count(old_init) == 1, "fbdisplayd_run init anchor not found"
 s = s.replace(old_init, new_init, 1)
+
+# ARM64 NEON 64-byte Write-Combine streaming copy for VideoCore NC framebuffer:
+# Replaces scalar libgloss memcpy() (~300 MB/s) with 16B-aligned 64B ldp/stp
+# q0..q3 streaming bursts (~1.0+ GB/s on Cortex-A53 LPDDR2), coalesces packed
+# full-width dirty rects into one contiguous burst, and routes full-frame 32bpp
+# flush() through the same NEON path.
+old_copy = '''static void fb_copy32(uint8_t* dst, const void* src, size_t bytes) {
+#if defined(__x86_64__)
+    const void* s = src;
+    void* d = dst;
+    uint64_t n = bytes >> 4;
+    if (n) {
+        __asm__ __volatile__(
+            "1:\\n\\t"
+            "movdqu (%0), %%xmm0\\n\\t"
+            "movdqu %%xmm0, (%1)\\n\\t"
+            "add $16, %0\\n\\t"
+            "add $16, %1\\n\\t"
+            "dec %2\\n\\t"
+            "jnz 1b\\n\\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            :: "xmm0", "memory");
+    }
+    size_t tail = bytes & 15u;
+    const uint8_t* ss = (const uint8_t*)s;
+    uint8_t* dd = (uint8_t*)d;
+    while (tail--)
+        *dd++ = *ss++;
+#else
+    memcpy(dst, src, bytes);
+#endif
+}'''
+
+new_copy = '''static void fb_copy32(uint8_t* dst, const void* src, size_t bytes) {
+#if defined(__aarch64__)
+    const uint8_t* s = (const uint8_t*)src;
+    uint8_t* d = dst;
+    /* Align destination to 16B so 64B stp q0..q3 streams emit full Write-Combine
+     * bursts straight into MT_NORMAL_NC VideoCore VRAM. */
+    while (bytes >= 4u && (((uintptr_t)d & 15u) != 0u)) {
+        *(uint32_t*)d = *(const uint32_t*)s;
+        d += 4u;
+        s += 4u;
+        bytes -= 4u;
+    }
+    size_t n64 = bytes >> 6;
+    if (n64) {
+        __asm__ __volatile__(
+            "1:\\n\\t"
+            "prfm pldl1strm, [%0, #256]\\n\\t"
+            "ldp q0, q1, [%0], #32\\n\\t"
+            "ldp q2, q3, [%0], #32\\n\\t"
+            "stp q0, q1, [%1], #32\\n\\t"
+            "stp q2, q3, [%1], #32\\n\\t"
+            "subs %2, %2, #1\\n\\t"
+            "b.ne 1b\\n\\t"
+            : "+r"(s), "+r"(d), "+r"(n64)
+            :
+            : "v0", "v1", "v2", "v3", "cc", "memory");
+    }
+    size_t rem = bytes & 63u;
+    while (rem >= 16u) {
+        __asm__ __volatile__(
+            "ldr q0, [%0], #16\\n\\t"
+            "str q0, [%1], #16\\n\\t"
+            : "+r"(s), "+r"(d)
+            :
+            : "v0", "memory");
+        rem -= 16u;
+    }
+    while (rem >= 4u) {
+        *(uint32_t*)d = *(const uint32_t*)s;
+        d += 4u;
+        s += 4u;
+        rem -= 4u;
+    }
+    while (rem--)
+        *d++ = *s++;
+#else
+    memcpy(dst, src, bytes);
+#endif
+}'''
+assert s.count(old_copy) == 1, "fb_copy32 anchor not found"
+s = s.replace(old_copy, new_copy, 1)
+
+old_rect_loop = '''        uint8_t* base = (uint8_t*)(ewokos_addr_t)fbinfo->pointer +
+                fbinfo->yoffset * pitch + fbinfo->xoffset * 4;
+        for(int32_t y = 0; y < r->h; y++)
+            fb_copy32(base + (uint32_t)(r->y + y) * pitch + (uint32_t)r->x * 4u,
+                    g->buffer + (r->y + y) * g->w + r->x,
+                    (uint32_t)r->w * 4u);'''
+
+new_rect_loop = '''        uint8_t* base = (uint8_t*)(ewokos_addr_t)fbinfo->pointer +
+                fbinfo->yoffset * pitch + fbinfo->xoffset * 4;
+        if(r->x == 0 && (uint32_t)r->w == fbinfo->width &&
+                pitch == fbinfo->width * 4u && (uint32_t)g->w == fbinfo->width) {
+            fb_copy32(base + (uint32_t)r->y * pitch,
+                    g->buffer + r->y * g->w,
+                    (uint32_t)r->h * pitch);
+        } else {
+            for(int32_t y = 0; y < r->h; y++)
+                fb_copy32(base + (uint32_t)(r->y + y) * pitch + (uint32_t)r->x * 4u,
+                        g->buffer + (r->y + y) * g->w + r->x,
+                        (uint32_t)r->w * 4u);
+        }'''
+assert s.count(old_rect_loop) == 1, "fbdisplayd_flush_rect_to loop anchor not found"
+s = s.replace(old_rect_loop, new_rect_loop, 1)
+
+# Raise dirty-rect full-frame fallback threshold from 50% to 85%:
+# Dragging an 880x590 window on 1280x800 covers ~60% of the screen; flushing
+# only the dirty rect saves ~1.6 MB of NC VRAM writes per frame!
+old_dirty_thresh = '        if(area * 2 >= (int64_t)gw * gh)\n            return -1;'
+new_dirty_thresh = '        if(area * 20 >= (int64_t)gw * gh * 17)\n            return -1;'
+assert s.count(old_dirty_thresh) == 1, "dirty threshold anchor not found"
+s = s.replace(old_dirty_thresh, new_dirty_thresh, 1)
+
+old_full_flush = '''    if(res == 0)
+        res = _fbdisplayd->flush(fbinfo, tmp_g);'''
+
+new_full_flush = '''    if(res == 0 && fbinfo->depth == 32 &&
+            (uint32_t)tmp_g->w == fbinfo->width &&
+            (uint32_t)tmp_g->h == fbinfo->height) {
+        grect_t full_r = { 0, 0, tmp_g->w, tmp_g->h };
+        res = fbdisplayd_flush_rect_to(fbinfo, tmp_g, &full_r);
+    }
+    if(res == 0)
+        res = _fbdisplayd->flush(fbinfo, tmp_g);'''
+assert s.count(old_full_flush) == 1, "full flush anchor not found"
+s = s.replace(old_full_flush, new_full_flush, 1)
 
 open(p, "w", encoding="utf-8").write(s)
 print("[build-raspix-fbdisplayd] patched displayd.c successfully")

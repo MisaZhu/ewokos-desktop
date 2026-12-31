@@ -45,16 +45,26 @@ typedef struct {
     bool        flipped;     /* true when bar flipped inside/below due to top edge */
 } desk_widget_layout_t;
 
+/* Theme-linked widget mini-bar visual style (follows active desk theme). */
+enum {
+    DESK_WIDGET_BAR_MACOS  = 0, /* frosted capsule pill + circular traffic-light close */
+    DESK_WIDGET_BAR_FLUENT = 1  /* Windows 11 Fluent rounded bar + caption-style close */
+};
+
 typedef struct {
-    uint32_t bg_fill;        /* translucent pill fill */
+    uint32_t bg_fill;        /* translucent bar fill */
     uint32_t border_outer;   /* outer 1px rim */
     uint32_t border_inner;   /* inner 1px specular rim */
     uint32_t grip_col;       /* slim horizontal drag handle bar color */
-    uint32_t close_fill;     /* right-side circular close button fill */
-    uint32_t close_pressed;  /* darkened circular close fill when pressed */
-    uint32_t close_ring;     /* subtle concentric ring around close circle */
-    uint32_t close_glyph;    /* crisp 'x' glyph color inside close circle */
+    uint32_t close_fill;     /* resting close button fill (circle or Fluent button) */
+    uint32_t close_hover;    /* hovered close button fill (Fluent #C42B1C / macOS dot) */
+    uint32_t close_pressed;  /* pressed close button fill */
+    uint32_t close_ring;     /* subtle concentric ring around macOS close circle */
+    uint32_t close_glyph;    /* crisp 'x' glyph color at rest */
+    uint32_t close_glyph_hover; /* crisp 'x' glyph color when hovered/pressed */
     uint32_t shadow_col;     /* soft ambient shadow color (alpha in top byte) */
+    uint8_t  bar_style;      /* DESK_WIDGET_BAR_MACOS or DESK_WIDGET_BAR_FLUENT */
+    int32_t  bar_radius;     /* <= 0 means full capsule (bar.h / 2) */
 } desk_widget_style_t;
 
 /* Compute the slim top-centered mini-bar layout for a widget window rectangle
@@ -70,6 +80,14 @@ int desk_widget_hit_bar(const desk_widget_layout_t* layout, int32_t x, int32_t y
  * and color scheme (dark_scheme = true for dark/glass, false for light). */
 void desk_widget_style_from_theme(uint32_t close_color, uint32_t shadow_color,
         bool dark_scheme, bool is_glass, desk_widget_style_t* out);
+
+/* Adapt a widget mini-bar style to the active theme's window chrome
+ * (`btn_style`: 0=traffic-light/macOS, 1=caption/Win11 Fluent, 2=pill) and
+ * widget corner radius so non-macOS themes never inherit hardcoded macOS pills. */
+void desk_widget_style_apply_chrome(desk_widget_style_t* style,
+        uint8_t btn_style, int32_t widget_radius,
+        uint32_t close_hover_bg, uint32_t close_hover_fg, uint32_t btn_fg,
+        bool dark_scheme, bool is_glass);
 
 /* Render the slim top-centered mini-bar + right-side circular close button onto
  * `fb`, strictly clipped to [clip_x0..clip_x1) x [clip_y0..clip_y1). */

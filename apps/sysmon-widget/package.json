@@ -1,0 +1,88 @@
+{
+  "name": "@ewok/sysmon-widget",
+  "version": "1.0.0",
+  "description": "Pro-grade Theme-Adaptive Desktop System Monitor Widget for EwokOS (macOS / Windows 11 Fluent / Transparent HUD)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.SysMon",
+      "type": "widget",
+      "standalone": true,
+      "shortId": "sysmon",
+      "name": "System Monitor",
+      "role": "app",
+      "entry": "SysMonWidget.tsx",
+      "icon": "sysmon",
+      "category": "utilities",
+      "formFactors": [
+        "desktop",
+        "tablet",
+        "mobile"
+      ],
+      "orientation": "any",
+      "launchMode": "singleInstance",
+      "dockOrder": 72,
+      "pinned": false,
+      "accent": "#38bdf8",
+      "dependsOn": [
+        "os.service.SysMon"
+      ],
+      "queryParams": [
+        {
+          "key": "transparent",
+          "type": "boolean",
+          "description": "Start in floating transparent HUD mode"
+        }
+      ],
+      "stateParams": [
+        {
+          "key": "cpuPct",
+          "type": "number"
+        },
+        {
+          "key": "memPct",
+          "type": "number"
+        },
+        {
+          "key": "tempC",
+          "type": "number"
+        },
+        {
+          "key": "fps",
+          "type": "number"
+        },
+        {
+          "key": "transparent",
+          "type": "boolean"
+        }
+      ],
+      "controlParams": [
+        {
+          "key": "setTransparent",
+          "description": "Toggle transparent floating HUD mode (true | false)"
+        },
+        {
+          "key": "refresh",
+          "description": "Trigger an immediate hardware telemetry sample"
+        }
+      ],
+      "window": {
+        "title": "System Monitor",
+        "width": 360,
+        "height": 268
+      },
+      "capabilities": {
+        "windows": true,
+        "host": [
+          "ewok.sys.hardware",
+          "ewok.display.info",
+          "ewok.fs.read",
+          "ewok.theme.resolve",
+          "ewok.window.setBackdrop",
+          "ewok.state.load",
+          "ewok.state.save"
+        ]
+      }
+    }
+  ]
+}

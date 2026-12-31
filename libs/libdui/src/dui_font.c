@@ -1,32 +1,22 @@
-/* libdui/font implementation — manifest-driven font registry on top of the
- * standard EwokOS font stack (fontd + libfont + FreeType).
+/* libdui/font — OS-agnostic manifest-driven font registry, glyph cache, and
+ * gamma-correct linear-light text blitter.
  *
- * Glyphs are fetched from fontd via font_get_glyph_info() and cached locally
- * with their full 26.6 fixed-point advances and metrics. Rendering uses our
- * own gamma-correct blitter instead of EwokOS libfont's graph_draw_unicode_font
- * so that:
- *   1. Semi-transparent text multiplies alpha properly (avoiding libfont's
- *      `ca & src[i]` bitwise-AND corruption).
- *   2. Light-on-dark antialiased strokes blend in linear light with gentle
- *      stem contrast so small/medium UI text stays crisp and legible.
- *   3. Pen movement accumulates full 26.6 horiAdvance instead of truncating
- *      each character to an integer pixel, matching skrifa layout widths.
- *   4. Bold emboldens each glyph bitmap in a single pass instead of drawing
- *      the string twice shifted by 1 px.
+ * Rasterization is delegated to the active OS backend (`dui_font_backend.h`):
+ *   - EwokOS : src/ewokos/dui_font_ewokos.c (fontd + libfont)
+ *   - POSIX  : src/posix/dui_font_posix.c   (FreeType2 or built-in TTF)
+ *
+ * Manifest parsing uses a tiny zero-dependency JSON scanner so libdui has zero
+ * external parser dependencies on any OS.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 #include <math.h>
-#include <unistd.h>
 
-#include <ewoksys/vfs.h>
-#include <tinyjson/tinyjson.h>
-#include <font/font.h>
-#include <graph/graph.h>
-
+#include <desk_os/desk_os.h>
 #include "dui/font.h"
+#include "dui_font_backend.h"
 
 #define FAM_MAX          DUI_FONT_MAX_FAMILIES
 #define FALLBACK_MAX     4
@@ -43,7 +33,7 @@ typedef struct {
     char fallback_name[FALLBACK_MAX][DUI_NAME_MAX];
     int32_t nfallback;
     int32_t fallback[FALLBACK_MAX];
-    font_t* ft;
+    dui_font_face_t* face;
     int8_t state; /* 0 = untried, 1 = loaded, -1 = failed */
 } family_t;
 
@@ -64,7 +54,7 @@ typedef struct {
 
 static struct {
     bool configured;
-    bool fontd_ok;
+    bool backend_ok;
     bool luts_ready;
     int32_t nfam;
     family_t fam[FAM_MAX];
@@ -87,10 +77,6 @@ static const char* k_role_names[DUI_FONT_ROLE_MAX] = {
 static void luts_init(void) {
     if (g_font.luts_ready)
         return;
-    /* macOS CoreGraphics-style 1.8 text compositing gamma with separate
-     * light-on-dark and dark-on-light stem contrast curves: avoids bloated
-     * white diagonals on dark glass while preventing thin/washed-out black
-     * stems on light surfaces. */
     const double text_gamma = 1.8;
     for (uint32_t i = 0; i < 256u; i++) {
         double x = (double)i / 255.0;
@@ -130,13 +116,11 @@ static inline uint8_t lin16_to_srgb8(uint32_t lin) {
     return g_font.lin_to_srgb[idx];
 }
 
-/* ---- manifest ------------------------------------------------------------ */
+/* ---- manifest (zero-dependency JSON scanner) ----------------------------- */
 
 static void family_defaults(void) {
     g_font.nfam = 0;
 
-    /* Data-driven default when /etc/desk/fonts.json is absent: the desktop
-     * default is Sarasa Mono SC with the EwokOS bundled faces as fallback. */
     family_t* f = &g_font.fam[g_font.nfam++];
     snprintf(f->name, DUI_NAME_MAX, "sarasa-mono-sc");
     snprintf(f->file, DUI_FILE_MAX, "/usr/system/fonts/SarasaMonoSC-Regular.ttf");
@@ -179,84 +163,158 @@ static int32_t role_find(const char* name) {
     return -1;
 }
 
-static void copy_str(char* dst, size_t cap, const char* src) {
-    if (cap == 0)
-        return;
-    if (src == NULL) {
-        dst[0] = 0;
-        return;
+static const char* j_ws(const char* p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+static const char* j_str(const char* p, char* dst, size_t cap) {
+    p = j_ws(p);
+    if (*p != '"') return NULL;
+    p++;
+    size_t n = 0;
+    while (*p != '\0' && *p != '"') {
+        if (*p == '\\' && p[1] != '\0') p++;
+        if (dst != NULL && cap > 1u && n + 1u < cap)
+            dst[n++] = *p;
+        p++;
     }
-    strncpy(dst, src, cap - 1);
-    dst[cap - 1] = 0;
+    if (dst != NULL && cap > 0u) dst[n] = '\0';
+    return (*p == '"') ? (p + 1) : NULL;
+}
+
+static const char* j_skip_val(const char* p) {
+    p = j_ws(p);
+    if (*p == '"') return j_str(p, NULL, 0);
+    if (*p == '{' || *p == '[') {
+        char open = *p++, close = (open == '{') ? '}' : ']';
+        int depth = 1;
+        while (*p != '\0' && depth > 0) {
+            if (*p == '"') {
+                p = j_str(p, NULL, 0);
+                if (p == NULL) return NULL;
+            } else {
+                if (*p == open) depth++;
+                else if (*p == close) depth--;
+                p++;
+            }
+        }
+        return p;
+    }
+    while (*p != '\0' && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    return p;
 }
 
 static bool parse_manifest(const char* path) {
     int sz = 0;
-    char* buf = (char*)vfs_readfile(path, &sz);
+    char* buf = (char*)desk_os_readfile(path, &sz);
     if (buf == NULL || sz <= 0) {
-        if (buf != NULL)
-            free(buf);
+        free(buf);
         return false;
     }
-    buf[sz] = 0;
-    json_var_t* root = json_parse_str(buf);
-    free(buf);
-    if (root == NULL)
-        return false;
 
-    json_var_t* fams = json_find_var(root, "families");
-    if (fams != NULL) {
-        uint32_t n = json_var_array_size(fams);
-        for (uint32_t i = 0; i < n && g_font.nfam < FAM_MAX; i++) {
-            json_var_t* v = json_var_array_get_var(fams, (int32_t)i);
-            if (v == NULL)
-                continue;
-            const char* name = json_get_str(v, "name");
-            const char* file = json_get_str(v, "file");
-            if (name == NULL || file == NULL)
-                continue;
-            family_t* f = &g_font.fam[g_font.nfam++];
-            memset(f, 0, sizeof(*f));
-            copy_str(f->name, DUI_NAME_MAX, name);
-            copy_str(f->file, DUI_FILE_MAX, file);
-            json_var_t* fb = json_find_var(v, "fallback");
-            if (fb != NULL) {
-                uint32_t fn = json_var_array_size(fb);
-                for (uint32_t k = 0; k < fn && f->nfallback < FALLBACK_MAX; k++) {
-                    json_var_t* fv = json_var_array_get_var(fb, (int32_t)k);
-                    const char* fname = fv != NULL ? json_var_get_str(fv) : NULL;
-                    if (fname != NULL)
-                        copy_str(f->fallback_name[f->nfallback++], DUI_NAME_MAX, fname);
+    char def_name[DUI_NAME_MAX] = {0};
+    char role_names[DUI_FONT_ROLE_MAX][DUI_NAME_MAX];
+    memset(role_names, 0, sizeof(role_names));
+
+    const char* p = j_ws(buf);
+    if (*p != '{') {
+        free(buf);
+        return false;
+    }
+    p++;
+    while (*p != '\0') {
+        p = j_ws(p);
+        if (*p == '}') break;
+        if (*p == ',') { p++; continue; }
+        char key[32];
+        p = j_str(p, key, sizeof(key));
+        if (p == NULL) break;
+        p = j_ws(p);
+        if (*p != ':') break;
+        p = j_ws(p + 1);
+
+        if (strcmp(key, "default") == 0 && *p == '"') {
+            p = j_str(p, def_name, sizeof(def_name));
+            if (p == NULL) break;
+        } else if (strcmp(key, "roles") == 0 && *p == '{') {
+            p++;
+            while (*p != '\0') {
+                p = j_ws(p);
+                if (*p == '}') { p++; break; }
+                if (*p == ',') { p++; continue; }
+                char rk[24], rv[DUI_NAME_MAX];
+                p = j_str(p, rk, sizeof(rk));
+                if (p == NULL) break;
+                p = j_ws(p);
+                if (*p != ':') break;
+                p = j_str(p + 1, rv, sizeof(rv));
+                if (p == NULL) break;
+                int32_t ri = role_find(rk);
+                if (ri >= 0) snprintf(role_names[ri], DUI_NAME_MAX, "%s", rv);
+            }
+        } else if (strcmp(key, "families") == 0 && *p == '[') {
+            p++;
+            while (*p != '\0') {
+                p = j_ws(p);
+                if (*p == ']') { p++; break; }
+                if (*p == ',') { p++; continue; }
+                if (*p != '{') { p = j_skip_val(p); if (p == NULL) break; continue; }
+                p++;
+                family_t tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                while (*p != '\0') {
+                    p = j_ws(p);
+                    if (*p == '}') { p++; break; }
+                    if (*p == ',') { p++; continue; }
+                    char fk[24];
+                    p = j_str(p, fk, sizeof(fk));
+                    if (p == NULL) break;
+                    p = j_ws(p);
+                    if (*p != ':') break;
+                    p = j_ws(p + 1);
+                    if (strcmp(fk, "name") == 0 && *p == '"') {
+                        p = j_str(p, tmp.name, sizeof(tmp.name));
+                    } else if (strcmp(fk, "file") == 0 && *p == '"') {
+                        p = j_str(p, tmp.file, sizeof(tmp.file));
+                    } else if (strcmp(fk, "fallback") == 0 && *p == '[') {
+                        p++;
+                        while (*p != '\0') {
+                            p = j_ws(p);
+                            if (*p == ']') { p++; break; }
+                            if (*p == ',') { p++; continue; }
+                            char fb[DUI_NAME_MAX];
+                            p = j_str(p, fb, sizeof(fb));
+                            if (p == NULL) break;
+                            if (tmp.nfallback < FALLBACK_MAX && fb[0] != '\0')
+                                snprintf(tmp.fallback_name[tmp.nfallback++], DUI_NAME_MAX, "%s", fb);
+                        }
+                    } else {
+                        p = j_skip_val(p);
+                    }
+                    if (p == NULL) break;
                 }
+                if (tmp.name[0] != '\0' && tmp.file[0] != '\0' && g_font.nfam < FAM_MAX)
+                    g_font.fam[g_font.nfam++] = tmp;
             }
+        } else {
+            p = j_skip_val(p);
+            if (p == NULL) break;
         }
     }
+    free(buf);
 
-    json_var_t* roles = json_find_var(root, "roles");
-    if (roles != NULL) {
-        for (int32_t i = 0; ; i++) {
-            json_node_t* node = json_var_get(roles, i);
-            if (node == NULL)
-                break;
-            int32_t ri = role_find(node->name != NULL ? node->name : "");
-            const char* fam_name = node->var != NULL ? json_var_get_str(node->var) : NULL;
-            int32_t fi = family_find(fam_name);
-            if (ri >= 0 && fi >= 0)
-                g_font.role_family[ri] = fi;
-        }
+    if (g_font.nfam == 0)
+        return false;
+
+    int32_t def_fi = (def_name[0] != '\0') ? family_find(def_name) : -1;
+    if (def_fi < 0) def_fi = 0;
+    for (int i = 0; i < DUI_FONT_ROLE_MAX; i++) {
+        int32_t fi = (role_names[i][0] != '\0') ? family_find(role_names[i]) : -1;
+        g_font.role_family[i] = (fi >= 0) ? fi : def_fi;
     }
-    const char* def = json_get_str(root, "default");
-    if (def != NULL) {
-        int32_t fi = family_find(def);
-        if (fi >= 0) {
-            for (int i = 0; i < DUI_FONT_ROLE_MAX; i++) {
-                if (g_font.role_family[i] == 0)
-                    g_font.role_family[i] = fi;
-            }
-        }
-    }
-    json_var_unref(root);
-    return g_font.nfam > 0;
+    return true;
 }
 
 static void resolve_fallbacks(void) {
@@ -304,61 +362,21 @@ static inline uint32_t glyph_hash(uint64_t key) {
 static bool family_ensure(family_t* f) {
     if (f == NULL)
         return false;
-    if (f->state == 1 && f->ft != NULL)
+    if (f->state == 1 && f->face != NULL)
         return true;
     if (f->state == -1)
         return false;
-    if (!g_font.fontd_ok) {
+    if (!g_font.backend_ok) {
         f->state = -1;
         return false;
     }
-    if (font_load(f->name, f->file) < 0) {
-        f->state = -1;
-        return false;
-    }
-    f->ft = font_new(f->name, false);
-    if (f->ft == NULL) {
+    f->face = dui_font_be_open(f->name, f->file);
+    if (f->face == NULL) {
         f->state = -1;
         return false;
     }
     f->state = 1;
     return true;
-}
-
-/* Copy a FreeType bitmap (8-bit gray or 1-bit mono, positive or negative pitch)
- * into a tight w * h alpha buffer. */
-static uint8_t* copy_ft_bitmap(const FT_Bitmap* bmp) {
-    if (bmp == NULL || bmp->buffer == NULL || bmp->width == 0 || bmp->rows == 0)
-        return NULL;
-    uint32_t w = (uint32_t)bmp->width;
-    uint32_t h = (uint32_t)bmp->rows;
-    if (w > 512u || h > 512u)
-        return NULL;
-    uint8_t* out = (uint8_t*)malloc((size_t)w * (size_t)h);
-    if (out == NULL)
-        return NULL;
-    int32_t pitch = bmp->pitch;
-    uint32_t abs_pitch = (uint32_t)(pitch < 0 ? -pitch : pitch);
-    const uint8_t* src = bmp->buffer;
-    if (pitch < 0)
-        src += (size_t)(h - 1u) * abs_pitch;
-
-    if (bmp->pixel_mode == FT_PIXEL_MODE_MONO) {
-        for (uint32_t y = 0; y < h; y++) {
-            uint8_t* dst = out + (size_t)y * w;
-            for (uint32_t x = 0; x < w; x++) {
-                uint8_t byte = src[x >> 3];
-                dst[x] = (byte & (0x80u >> (x & 7u))) ? 255u : 0u;
-            }
-            src += pitch;
-        }
-    } else {
-        for (uint32_t y = 0; y < h; y++) {
-            memcpy(out + (size_t)y * w, src, w);
-            src += pitch;
-        }
-    }
-    return out;
 }
 
 static const glyph_entry_t* glyph_get(int32_t fi, int32_t px, uint32_t cp) {
@@ -382,9 +400,8 @@ static const glyph_entry_t* glyph_get(int32_t fi, int32_t px, uint32_t cp) {
     if (g_font.glyph_count >= GLYPH_MAX_COUNT)
         glyph_cache_clear();
 
-    FT_GlyphSlotRec scratch;
-    memset(&scratch, 0, sizeof(scratch));
-    int rc = font_get_glyph_info(fam->ft, (uint32_t)px, cp, &scratch);
+    dui_font_glyph_raw_t raw;
+    bool ok = dui_font_be_rasterize(fam->face, (uint32_t)px, cp, &raw);
 
     uint32_t slot = glyph_hash(key);
     while (g_font.glyphs[slot].key != 0)
@@ -393,37 +410,21 @@ static const glyph_entry_t* glyph_get(int32_t fi, int32_t px, uint32_t cp) {
     glyph_entry_t* e = &g_font.glyphs[slot];
     memset(e, 0, sizeof(*e));
     e->key = key;
-    if (rc == 0) {
-        e->w = (int16_t)scratch.bitmap.width;
-        e->h = (int16_t)scratch.bitmap.rows;
-        e->left = (int16_t)scratch.bitmap_left;
-        e->top = (int16_t)scratch.bitmap_top;
-        e->advance_64 = (int32_t)scratch.metrics.horiAdvance;
-        if (e->advance_64 <= 0)
-            e->advance_64 = (px * 64) / 2;
-        face_info_t* fi_info = (face_info_t*)scratch.other;
-        if (fi_info != NULL) {
-            e->ascender_64 = (int32_t)fi_info->ascender;
-            e->height_64 = (int32_t)fi_info->height;
-        }
-        if (e->ascender_64 <= 0)
-            e->ascender_64 = px * 64;
-        if (e->height_64 <= 0)
-            e->height_64 = (px * 4 / 3) * 64;
-        if (scratch.bitmap.width > 0 && scratch.bitmap.rows > 0 &&
-                scratch.bitmap.buffer != NULL) {
-            e->buf = copy_ft_bitmap(&scratch.bitmap);
-            e->has_ink = e->buf != NULL ? 1u : 0u;
-        }
+    if (ok) {
+        e->w = raw.w;
+        e->h = raw.h;
+        e->left = raw.left;
+        e->top = raw.top;
+        e->advance_64 = raw.advance_64 > 0 ? raw.advance_64 : ((px * 64) / 2);
+        e->ascender_64 = raw.ascender_64 > 0 ? raw.ascender_64 : (px * 64);
+        e->height_64 = raw.height_64 > 0 ? raw.height_64 : ((px * 4 / 3) * 64);
+        e->buf = raw.bitmap;
+        e->has_ink = (raw.bitmap != NULL && raw.w > 0 && raw.h > 0) ? 1u : 0u;
     } else {
         e->advance_64 = (px * 64) / 2;
         e->ascender_64 = px * 64;
         e->height_64 = (px * 4 / 3) * 64;
     }
-    if (scratch.bitmap.buffer != NULL)
-        free(scratch.bitmap.buffer);
-    if (scratch.other != NULL)
-        free(scratch.other);
 
     g_font.glyph_count++;
     return e;
@@ -460,7 +461,7 @@ static const glyph_entry_t* glyph_pick(int32_t primary, int32_t px, uint32_t cp,
 
 bool dui_font_init_config(const char* path) {
     if (g_font.configured)
-        return g_font.fontd_ok;
+        return g_font.backend_ok;
     memset(&g_font, 0, sizeof(g_font));
     luts_init();
     family_defaults();
@@ -485,9 +486,9 @@ bool dui_font_init_config(const char* path) {
     resolve_fallbacks();
     for (int32_t i = 0; i < g_font.nfam; i++)
         g_font.handle[i].index = i;
-    g_font.fontd_ok = font_init() == 0;
+    g_font.backend_ok = dui_font_be_init();
     g_font.configured = true;
-    return g_font.fontd_ok;
+    return g_font.backend_ok;
 }
 
 bool dui_font_init(void) {
@@ -498,17 +499,18 @@ void dui_font_shutdown(void) {
     glyph_cache_clear();
     for (int32_t i = 0; i < g_font.nfam; i++) {
         family_t* f = &g_font.fam[i];
-        if (f->ft != NULL) {
-            font_free(f->ft);
-            f->ft = NULL;
+        if (f->face != NULL) {
+            dui_font_be_close(f->face);
+            f->face = NULL;
         }
     }
+    dui_font_be_shutdown();
     g_font.configured = false;
-    g_font.fontd_ok = false;
+    g_font.backend_ok = false;
 }
 
 bool dui_font_ready(void) {
-    return g_font.configured && g_font.fontd_ok;
+    return g_font.configured && g_font.backend_ok;
 }
 
 /* ---- UTF-8 --------------------------------------------------------------- */
@@ -586,9 +588,8 @@ static int32_t family_line_height(int32_t fi, int32_t px) {
     if (g != NULL && g->height_64 > 0)
         return (g->height_64 + 32) >> 6;
     if (fi >= 0 && fi < g_font.nfam && family_ensure(&g_font.fam[fi])) {
-        int h = font_get_height(g_font.fam[fi].ft, (uint32_t)px);
-        if (h > 0)
-            return (int32_t)h;
+        int32_t h = dui_font_be_line_height(g_font.fam[fi].face, (uint32_t)px);
+        if (h > 0) return h;
     }
     return px;
 }
@@ -674,9 +675,6 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
             if (!bold) {
                 cov = srow[i];
             } else {
-                /* Balanced screen-blended 3-tap stem widening: gives a smooth
-                 * macOS Semibold weight without hard-clamped 1px horizontal
-                 * step smears. */
                 uint32_t c0 = i < bw ? srow[i] : 0u;
                 uint32_t cl = i > 0 ? srow[i - 1] : 0u;
                 uint32_t cr_s = (i + 1 < bw) ? srow[i + 1] : 0u;
@@ -691,8 +689,6 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
             uint32_t dst = drow[dx + i];
             uint32_t da = dst >> 24;
 
-            /* Fast path for opaque destination (99% of UI text on flat cards):
-             * cache unpacked linear RGB & polarity LUT across repeated bg pixels. */
             if (da == 255u) {
                 if (!have_prev_opaque || dst != prev_dst) {
                     uint32_t dr = (dst >> 16) & 0xFFu;
@@ -734,8 +730,6 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
                 continue;
             }
 
-            /* Apply polarity-matched stem curve so both dark-on-light and
-             * light-on-dark glyphs keep even visual weight and smooth edges. */
             if (da == 0u) {
                 uint32_t eff = fg_luma >= 128u ? g_font.cov_light[cov] : g_font.cov_dark[cov];
                 uint32_t a;
@@ -770,8 +764,6 @@ static void glyph_blit_crisp(gfx_t* g, int32_t dx, int32_t dy,
             }
 
             uint32_t inv = 255u - a;
-            /* Straight-alpha Porter-Duff over translucent surface (menus,
-             * Dock, transparent menubar) in linear light. */
             uint32_t dw_t = da * inv + 128u;
             uint32_t dw = (dw_t + (dw_t >> 8)) >> 8;
             uint32_t out_a = a + dw;

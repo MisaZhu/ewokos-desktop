@@ -254,7 +254,8 @@ typedef struct {
 DESK_STATIC_ASSERT(sizeof(desk_req_set_display_config_t) == 16, desk_req_set_display_config_size);
 
 /* 0x0005 SET_DISPLAY_MODE (v1.1): switch display framebuffer resolution at
- * runtime. Broadcasts DESK_EVT_DISPLAY_CHANGED (DESK_DISPLAY_CHG_MODE). */
+ * runtime. width/height are logical (post-rotation), as in GET_DISPLAY.
+ * Broadcasts DESK_EVT_DISPLAY_CHANGED (DESK_DISPLAY_CHG_MODE). */
 typedef struct {
     uint32_t display_index;
     uint32_t width;

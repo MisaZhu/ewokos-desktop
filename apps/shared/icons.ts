@@ -404,6 +404,34 @@ export const APP_ICONS: Record<string, string> = {
       `</g>`,
   }),
 
+  // 10. System Monitor Widget — Precision sapphire/cyan telemetry gauge tile
+  sysmon: tile({
+    darkTile: true,
+    defs:
+      vgrad("bg", "#1D4ED8", "#1E3A8A", "#0F172A") +
+      vgrad("dial", "#0B1220", "#0F172A", "#070B14") +
+      `<linearGradient id="arcCpu" x1="0" y1="0" x2="1" y2="1">` +
+      `<stop offset="0" stop-color="#38BDF8"/>` +
+      `<stop offset="1" stop-color="#818CF8"/>` +
+      `</linearGradient>` +
+      `<linearGradient id="arcMem" x1="0" y1="1" x2="1" y2="0">` +
+      `<stop offset="0" stop-color="#34D399"/>` +
+      `<stop offset="1" stop-color="#10B981"/>` +
+      `</linearGradient>`,
+    body:
+      `<g filter="url(#fg)">` +
+      `<rect x="18" y="18" width="92" height="92" rx="22" fill="url(#dial)"/>` +
+      `<rect x="18.75" y="18.75" width="90.5" height="90.5" rx="21.25" fill="none" stroke="#93C5FD" stroke-opacity="0.34" stroke-width="1.5"/>` +
+      `<circle cx="64" cy="64" r="30" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="6.5"/>` +
+      `<path d="M 42.8 85.2 A 30 30 0 1 1 88.6 46.8" fill="none" stroke="url(#arcCpu)" stroke-width="6.5" stroke-linecap="round"/>` +
+      `<circle cx="64" cy="64" r="19" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="5"/>` +
+      `<path d="M 50.6 77.4 A 19 19 0 1 1 78.2 51.4" fill="none" stroke="url(#arcMem)" stroke-width="5" stroke-linecap="round"/>` +
+      `<circle cx="88.6" cy="46.8" r="4.8" fill="#38BDF8" fill-opacity="0.4"/>` +
+      `<circle cx="88.6" cy="46.8" r="2.4" fill="#FFFFFF"/>` +
+      `<circle cx="64" cy="64" r="4.2" fill="#E2E8F0"/>` +
+      `</g>`,
+  }),
+
   // 9. Task Manager — Authentic macOS Activity Monitor emerald-glass bezel + glowing OLED ECG scope
   taskmgr: tile({
     darkTile: true,
@@ -516,6 +544,7 @@ function normalizeIconKey(raw: string): string {
     const tail = s.slice(dot + 1);
     if (tail in APP_ICONS) return tail;
   }
+  if (s.includes("sysmon") || s.includes("monitor") || s.includes("监控")) return "sysmon";
   if (s.includes("taskmgr") || s.includes("activity") || s.includes("task manager")) return "taskmgr";
   if (s.includes("studio3d") || s.includes("studio 3d")) return "studio3d";
   if (s.includes("settings")) return "settings";

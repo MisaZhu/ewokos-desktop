@@ -1,0 +1,32 @@
+{
+  "name": "@ewok/sysmon-service",
+  "version": "1.0.0",
+  "description": "Live EwokOS kernel & board telemetry sampler with ring-buffer history",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.SysMon",
+      "type": "service",
+      "name": "System Monitor Service",
+      "entry": "SysMonService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Polls ewok.sys.hardware for real-time CPU, per-core load, memory, thermal, clock, and compositor FPS telemetry",
+      "capabilities": {
+        "host": [
+          "ewok.sys.hardware"
+        ]
+      },
+      "actions": [
+        {
+          "key": "refresh",
+          "description": "Poll ewok.sys.hardware immediately"
+        },
+        {
+          "key": "getState",
+          "description": "Return latest snapshot and history ring buffers"
+        }
+      ]
+    }
+  ]
+}

@@ -31,7 +31,7 @@ pub use crate::{
         DEFAULT_CLEAR_ARGB, DrawCmd, FontRole, PaintedFrame, TRANSPARENT_CLEAR_ARGB, paint_root,
         paint_tree,
     },
-    raster::{DecodedImage, ImageTable, SourceImageCache},
+    raster::{DecodedImage, ImageTable, SourceImageCache, decode_file_argb},
     text::{EwokTextEngine, EwokTextLayout},
     tree::{FocusedInputState, TreeSink, ViewNode, ViewTree},
     windows::{Role, Surface, Surfaces},

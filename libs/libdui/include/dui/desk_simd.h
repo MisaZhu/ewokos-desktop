@@ -62,6 +62,31 @@ static inline void desk_simd_memcpy(void* restrict dst, const void* restrict src
     uint8_t* d = (uint8_t*)dst;
     const uint8_t* s = (const uint8_t*)src;
 #if DESK_HAS_NEON
+#if defined(__aarch64__)
+    if (bytes >= 256u) {
+        while (((uintptr_t)d & 15u) != 0u) {
+            *d++ = *s++;
+            bytes--;
+        }
+        size_t n64 = bytes >> 6;
+        if (n64) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "prfm pldl1strm, [%0, #256]\n\t"
+                "ldp q0, q1, [%0], #32\n\t"
+                "ldp q2, q3, [%0], #32\n\t"
+                "stnp q0, q1, [%1]\n\t"
+                "stnp q2, q3, [%1, #32]\n\t"
+                "add %1, %1, #64\n\t"
+                "subs %2, %2, #1\n\t"
+                "b.ne 1b\n\t"
+                : "+r"(s), "+r"(d), "+r"(n64)
+                :
+                : "v0", "v1", "v2", "v3", "cc", "memory");
+            bytes &= 63u;
+        }
+    }
+#endif
     while (bytes >= 64u) {
         uint8x16_t v0 = vld1q_u8(s);
         uint8x16_t v1 = vld1q_u8(s + 16);
@@ -209,23 +234,92 @@ static inline void desk_simd_blend_const(uint32_t* dst, uint32_t color, size_t c
     }
 }
 
-/* Blends straight-alpha ARGB `src` over opaque (`da == 255`) `dst` at 8 px/iter.
- * Used by `deskd` compositor scanlines (the framebuffer is always opaque). */
+#if DESK_HAS_NEON
+static inline void desk_neon_store64_nt(uint32_t* dst,
+        uint32x4_t v0, uint32x4_t v1, uint32x4_t v2, uint32x4_t v3) {
+#if defined(__aarch64__)
+    __asm__ __volatile__(
+        "stnp %q1, %q2, [%0]\n\t"
+        "stnp %q3, %q4, [%0, #32]\n\t"
+        :
+        : "r"(dst), "w"(v0), "w"(v1), "w"(v2), "w"(v3)
+        : "memory");
+#else
+    vst1q_u32(dst,       v0);
+    vst1q_u32(dst + 4u,  v1);
+    vst1q_u32(dst + 8u,  v2);
+    vst1q_u32(dst + 12u, v3);
+#endif
+}
+#endif
+
+/* Blends straight-alpha ARGB `src` over opaque (`da == 255`) `dst`.
+ * Uses a 16-pixel NEON vld1q_u32 opaque/transparent fast-path before falling
+ * back to 8-pixel vld4_u8 / vst4_u8 de-interleaving — on in-order ARM cores
+ * (Cortex-A53) this eliminates ~8 cycles/chunk of de-interleave overhead on
+ * opaque window interiors and transparent gaps, running at full memcpy speed. */
 static inline void desk_simd_blend_over_opaque(uint32_t* restrict dst,
                                                const uint32_t* restrict src,
                                                size_t count) {
     size_t i = 0;
 #if DESK_HAS_NEON
-    if (count >= 8u) {
-        uint8x8_t vff = vdup_n_u8(255u);
-        for (; i + 8u <= count; i += 8u) {
-            uint8x8x4_t s = vld4_u8((const uint8_t*)(src + i));
-            uint8_t max_a = vmaxv_u8(s.val[3]);
-            if (max_a == 0u) continue;
-            if (vminv_u8(s.val[3]) == 255u) {
-                vst4_u8((uint8_t*)(dst + i), s);
+    if (count >= 16u) {
+        const uint8x8_t vff = vdup_n_u8(255u);
+        for (; i + 16u <= count; i += 16u) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("prfm pldl1strm, [%0, #256]" :: "r"(src + i));
+#endif
+            uint32x4_t s0 = vld1q_u32(src + i);
+            uint32x4_t s1 = vld1q_u32(src + i + 4u);
+            uint32x4_t s2 = vld1q_u32(src + i + 8u);
+            uint32x4_t s3 = vld1q_u32(src + i + 12u);
+            uint32x4_t aand = vandq_u32(vandq_u32(s0, s1), vandq_u32(s2, s3));
+            if (vminvq_u32(aand) >= 0xFF000000u) {
+                desk_neon_store64_nt(dst + i, s0, s1, s2, s3);
                 continue;
             }
+            uint32x4_t aor = vorrq_u32(vorrq_u32(s0, s1), vorrq_u32(s2, s3));
+            if (vmaxvq_u32(aor) < 0x01000000u) {
+                continue;
+            }
+            for (size_t half = 0u; half < 16u; half += 8u) {
+                uint32x4_t h0 = (half == 0u) ? s0 : s2;
+                uint32x4_t h1 = (half == 0u) ? s1 : s3;
+                if (vminvq_u32(vandq_u32(h0, h1)) >= 0xFF000000u) {
+                    vst1q_u32(dst + i + half,      h0);
+                    vst1q_u32(dst + i + half + 4u, h1);
+                    continue;
+                }
+                if (vmaxvq_u32(vorrq_u32(h0, h1)) < 0x01000000u) {
+                    continue;
+                }
+                uint8x8x4_t s = vld4_u8((const uint8_t*)(src + i + half));
+                uint8x8x4_t d = vld4_u8((const uint8_t*)(dst + i + half));
+                uint8x8_t sa  = s.val[3];
+                uint8x8_t inv = vsub_u8(vff, sa);
+                uint8x8x4_t out;
+                out.val[0] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[0], sa), d.val[0], inv));
+                out.val[1] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[1], sa), d.val[1], inv));
+                out.val[2] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[2], sa), d.val[2], inv));
+                out.val[3] = vff;
+                vst4_u8((uint8_t*)(dst + i + half), out);
+            }
+        }
+    }
+    if (i + 8u <= count) {
+        const uint8x8_t vff = vdup_n_u8(255u);
+        for (; i + 8u <= count; i += 8u) {
+            uint32x4_t h0 = vld1q_u32(src + i);
+            uint32x4_t h1 = vld1q_u32(src + i + 4u);
+            if (vminvq_u32(vandq_u32(h0, h1)) >= 0xFF000000u) {
+                vst1q_u32(dst + i,      h0);
+                vst1q_u32(dst + i + 4u, h1);
+                continue;
+            }
+            if (vmaxvq_u32(vorrq_u32(h0, h1)) < 0x01000000u) {
+                continue;
+            }
+            uint8x8x4_t s = vld4_u8((const uint8_t*)(src + i));
             uint8x8x4_t d = vld4_u8((const uint8_t*)(dst + i));
             uint8x8_t sa  = s.val[3];
             uint8x8_t inv = vsub_u8(vff, sa);
@@ -251,6 +345,119 @@ static inline void desk_simd_blend_over_opaque(uint32_t* restrict dst,
         uint32_t r = desk_div255_u32(((sp >> 16) & 0xFFu) * sa + ((dp >> 16) & 0xFFu) * inv);
         uint32_t g = desk_div255_u32(((sp >> 8) & 0xFFu) * sa + ((dp >> 8) & 0xFFu) * inv);
         uint32_t b = desk_div255_u32((sp & 0xFFu) * sa + (dp & 0xFFu) * inv);
+        dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+}
+
+/* Blends straight-alpha ARGB `src` over a constant opaque color `bg_col`
+ * (`0xFFRRGGBB`) and writes directly into `dst` (ZERO reads from `dst`).
+ * Fuses decorated-window body backing fill + ARGB surface blit into a single
+ * write-only pass, running at full memcpy speed on opaque UI regions. */
+static inline void desk_simd_blend_over_color(uint32_t* restrict dst,
+                                              const uint32_t* restrict src,
+                                              size_t count,
+                                              uint32_t bg_col) {
+    bg_col |= 0xFF000000u;
+    uint32_t br = (bg_col >> 16) & 0xFFu;
+    uint32_t bg = (bg_col >> 8)  & 0xFFu;
+    uint32_t bb = bg_col & 0xFFu;
+    size_t i = 0;
+#if DESK_HAS_NEON
+    if (count >= 16u) {
+        const uint32x4_t vbg32 = vdupq_n_u32(bg_col);
+        const uint8x8_t vff = vdup_n_u8(255u);
+        const uint8x8_t vbr = vdup_n_u8((uint8_t)br);
+        const uint8x8_t vbg = vdup_n_u8((uint8_t)bg);
+        const uint8x8_t vbb = vdup_n_u8((uint8_t)bb);
+        for (; i + 16u <= count; i += 16u) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("prfm pldl1strm, [%0, #256]" :: "r"(src + i));
+#endif
+            uint32x4_t s0 = vld1q_u32(src + i);
+            uint32x4_t s1 = vld1q_u32(src + i + 4u);
+            uint32x4_t s2 = vld1q_u32(src + i + 8u);
+            uint32x4_t s3 = vld1q_u32(src + i + 12u);
+            uint32x4_t aand = vandq_u32(vandq_u32(s0, s1), vandq_u32(s2, s3));
+            if (vminvq_u32(aand) >= 0xFF000000u) {
+                desk_neon_store64_nt(dst + i, s0, s1, s2, s3);
+                continue;
+            }
+            uint32x4_t aor = vorrq_u32(vorrq_u32(s0, s1), vorrq_u32(s2, s3));
+            if (vmaxvq_u32(aor) < 0x01000000u) {
+                desk_neon_store64_nt(dst + i, vbg32, vbg32, vbg32, vbg32);
+                continue;
+            }
+            for (size_t half = 0u; half < 16u; half += 8u) {
+                uint32x4_t h0 = (half == 0u) ? s0 : s2;
+                uint32x4_t h1 = (half == 0u) ? s1 : s3;
+                if (vminvq_u32(vandq_u32(h0, h1)) >= 0xFF000000u) {
+                    vst1q_u32(dst + i + half,      h0);
+                    vst1q_u32(dst + i + half + 4u, h1);
+                    continue;
+                }
+                if (vmaxvq_u32(vorrq_u32(h0, h1)) < 0x01000000u) {
+                    vst1q_u32(dst + i + half,      vbg32);
+                    vst1q_u32(dst + i + half + 4u, vbg32);
+                    continue;
+                }
+                uint8x8x4_t s = vld4_u8((const uint8_t*)(src + i + half));
+                uint8x8_t sa  = s.val[3];
+                uint8x8_t inv = vsub_u8(vff, sa);
+                uint8x8x4_t out;
+                out.val[0] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[0], sa), vbb, inv));
+                out.val[1] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[1], sa), vbg, inv));
+                out.val[2] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[2], sa), vbr, inv));
+                out.val[3] = vff;
+                vst4_u8((uint8_t*)(dst + i + half), out);
+            }
+        }
+    }
+    if (i + 8u <= count) {
+        const uint32x4_t vbg32 = vdupq_n_u32(bg_col);
+        const uint8x8_t vff = vdup_n_u8(255u);
+        const uint8x8_t vbr = vdup_n_u8((uint8_t)br);
+        const uint8x8_t vbg = vdup_n_u8((uint8_t)bg);
+        const uint8x8_t vbb = vdup_n_u8((uint8_t)bb);
+        for (; i + 8u <= count; i += 8u) {
+            uint32x4_t h0 = vld1q_u32(src + i);
+            uint32x4_t h1 = vld1q_u32(src + i + 4u);
+            if (vminvq_u32(vandq_u32(h0, h1)) >= 0xFF000000u) {
+                vst1q_u32(dst + i,      h0);
+                vst1q_u32(dst + i + 4u, h1);
+                continue;
+            }
+            if (vmaxvq_u32(vorrq_u32(h0, h1)) < 0x01000000u) {
+                vst1q_u32(dst + i,      vbg32);
+                vst1q_u32(dst + i + 4u, vbg32);
+                continue;
+            }
+            uint8x8x4_t s = vld4_u8((const uint8_t*)(src + i));
+            uint8x8_t sa  = s.val[3];
+            uint8x8_t inv = vsub_u8(vff, sa);
+            uint8x8x4_t out;
+            out.val[0] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[0], sa), vbb, inv));
+            out.val[1] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[1], sa), vbg, inv));
+            out.val[2] = desk_neon_div255_u16(vmlal_u8(vmull_u8(s.val[2], sa), vbr, inv));
+            out.val[3] = vff;
+            vst4_u8((uint8_t*)(dst + i), out);
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        uint32_t sp = src[i];
+        uint32_t sa = sp >> 24;
+        if (sa == 0u) {
+            dst[i] = bg_col;
+            continue;
+        }
+        if (sa == 255u) {
+            dst[i] = sp;
+            continue;
+        }
+        uint32_t inv = 255u - sa;
+        uint32_t r = desk_div255_u32(((sp >> 16) & 0xFFu) * sa + br * inv);
+        uint32_t g = desk_div255_u32(((sp >> 8) & 0xFFu) * sa + bg * inv);
+        uint32_t b = desk_div255_u32((sp & 0xFFu) * sa + bb * inv);
         dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
     }
 }
@@ -328,18 +535,30 @@ static inline void desk_simd_blend_mask_opaque(uint32_t* restrict dst,
     if (count >= 8u) {
         uint8x8_t vff = vdup_n_u8(255u);
         if ((rgb & 0x00FFFFFFu) == 0u) {
-            /* Fast black-shadow specialization: `dst * (255 - a) / 255`. */
+            /* Fast black-shadow specialization: `dst * (255 - a) / 255` without
+             * slow vld4/vst4 lane de-interleaving on Cortex-A53. */
+            static const uint8_t k_dup_lo[16] = { 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3 };
+            static const uint8_t k_dup_hi[16] = { 4,4,4,4, 5,5,5,5, 6,6,6,6, 7,7,7,7 };
+            const uint8x16_t vidx_lo = vld1q_u8(k_dup_lo);
+            const uint8x16_t vidx_hi = vld1q_u8(k_dup_hi);
+            const uint32x4_t vamask = vdupq_n_u32(0xFF000000u);
             for (; i + 8u <= count; i += 8u) {
                 uint8x8_t ma = vld1_u8(mask + i);
                 if (vmaxv_u8(ma) == 0u) continue;
                 uint8x8_t inv = vsub_u8(vff, ma);
-                uint8x8x4_t d = vld4_u8((const uint8_t*)(dst + i));
-                uint8x8x4_t out;
-                out.val[0] = desk_neon_div255_u16(vmull_u8(d.val[0], inv));
-                out.val[1] = desk_neon_div255_u16(vmull_u8(d.val[1], inv));
-                out.val[2] = desk_neon_div255_u16(vmull_u8(d.val[2], inv));
-                out.val[3] = vff;
-                vst4_u8((uint8_t*)(dst + i), out);
+                uint8x16_t vinv_src = vcombine_u8(inv, inv);
+                uint8x16_t vinv0 = vqtbl1q_u8(vinv_src, vidx_lo);
+                uint8x16_t vinv1 = vqtbl1q_u8(vinv_src, vidx_hi);
+                uint8x16_t d0 = vld1q_u8((const uint8_t*)(dst + i));
+                uint8x16_t d1 = vld1q_u8((const uint8_t*)(dst + i + 4u));
+                uint32x4_t r0 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                        desk_neon_div255_u16(vmull_u8(vget_low_u8(d0),  vget_low_u8(vinv0))),
+                        desk_neon_div255_u16(vmull_u8(vget_high_u8(d0), vget_high_u8(vinv0))))), vamask);
+                uint32x4_t r1 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                        desk_neon_div255_u16(vmull_u8(vget_low_u8(d1),  vget_low_u8(vinv1))),
+                        desk_neon_div255_u16(vmull_u8(vget_high_u8(d1), vget_high_u8(vinv1))))), vamask);
+                vst1q_u32(dst + i,      r0);
+                vst1q_u32(dst + i + 4u, r1);
             }
         } else {
             uint8x8_t vsr = vdup_n_u8((uint8_t)sr);
@@ -373,7 +592,8 @@ static inline void desk_simd_blend_mask_opaque(uint32_t* restrict dst,
 }
 
 /* Blends a single constant alpha value with RGB over an opaque row (used by
- * horizontal/vertical stretched middle bands of a 9-slice shadow). */
+ * horizontal/vertical stretched middle bands of a 9-slice shadow).
+ * Fast black-shadow specialization avoids vld4/vst4 de-interleaving completely. */
 static inline void desk_simd_blend_const_opaque(uint32_t* dst,
                                                 uint32_t rgb,
                                                 uint8_t alpha,
@@ -383,8 +603,191 @@ static inline void desk_simd_blend_const_opaque(uint32_t* dst,
         desk_simd_fill32(dst, 0xFF000000u | (rgb & 0x00FFFFFFu), count);
         return;
     }
+#if DESK_HAS_NEON
+    if ((rgb & 0x00FFFFFFu) == 0u && count >= 4u) {
+        const uint8x8_t vinv = vdup_n_u8((uint8_t)(255u - alpha));
+        const uint32x4_t vamask = vdupq_n_u32(0xFF000000u);
+        size_t i = 0;
+        for (; i + 8u <= count; i += 8u) {
+            uint8x16_t d0 = vld1q_u8((const uint8_t*)(dst + i));
+            uint8x16_t d1 = vld1q_u8((const uint8_t*)(dst + i + 4u));
+            uint8x8_t p0_lo = desk_neon_div255_u16(vmull_u8(vget_low_u8(d0),  vinv));
+            uint8x8_t p0_hi = desk_neon_div255_u16(vmull_u8(vget_high_u8(d0), vinv));
+            uint8x8_t p1_lo = desk_neon_div255_u16(vmull_u8(vget_low_u8(d1),  vinv));
+            uint8x8_t p1_hi = desk_neon_div255_u16(vmull_u8(vget_high_u8(d1), vinv));
+            uint32x4_t r0 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(p0_lo, p0_hi)), vamask);
+            uint32x4_t r1 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(p1_lo, p1_hi)), vamask);
+            vst1q_u32(dst + i,      r0);
+            vst1q_u32(dst + i + 4u, r1);
+        }
+        for (; i + 4u <= count; i += 4u) {
+            uint8x16_t d0 = vld1q_u8((const uint8_t*)(dst + i));
+            uint8x8_t p0_lo = desk_neon_div255_u16(vmull_u8(vget_low_u8(d0),  vinv));
+            uint8x8_t p0_hi = desk_neon_div255_u16(vmull_u8(vget_high_u8(d0), vinv));
+            uint32x4_t r0 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(p0_lo, p0_hi)), vamask);
+            vst1q_u32(dst + i, r0);
+        }
+        uint32_t inv = 255u - (uint32_t)alpha;
+        for (; i < count; i++) {
+            uint32_t d = dst[i];
+            uint32_t r = desk_div255_u32(((d >> 16) & 0xFFu) * inv);
+            uint32_t g = desk_div255_u32(((d >> 8) & 0xFFu) * inv);
+            uint32_t b = desk_div255_u32((d & 0xFFu) * inv);
+            dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+        return;
+    }
+#endif
     uint32_t argb = ((uint32_t)alpha << 24) | (rgb & 0x00FFFFFFu);
     desk_simd_blend_const(dst, argb, count);
+}
+
+/* Fused single-pass shadow blend reading from `bg` and writing straight to
+ * `dst` (ZERO reads from `dst`), eliminating the separate background copy +
+ * read-modify-write shadow pass during interactive window dragging. */
+static inline void desk_simd_blend_mask_from_bg(uint32_t* restrict dst,
+                                                const uint32_t* restrict bg,
+                                                const uint8_t* restrict mask,
+                                                uint32_t rgb,
+                                                size_t count) {
+    uint32_t sr = (rgb >> 16) & 0xFFu;
+    uint32_t sg = (rgb >> 8) & 0xFFu;
+    uint32_t sb = rgb & 0xFFu;
+    size_t i = 0;
+
+#if DESK_HAS_NEON
+    if (count >= 8u) {
+        const uint8x8_t vff = vdup_n_u8(255u);
+        if ((rgb & 0x00FFFFFFu) == 0u) {
+            static const uint8_t k_dup_lo[16] = { 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3 };
+            static const uint8_t k_dup_hi[16] = { 4,4,4,4, 5,5,5,5, 6,6,6,6, 7,7,7,7 };
+            const uint8x16_t vidx_lo = vld1q_u8(k_dup_lo);
+            const uint8x16_t vidx_hi = vld1q_u8(k_dup_hi);
+            const uint32x4_t vamask = vdupq_n_u32(0xFF000000u);
+            for (; i + 8u <= count; i += 8u) {
+                uint8x8_t ma = vld1_u8(mask + i);
+                if (vmaxv_u8(ma) == 0u) {
+                    vst1q_u32(dst + i,      vld1q_u32(bg + i));
+                    vst1q_u32(dst + i + 4u, vld1q_u32(bg + i + 4u));
+                    continue;
+                }
+                uint8x8_t inv = vsub_u8(vff, ma);
+                uint8x16_t vinv_src = vcombine_u8(inv, inv);
+                uint8x16_t vinv0 = vqtbl1q_u8(vinv_src, vidx_lo);
+                uint8x16_t vinv1 = vqtbl1q_u8(vinv_src, vidx_hi);
+                uint8x16_t d0 = vld1q_u8((const uint8_t*)(bg + i));
+                uint8x16_t d1 = vld1q_u8((const uint8_t*)(bg + i + 4u));
+                uint32x4_t r0 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                        desk_neon_div255_u16(vmull_u8(vget_low_u8(d0),  vget_low_u8(vinv0))),
+                        desk_neon_div255_u16(vmull_u8(vget_high_u8(d0), vget_high_u8(vinv0))))), vamask);
+                uint32x4_t r1 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                        desk_neon_div255_u16(vmull_u8(vget_low_u8(d1),  vget_low_u8(vinv1))),
+                        desk_neon_div255_u16(vmull_u8(vget_high_u8(d1), vget_high_u8(vinv1))))), vamask);
+                vst1q_u32(dst + i,      r0);
+                vst1q_u32(dst + i + 4u, r1);
+            }
+        } else {
+            uint8x8_t vsr = vdup_n_u8((uint8_t)sr);
+            uint8x8_t vsg = vdup_n_u8((uint8_t)sg);
+            uint8x8_t vsb = vdup_n_u8((uint8_t)sb);
+            for (; i + 8u <= count; i += 8u) {
+                uint8x8_t ma = vld1_u8(mask + i);
+                if (vmaxv_u8(ma) == 0u) {
+                    vst1q_u32(dst + i,      vld1q_u32(bg + i));
+                    vst1q_u32(dst + i + 4u, vld1q_u32(bg + i + 4u));
+                    continue;
+                }
+                uint8x8_t inv = vsub_u8(vff, ma);
+                uint8x8x4_t d = vld4_u8((const uint8_t*)(bg + i));
+                uint8x8x4_t out;
+                out.val[0] = desk_neon_div255_u16(vmlal_u8(vmull_u8(vsb, ma), d.val[0], inv));
+                out.val[1] = desk_neon_div255_u16(vmlal_u8(vmull_u8(vsg, ma), d.val[1], inv));
+                out.val[2] = desk_neon_div255_u16(vmlal_u8(vmull_u8(vsr, ma), d.val[2], inv));
+                out.val[3] = vff;
+                vst4_u8((uint8_t*)(dst + i), out);
+            }
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        uint32_t a = mask[i];
+        uint32_t d = bg[i];
+        if (a == 0u) { dst[i] = d; continue; }
+        uint32_t inv = 255u - a;
+        uint32_t r = desk_div255_u32(sr * a + ((d >> 16) & 0xFFu) * inv);
+        uint32_t g = desk_div255_u32(sg * a + ((d >> 8) & 0xFFu) * inv);
+        uint32_t b = desk_div255_u32(sb * a + (d & 0xFFu) * inv);
+        dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+}
+
+static inline void desk_simd_blend_const_from_bg(uint32_t* restrict dst,
+                                                 const uint32_t* restrict bg,
+                                                 uint32_t rgb,
+                                                 uint8_t alpha,
+                                                 size_t count) {
+    if (count == 0u) return;
+    if (alpha == 0u) {
+        desk_simd_memcpy(dst, bg, count * sizeof(uint32_t));
+        return;
+    }
+    if (alpha == 255u) {
+        desk_simd_fill32(dst, 0xFF000000u | (rgb & 0x00FFFFFFu), count);
+        return;
+    }
+#if DESK_HAS_NEON
+    if ((rgb & 0x00FFFFFFu) == 0u && count >= 4u) {
+        const uint8x8_t vinv = vdup_n_u8((uint8_t)(255u - alpha));
+        const uint32x4_t vamask = vdupq_n_u32(0xFF000000u);
+        size_t i = 0;
+        for (; i + 16u <= count; i += 16u) {
+            uint8x16_t d0 = vld1q_u8((const uint8_t*)(bg + i));
+            uint8x16_t d1 = vld1q_u8((const uint8_t*)(bg + i + 4u));
+            uint8x16_t d2 = vld1q_u8((const uint8_t*)(bg + i + 8u));
+            uint8x16_t d3 = vld1q_u8((const uint8_t*)(bg + i + 12u));
+            uint32x4_t r0 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                    desk_neon_div255_u16(vmull_u8(vget_low_u8(d0),  vinv)),
+                    desk_neon_div255_u16(vmull_u8(vget_high_u8(d0), vinv)))), vamask);
+            uint32x4_t r1 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                    desk_neon_div255_u16(vmull_u8(vget_low_u8(d1),  vinv)),
+                    desk_neon_div255_u16(vmull_u8(vget_high_u8(d1), vinv)))), vamask);
+            uint32x4_t r2 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                    desk_neon_div255_u16(vmull_u8(vget_low_u8(d2),  vinv)),
+                    desk_neon_div255_u16(vmull_u8(vget_high_u8(d2), vinv)))), vamask);
+            uint32x4_t r3 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                    desk_neon_div255_u16(vmull_u8(vget_low_u8(d3),  vinv)),
+                    desk_neon_div255_u16(vmull_u8(vget_high_u8(d3), vinv)))), vamask);
+            desk_neon_store64_nt(dst + i, r0, r1, r2, r3);
+        }
+        for (; i + 4u <= count; i += 4u) {
+            uint8x16_t d0 = vld1q_u8((const uint8_t*)(bg + i));
+            uint32x4_t r0 = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(
+                    desk_neon_div255_u16(vmull_u8(vget_low_u8(d0),  vinv)),
+                    desk_neon_div255_u16(vmull_u8(vget_high_u8(d0), vinv)))), vamask);
+            vst1q_u32(dst + i, r0);
+        }
+        uint32_t inv = 255u - (uint32_t)alpha;
+        for (; i < count; i++) {
+            uint32_t d = bg[i];
+            uint32_t r = desk_div255_u32(((d >> 16) & 0xFFu) * inv);
+            uint32_t g = desk_div255_u32(((d >> 8) & 0xFFu) * inv);
+            uint32_t b = desk_div255_u32((d & 0xFFu) * inv);
+            dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+        return;
+    }
+#endif
+    uint32_t sr = (rgb >> 16) & 0xFFu;
+    uint32_t sg = (rgb >> 8) & 0xFFu;
+    uint32_t sb = rgb & 0xFFu;
+    uint32_t inv = 255u - (uint32_t)alpha;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t d = bg[i];
+        uint32_t r = desk_div255_u32(sr * alpha + ((d >> 16) & 0xFFu) * inv);
+        uint32_t g = desk_div255_u32(sg * alpha + ((d >> 8) & 0xFFu) * inv);
+        uint32_t b = desk_div255_u32(sb * alpha + (d & 0xFFu) * inv);
+        dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
 }
 
 #if DESK_HAS_NEON
