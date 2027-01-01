@@ -87,6 +87,8 @@ pub const SERVICES: &[&str] = &[
     "session.switchShell",
     "subsurface.attach",
     "subsurface.cmd",
+    "subsurface.uploadMesh",
+    "subsurface.renderFrame",
     "subsurface.status",
     "subsurface.detach",
     "state.save",

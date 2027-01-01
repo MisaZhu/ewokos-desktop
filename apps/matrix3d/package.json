@@ -1,0 +1,51 @@
+{
+  "name": "@ewok/matrix3d",
+  "version": "1.0.0",
+  "description": "3D Volumetric Matrix Digital Rain with Optical Depth-of-Field powered by Sokol 3D Subsurface",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.app.Matrix3d",
+      "type": "app",
+      "shortId": "matrix3d",
+      "name": "Matrix 3D",
+      "role": "app",
+      "entry": "Matrix3d.tsx",
+      "icon": "studio3d",
+      "category": "graphics",
+      "formFactors": [
+        "desktop",
+        "tablet",
+        "mobile"
+      ],
+      "orientation": "any",
+      "launchMode": "singleInstance",
+      "dockOrder": 52,
+      "pinned": true,
+      "accent": "#00ff66",
+      "dependsOn": [
+        "os.service.Matrix3d",
+        "os.widget.Matrix3dViewport"
+      ],
+      "window": {
+        "title": "Matrix 3D — Digital Rain",
+        "width": 1120,
+        "height": 720,
+        "minWidth": 360,
+        "minHeight": 260
+      },
+      "capabilities": {
+        "windows": true,
+        "host": [
+          "ewok.fs.read",
+          "ewok.gpu.info",
+          "ewok.window.setBackdrop",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      }
+    }
+  ]
+}

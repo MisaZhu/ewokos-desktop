@@ -27,7 +27,12 @@ fi
 
 if [ ! -d "$OVERLAY_DIR/drivers" ] || [ ! -x "$OVERLAY_DIR/bin/nsh" ]; then
     echo "[build-unkernel-distro] staging linux-rootfs first..."
-    make -C "$ROOT_DIR" BOARD=linux-unkernel linux-rootfs
+    make -C "$ROOT_DIR" BOARD=linux-unkernel SOKOL_GPU="${SOKOL_GPU:-0}" linux-rootfs
+fi
+
+VK_MUSL_DIR="$ROOT_DIR/build/linux/aarch64/vk"
+if [ "${SOKOL_GPU:-0}" = "1" ]; then
+    "$ROOT_DIR/scripts/build-unkernel-vk-musl.sh"
 fi
 
 mkdir -p "$DEPLOY_DIR"
@@ -61,9 +66,24 @@ cp -R "$OVERLAY_DIR/." "$STAGE_DIR/"
 chmod 755 "$STAGE_DIR/drivers/deskd" "$STAGE_DIR/sbin/deskhold" \
           "$STAGE_DIR/sbin/desk-init" "$STAGE_DIR/sbin/desk-autostart" \
           "$STAGE_DIR/bin/ewok" "$STAGE_DIR/bin/nsh" \
-          "$STAGE_DIR/bin/desk-3d" "$STAGE_DIR/bin/desk-audio" \
-          "$STAGE_DIR/bin/desk-video" "$STAGE_DIR/bin/taskmgr"
+          "$STAGE_DIR/bin/desk-3d" "$STAGE_DIR/bin/desk-sokol3d" \
+          "$STAGE_DIR/bin/desk-audio" "$STAGE_DIR/bin/desk-video" "$STAGE_DIR/bin/taskmgr" "$STAGE_DIR/bin/sokol3d-demo"
 chmod 644 "$STAGE_DIR/etc/profile.d/ewok-desk.sh"
+
+# Install musl Vulkan loader shim + kwvk ICD when built (SOKOL_GPU=1) so
+# desk-sokol3d-gpu can talk to Unkernel's WebGPU vsock:2:1018 renderer.
+# Place libvulkan_kw.so in /usr/lib (not /usr/lib/kw) because Unkernel's
+# /kw/layer overlay shadows /usr/lib/kw/libvulkan_kw.so with a glibc build.
+if [ -f "$VK_MUSL_DIR/libvulkan.so.1" ]; then
+    mkdir -p "$STAGE_DIR/usr/lib"
+    cp "$VK_MUSL_DIR/libvulkan.so.1" "$STAGE_DIR/usr/lib/libvulkan.so.1"
+    ln -sf libvulkan.so.1 "$STAGE_DIR/usr/lib/libvulkan.so"
+    chmod 755 "$STAGE_DIR/usr/lib/libvulkan.so.1"
+    if [ -f "$VK_MUSL_DIR/libvulkan_kw.so" ]; then
+        cp "$VK_MUSL_DIR/libvulkan_kw.so" "$STAGE_DIR/usr/lib/libvulkan_kw.so"
+        chmod 755 "$STAGE_DIR/usr/lib/libvulkan_kw.so"
+    fi
+fi
 
 # 3. Unkernel distro metadata & init integration.
 mkdir -p "$STAGE_DIR/usr/lib" "$STAGE_DIR/etc"

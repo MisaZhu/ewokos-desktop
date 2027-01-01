@@ -14,5 +14,21 @@
     "pinned": false,
     "accent": "#22c55e",
     "native": true
+  },
+  {
+    "id": "os.app.Sokol3dDemo",
+    "shortId": "sokol3d-demo",
+    "name": "Sokol 3D",
+    "role": "app",
+    "path": "/bin/sokol3d-demo",
+    "icon": "studio3d",
+    "category": "graphics",
+    "formFactors": ["desktop", "tablet", "mobile"],
+    "orientation": "any",
+    "launchMode": "singleInstance",
+    "dockOrder": 46,
+    "pinned": true,
+    "accent": "#38bdf8",
+    "native": true
   }
 ]

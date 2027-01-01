@@ -1,0 +1,69 @@
+--- a/crates/nsh-core/src/host_channel.rs
++++ b/crates/nsh-core/src/host_channel.rs
+@@ -270,3 +270,9 @@
+     fn call(&self, id: u64, name: &str, data: JsonValue) -> Result<(), String>;
+ 
++    /// Synchronous, non-reentrant delivery. False requests the regular transport.
++    fn send_bytes(&self, name: &str, target: &str, bytes: &[u8]) -> bool {
++        let _ = (name, target, bytes);
++        false
++    }
++
+     /// Hands a post (`host.post(name, data)`) to the embedding app's
+--- a/crates/nsh-engine/src/host_channel.rs
++++ b/crates/nsh-engine/src/host_channel.rs
+@@ -117,3 +117,4 @@
+     configured: bool,
+     handlers: HashMap<String, Handler>,
++    byte_handlers: HashMap<String, HashMap<String, fn(&str, &[u8]) -> bool>>,
+     url_handler: Option<UrlHandler>,
+@@ -242,4 +243,20 @@
+         inner.handlers.insert(name.into(), Arc::new(handler));
+     }
+ 
++    /// Register a non-blocking sink for an owned target on this channel.
++    /// The sink must not invoke JS while the buffer is borrowed.
++    pub fn handle_bytes(&self, name: &str, target: &str, sink: fn(&str, &[u8]) -> bool) {
++        let mut inner = self.lock();
++        inner.configured = true;
++        inner.byte_handlers.entry(name.into()).or_default().insert(target.into(), sink);
++    }
++
++    /// Stop accepting bytes for a target when its owner releases it.
++    pub fn remove_bytes_handler(&self, name: &str, target: &str) {
++        let mut inner = self.lock();
++        if let Some(targets) = inner.byte_handlers.get_mut(name) {
++            targets.remove(target);
++        }
++    }
++
+     /// Removes the handler of `name`: the app's calls of it fail at once
+@@ -605,3 +622,10 @@
+     }
+ 
++    fn send_bytes(&self, name: &str, target: &str, bytes: &[u8]) -> bool {
++        let sink = self.channel.lock().byte_handlers.get(name)
++            .and_then(|targets| targets.get(target))
++            .copied();
++        sink.is_some_and(|f| f(target, bytes))
++    }
++
+     fn call(&self, id: u64, name: &str, data: JsonValue) -> Result<(), String> {
+--- a/crates/nsh-js/src/host_channel.rs
++++ b/crates/nsh-js/src/host_channel.rs
+@@ -155,3 +155,15 @@
+         })?;
+         js::define(cx, obj.raw(), "call", call, true)?;
++        let send_bytes = closure(cx, Vec::new(), |cx, _, args| {
++            let name = name_arg(cx, args.get(0), "host.sendBytes")?;
++            check_call(cx, &name)?;
++            let target = js::to_string(cx, args.get(1))?;
++            let Some(bridge) = bridge(cx) else { return Ok(V::bool(false)) };
++            // SAFETY: read only for this synchronous call, without JS re-entry.
++            let Some(bytes) = (unsafe { js::bytes_of(cx, args.get(2)) }) else {
++                return Err(type_error(cx, "host.sendBytes: expected a buffer or view"));
++            };
++            Ok(V::bool(bridge.send_bytes(&name, &target, bytes)))
++        })?;
++        js::define(cx, obj.raw(), "sendBytes", send_bytes, true)?;
+         js::define(cx, obj.raw(), "on", closure(cx, Vec::new(), on)?, true)?;

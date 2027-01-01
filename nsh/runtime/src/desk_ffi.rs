@@ -603,6 +603,9 @@ unsafe extern "C" {
     fn ewok_sub_ctl_read_status(ptr: *mut c_void, out: *mut u8, cap: u32) -> i32;
     fn ewok_sub_ctl_destroy(shm_id: i32, ptr: *mut c_void);
 
+    fn ewok_three_shm_create(out_shm_id: *mut i32) -> *mut c_void;
+    fn ewok_three_shm_destroy(shm_id: i32, ptr: *mut c_void);
+
     // Pure-EwokOS Terminal vdevice PTY bridge (`term_bridge.c`).
     fn ewok_term_spawn(
         cols: u16,
@@ -2043,6 +2046,328 @@ impl SubCtlShm {
 impl Drop for SubCtlShm {
     fn drop(&mut self) {
         unsafe { ewok_sub_ctl_destroy(self.shm_id, self.ptr) };
+        self.ptr = std::ptr::null_mut();
+    }
+}
+
+/// Maximum uploaded custom mesh slots in the `three.core.js` SHM channel.
+pub const THREE_MAX_MESHES: usize = 128;
+/// Maximum vertices per uploaded custom mesh.
+pub const THREE_MAX_VERTS: usize = 16384;
+/// Maximum triangle indices per uploaded custom mesh.
+pub const THREE_MAX_INDICES: usize = 49152;
+/// Maximum scene nodes rendered per frame.
+pub const THREE_MAX_NODES: usize = 2048;
+/// Maximum directional lights per frame.
+pub const THREE_MAX_LIGHTS: usize = 4;
+
+/// Directional light descriptor matching `ewok_three_light_t` in `sokol_three_shm.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreeLightC {
+    /// Non-zero when active.
+    pub enabled: u32,
+    /// Unit light direction vector `[x, y, z]`.
+    pub dir: [f32; 3],
+    /// Linear RGB light color `[r, g, b]`.
+    pub color: [f32; 3],
+    /// Scalar intensity multiplier.
+    pub intensity: f32,
+}
+
+/// Scene node descriptor matching `ewok_three_node_t` in `sokol_three_shm.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreeNodeC {
+    /// Target mesh slot (`0..THREE_MAX_MESHES`).
+    pub mesh_id: u16,
+    /// `ssc_shade_mode_t` value.
+    pub shade: u8,
+    /// Material flags from `sokol_three_shm.h`.
+    pub flags: u8,
+    /// Column-major 4x4 world matrix (`THREE.Matrix4.elements`).
+    pub matrix: [f32; 16],
+    /// Material base RGB `[r, g, b]`.
+    pub albedo: [f32; 3],
+    /// Material emissive RGB `[r, g, b]`.
+    pub emissive: [f32; 3],
+    /// Metallic factor (`0..1`).
+    pub metallic: f32,
+    /// Roughness factor (`0..1`).
+    pub roughness: f32,
+    /// Source alpha for translucent nodes.
+    pub opacity: f32,
+}
+
+/// Double-buffered frame snapshot matching `ewok_three_frame_t` in `sokol_three_shm.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreeFrameC {
+    /// Camera eye world position.
+    pub cam_pos: [f32; 3],
+    /// Camera look-at target position.
+    pub cam_target: [f32; 3],
+    /// Camera up vector.
+    pub cam_up: [f32; 3],
+    /// Vertical field of view in degrees.
+    pub fov_deg: f32,
+    /// Near clip plane distance.
+    pub znear: f32,
+    /// Far clip plane distance.
+    pub zfar: f32,
+    /// Background top gradient ARGB (`0xAARRGGBB`).
+    pub bg_top_argb: u32,
+    /// Background bottom gradient ARGB (`0xAARRGGBB`).
+    pub bg_bottom_argb: u32,
+    /// Non-zero to draw subtle ground grid.
+    pub show_grid: u32,
+    /// Elapsed scene clock in seconds.
+    pub time_sec: f32,
+    /// Hemisphere ambient sky RGB.
+    pub ambient_sky: [f32; 3],
+    /// Hemisphere ambient ground RGB.
+    pub ambient_ground: [f32; 3],
+    /// Scene directional lights.
+    pub lights: [ThreeLightC; THREE_MAX_LIGHTS],
+    /// Active node count (`0..=THREE_MAX_NODES`).
+    pub node_count: u32,
+    /// Per-frame scene node array.
+    pub nodes: [ThreeNodeC; THREE_MAX_NODES],
+}
+
+/// Shared-memory binary protocol layout matching `ewok_three_shm_t` in `sokol_three_shm.h`.
+#[repr(C)]
+pub struct ThreeShmC {
+    /// Protocol magic (`HTD5`).
+    pub magic: u32,
+    /// Producer mesh upload sequence counter.
+    pub mesh_seq: u32,
+    /// Consumer mesh upload acknowledgement counter.
+    pub mesh_ack: u32,
+    /// Target mesh slot for current upload.
+    pub mesh_id: u32,
+    /// Uploaded vertex count.
+    pub vertex_count: u32,
+    /// Uploaded triangle index count.
+    pub index_count: u32,
+    /// Non-zero when vertex RGB colors are supplied.
+    pub has_colors: u32,
+    /// Producer frame sequence counter.
+    pub frame_seq: u32,
+    /// Consumer frame acknowledgement counter.
+    pub frame_ack: u32,
+    /// Double-buffered frame payloads (`frames[frame_seq & 1]`).
+    pub frames: [ThreeFrameC; 2],
+    /// Interleaved vertex positions (`x, y, z`).
+    pub pos: [f32; THREE_MAX_VERTS * 3],
+    /// Interleaved vertex normals (`nx, ny, nz`).
+    pub nrm: [f32; THREE_MAX_VERTS * 3],
+    /// Interleaved vertex colors (`r, g, b`).
+    pub col: [f32; THREE_MAX_VERTS * 3],
+    /// Triangle index buffer (`u16`).
+    pub idx: [u16; THREE_MAX_INDICES],
+}
+
+/// Lock-free 2 MiB binary SHM bridge streaming `three.core.js` meshes & scenes to `desk-sokol3d`.
+pub struct SubThreeShm {
+    /// OS shared-memory handle passed to `desk-sokol3d` via `three_shm <id>`.
+    pub shm_id: i32,
+    ptr: *mut c_void,
+}
+
+unsafe impl Send for SubThreeShm {}
+unsafe impl Sync for SubThreeShm {}
+
+impl SubThreeShm {
+    /// Allocates and maps a fresh 2 MiB `ewok_three_shm_t` segment.
+    pub fn create() -> Option<Self> {
+        let mut id: i32 = -1;
+        let ptr = unsafe { ewok_three_shm_create(&mut id) };
+        if ptr.is_null() || id <= 0 {
+            return None;
+        }
+        Some(Self { shm_id: id, ptr })
+    }
+
+    /// Returns true once `desk-sokol3d` has attached and acknowledged at least one mesh or frame.
+    pub fn is_attached(&self) -> bool {
+        let shm = unsafe { &*(self.ptr as *const ThreeShmC) };
+        let ma = unsafe { std::ptr::read_volatile(&shm.mesh_ack) };
+        let fa = unsafe { std::ptr::read_volatile(&shm.frame_ack) };
+        ma != 0 || fa != 0
+    }
+
+    /// Uploads a static or dynamic `THREE.BufferGeometry` into slot `mesh_id`.
+    /// Calls `reannounce` periodically if the renderer hasn't attached the SHM yet.
+    pub fn upload_mesh<F: Fn()>(
+        &self,
+        mesh_id: u32,
+        positions: &[f32],
+        normals: &[f32],
+        colors: Option<&[f32]>,
+        indices: &[u16],
+        reannounce: F,
+    ) -> Result<(), String> {
+        let vc = positions.len() / 3;
+        let ic = indices.len();
+        self.upload_mesh_with(
+            mesh_id,
+            |shm| {
+                if vc == 0 || vc > THREE_MAX_VERTS {
+                    return Err(format!("vertex count {vc} out of range (1..={THREE_MAX_VERTS})"));
+                }
+                if ic < 3 || ic > THREE_MAX_INDICES {
+                    return Err(format!("index count {ic} out of range"));
+                }
+                shm.pos[..vc * 3].copy_from_slice(&positions[..vc * 3]);
+                if normals.len() >= vc * 3 {
+                    shm.nrm[..vc * 3].copy_from_slice(&normals[..vc * 3]);
+                } else {
+                    for i in 0..vc {
+                        shm.nrm[i * 3] = 0.0;
+                        shm.nrm[i * 3 + 1] = 1.0;
+                        shm.nrm[i * 3 + 2] = 0.0;
+                    }
+                }
+                if let Some(cols) = colors && cols.len() >= vc * 3 {
+                    shm.has_colors = 1;
+                    shm.col[..vc * 3].copy_from_slice(&cols[..vc * 3]);
+                } else {
+                    shm.has_colors = 0;
+                }
+                shm.idx[..ic].copy_from_slice(indices);
+                Ok((vc, ic))
+            },
+            reannounce,
+        )
+        .map(|_| ())
+    }
+
+    /// Writes mesh vertex/index buffers directly into SHM and waits for desk-sokol3d ack.
+    pub fn upload_mesh_with<F, R>(
+        &self,
+        mesh_id: u32,
+        fill: F,
+        reannounce: R,
+    ) -> Result<(usize, usize), String>
+    where
+        F: FnOnce(&mut ThreeShmC) -> Result<(usize, usize), String>,
+        R: Fn(),
+    {
+        if mesh_id as usize >= THREE_MAX_MESHES {
+            return Err("mesh_id out of range".to_string());
+        }
+        let shm = unsafe { &mut *(self.ptr as *mut ThreeShmC) };
+        shm.mesh_id = mesh_id;
+        let (vc, ic) = fill(shm)?;
+        if vc == 0 || vc > THREE_MAX_VERTS {
+            return Err(format!("vertex count {vc} out of range (1..={THREE_MAX_VERTS})"));
+        }
+        if ic < 3 || ic > THREE_MAX_INDICES {
+            return Err(format!("index count {ic} out of range"));
+        }
+        shm.vertex_count = vc as u32;
+        shm.index_count = ic as u32;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let next_seq = unsafe { std::ptr::read_volatile(&shm.mesh_seq) }.wrapping_add(1);
+        unsafe { std::ptr::write_volatile(&mut shm.mesh_seq, next_seq) };
+
+        for _ in 0..256 {
+            if unsafe { std::ptr::read_volatile(&shm.mesh_ack) } == next_seq {
+                return Ok((vc, ic));
+            }
+            std::hint::spin_loop();
+        }
+        for iter in 0..300 {
+            let ack = unsafe { std::ptr::read_volatile(&shm.mesh_ack) };
+            if ack == next_seq {
+                return Ok((vc, ic));
+            }
+            if iter > 0 && iter % 25 == 0 {
+                reannounce();
+            }
+            sleep_ms(1);
+        }
+        Err("timed out waiting for desk-sokol3d mesh ack".to_string())
+    }
+
+    /// Fill only the inactive slot. Failed decodes never publish a partial frame.
+    pub fn submit_frame_with<F: FnOnce(&mut ThreeFrameC) -> bool>(&self, fill: F) -> Option<u32> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let shm = self.ptr.cast::<ThreeShmC>();
+        // The map lock serializes writers. The renderer acquires this counter before reading.
+        let seq = unsafe { AtomicU32::from_ptr(&raw mut (*shm).frame_seq) };
+        let next_seq = match seq.load(Ordering::Relaxed).wrapping_add(1) {
+            0 => 2, // zero means empty; preserve alternating slots across wrap
+            n => n,
+        };
+        let slot = unsafe { &mut (*shm).frames[(next_seq & 1) as usize] };
+        if !fill(slot) {
+            return None;
+        }
+        let count = slot.node_count;
+        seq.store(next_seq, Ordering::Release);
+        Some(count)
+    }
+}
+
+impl ThreeFrameC {
+    /// Import the live prefix of a little-endian HTD5 frame. All fields are
+    /// integers or floats; the wire format contains no pointers or references.
+    pub fn import_bytes(&mut self, bytes: &[u8]) -> bool {
+        const HEADER: usize = std::mem::offset_of!(ThreeFrameC, nodes);
+        if !cfg!(target_endian = "little") || bytes.len() < HEADER || bytes.len() > size_of::<Self>() {
+            return false;
+        }
+        let n = u32::from_le_bytes(bytes[HEADER - 4..HEADER].try_into().unwrap()) as usize;
+        if n > THREE_MAX_NODES || bytes.len() != HEADER + n * size_of::<ThreeNodeC>() {
+            return false;
+        }
+        // SAFETY: length is bounded above and the source is a borrowed JS buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), std::ptr::from_mut(self).cast(), bytes.len());
+        }
+        for node in &mut self.nodes[..n] {
+            node.opacity = node.opacity.clamp(0.0, 1.0);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod three_shm_tests {
+    use super::*;
+
+    #[test]
+    fn three_shm_fits_within_2mib_segment() {
+        assert!(std::mem::size_of::<ThreeShmC>() <= 2 * 1024 * 1024);
+        assert_eq!(std::mem::size_of::<ThreeNodeC>(), 104);
+        assert_eq!(std::mem::offset_of!(ThreeFrameC, nodes), 220);
+    }
+
+    #[test]
+    fn native_frame_accepts_full_capacity_and_rejects_inconsistent_sizes() {
+        let mut bytes = vec![0u8; size_of::<ThreeFrameC>()];
+        bytes[216..220].copy_from_slice(&(THREE_MAX_NODES as u32).to_le_bytes());
+        let last = bytes.len() - 104;
+        bytes[last] = 42;
+        bytes[last + 100..].copy_from_slice(&1.5f32.to_le_bytes());
+        // All-zero fields are valid floats and integers.
+        let mut frame = unsafe { Box::<ThreeFrameC>::new_zeroed().assume_init() };
+        assert!(frame.import_bytes(&bytes));
+        assert_eq!(frame.nodes[THREE_MAX_NODES - 1].mesh_id, 42);
+        assert_eq!(frame.nodes[THREE_MAX_NODES - 1].opacity, 1.0);
+        assert!(!frame.import_bytes(&bytes[..bytes.len() - 1]));
+        assert!(!frame.import_bytes(&bytes[..219]));
+        bytes[216..220].fill(0);
+        assert!(!frame.import_bytes(&bytes));
+        assert!(frame.import_bytes(&bytes[..220]));
+    }
+}
+
+impl Drop for SubThreeShm {
+    fn drop(&mut self) {
+        unsafe { ewok_three_shm_destroy(self.shm_id, self.ptr) };
         self.ptr = std::ptr::null_mut();
     }
 }

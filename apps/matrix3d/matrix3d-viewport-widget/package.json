@@ -1,0 +1,35 @@
+{
+  "name": "@ewok/matrix3d-viewport-widget",
+  "version": "1.0.0",
+  "description": "3D Volumetric Matrix Digital Rain viewport & optical Depth-of-Field inspector widget",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.Matrix3dViewport",
+      "type": "widget",
+      "name": "Matrix 3D Viewport",
+      "entry": "Matrix3dViewportWidget.tsx",
+      "dependsOn": [
+        "os.service.Matrix3d"
+      ],
+      "stateParams": [
+        { "key": "matrixCam", "type": "number" },
+        { "key": "matrixPalette", "type": "number" },
+        { "key": "focusZ", "type": "number" },
+        { "key": "dof", "type": "number" },
+        { "key": "rainSpeed", "type": "number" },
+        { "key": "streams", "type": "number" },
+        { "key": "fps", "type": "number" }
+      ],
+      "controlParams": [
+        { "key": "setCamMode", "description": "Switch 3D camera mode (0..3)" },
+        { "key": "setPalette", "description": "Switch color palette (0..2)" },
+        { "key": "setFocus", "description": "Set focal plane distance (2.0..20.0)" },
+        { "key": "setDof", "description": "Set optical DoF aperture blur (0.0..2.5)" },
+        { "key": "setSpeed", "description": "Set rain fall speed (0.1..3.0)" },
+        { "key": "setDensity", "description": "Set active 3D stream count (40..180)" },
+        { "key": "toggleFreeze", "description": "Freeze or resume rain" }
+      ]
+    }
+  ]
+}

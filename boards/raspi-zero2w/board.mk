@@ -12,6 +12,13 @@ BOARD_BASE_ROOTFS_IMG = $(BOARD_EWOKOS_DIR)/system/root_$(BOARD_ARCH).img
 # Link order matters: libbsp -> libvideocore -> libarch_bcm283x (upstream raspix make.inc)
 BOARD_BSP_LIBS        = -lbsp -lvideocore -larch_bcm283x
 BOARD_TCC_BSP_LIBS    = "bsp","videocore","arch_bcm283x"
+# Cortex-A53 in-order dual-issue tuning & pure-SW 3D tuning (isolated to raspi-zero2w;
+# virt/Unkernel keeps default 512px shadow map, V4_OPAQUE WASM-JIT guard, and edge AA).
+BOARD_CFLAGS          = -mcpu=cortex-a53 -mtune=cortex-a53 \
+                        -DSDESK_NATIVE_CPU=1 \
+                        -DSDESK_SHADOW_SIZE=256 \
+                        -DSDESK_SW_DEFAULT_THREADS=3 \
+                        -DSDESK_SW_NO_DEFAULT_AA=1
 # Build board-local patched /drivers/raspix/fbdisplayd (fixes SHM reallocation
 # on live resolution switch + guards Zero 2 W 1280x720 / 48MB GPU limits),
 # /drivers/raspix/wland (fixes BCM43436 sr_control1 & NVRAM MAC format),

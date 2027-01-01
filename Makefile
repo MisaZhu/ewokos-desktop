@@ -55,6 +55,8 @@ PROTO_DIR        = libs/protocol
 PLATFORM_DIR     = libs/platform
 LIBDESK_DIR      = libs/libdesk
 LIBDUI_DIR       = libs/libdui
+LIBSOKOL_DIR     ?= $(if $(and $(filter 1,$(PROJS_MODE)),$(wildcard $(PROJS_ROOT_DIR)/sokol/sources.mk)),$(PROJS_ROOT_DIR)/sokol,$(if $(wildcard libs/libsokol/sources.mk),libs/libsokol,$(PROJS_ROOT_DIR)/sokol))
+include $(LIBSOKOL_DIR)/sources.mk
 
 PROTO_INC        = -I$(PROTO_DIR)/include
 PLATFORM_INC     = -I$(PLATFORM_DIR)/include
@@ -209,7 +211,7 @@ TESTS       = $(HOST_OUT)/test_geometry $(HOST_OUT)/test_protocol \
               $(HOST_OUT)/test_widget $(HOST_OUT)/test_deskd_core \
               $(HOST_OUT)/test_ewok_cli $(HOST_OUT)/test_posix_transport \
               $(HOST_OUT)/test_desk_mt $(HOST_OUT)/test_deskvncd \
-              $(HOST_OUT)/test_os_bridge_posix
+              $(HOST_OUT)/test_os_bridge_posix $(HOST_OUT)/test_sokol
 
 .PHONY: help boards all proj-install test check check-fonts check-qemu check-collisions \
         platform-test registry nsh-patches check-nsh-patches \
@@ -354,7 +356,21 @@ $(HOST_OUT)/deskd_host: $(wildcard $(PROTO_DIR)/src/*.c) $(wildcard $(PLATFORM_D
 $(HOST_OUT)/test_posix_transport: tests/test_posix_transport.c $(wildcard $(PROTO_DIR)/src/*.c) $(wildcard $(PLATFORM_DIR)/src/posix/*.c) $(LIBDESK_DIR)/src/client.c $(LIBDESK_DIR)/src/posix/transport_posix.c $(LIBDUI_DIR)/src/dui_draw.c $(LIBDUI_DIR)/src/dui_font.c $(LIBDUI_DIR)/src/posix/dui_font_posix.c $(HOST_OUT)/deskd_host | $(HOST_OUT)
 	$(HOST_CC) -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare $(HOST_POSIX_INC) $(filter %.c,$^) -lpthread -lm -o $@
 
-test: $(TESTS)
+include $(LIBSOKOL_DIR)/host.mk
+
+$(HOST_OUT)/desk-sokol3d-gpu: bin/media/desk_sokol3d.c bin/media/ewok_pcm.h bin/media/sokol_three_shm.h $(GPU_HOST_SRCS) $(LIBSOKOL_HDRS) $(GPU_HOST_LIB) \
+        $(wildcard $(PROTO_DIR)/src/*.c $(PLATFORM_DIR)/src/posix/*.c) $(LIBDESK_DIR)/src/client.c $(LIBDESK_DIR)/src/posix/transport_posix.c | $(HOST_OUT)
+	$(HOST_CC) -std=gnu11 -O2 $(HOST_POSIX_INC) -Ibin/media $(GPU_CFLAGS) $(filter %.c %.o,$^) \
+		$(GPU_HOST_LIB) $(GPU_HOST_LINK) -lpthread -lm -o $@
+
+$(HOST_OUT)/sokol3d-demo: bin/sokol3d-demo/sokol3d_demo.c $(HOST_OUT)/libsokol.a $(LIBSOKOL_HDRS) | $(HOST_OUT)
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -DSOKOL3D_DEMO_STANDALONE $(SOKOL_INC) $< $(HOST_OUT)/libsokol.a -lpthread -lm -o $@
+
+$(HOST_OUT)/sokol3d-demo-gpu: bin/sokol3d-demo/sokol3d_demo.c $(GPU_HOST_SRCS) $(LIBSOKOL_HDRS) $(GPU_HOST_LIB) | $(HOST_OUT)
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -DSOKOL3D_DEMO_STANDALONE $(GPU_CFLAGS) $(filter %.c %.o,$^) \
+		$(GPU_HOST_LIB) $(GPU_HOST_LINK) -lpthread -lm -o $@
+
+test: $(TESTS) test-sokol-native
 	./$(HOST_OUT)/test_geometry
 	./$(HOST_OUT)/test_protocol
 	./$(HOST_OUT)/test_theme
@@ -366,6 +382,7 @@ test: $(TESTS)
 	./$(HOST_OUT)/test_deskvncd
 	./$(HOST_OUT)/test_os_bridge_posix
 	./$(HOST_OUT)/test_posix_transport ./$(HOST_OUT)/deskd_host
+	./$(HOST_OUT)/test_sokol
 
 check: $(TESTS)
 	@echo "strict-warning build OK"
@@ -417,7 +434,7 @@ CARGO ?= cargo
 
 NSH_PATCHES_STAMP := $(BUILD)/.nsh-patches.stamp
 
-$(NSH_PATCHES_STAMP): $(wildcard patches/nsh/*.patch)
+$(NSH_PATCHES_STAMP): scripts/sync-nsh-patches.sh $(wildcard patches/nsh/*.patch)
 	@mkdir -p $(BUILD)
 	NSH_DIR="$(NSH_DIR)" ./scripts/sync-nsh-patches.sh
 	@touch $@
@@ -452,13 +469,14 @@ EWOK_OBJ     = $(EWOK_OUT)/obj
 EWOK_INC     = -I$(PROTO_DIR)/include -I$(PROTO_DIR)/include/desk \
                -I$(PLATFORM_DIR)/include \
                -I$(LIBDESK_DIR)/include -I$(LIBDUI_DIR)/include \
+               $(SOKOL_INC) \
                -I$(EWOKOS_SDK)/include
 EWOK_CFLAGS  = -march=armv8-a -Wall -Wextra -fPIC \
 	-fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
 	-Wno-unused-parameter -Wno-incompatible-pointer-types \
 	-Wno-int-conversion -Wno-implicit-function-declaration \
 	-mno-outline-atomics -std=gnu11 -D__ewokos__=1 -DDESK_OS_EWOKOS=1 -DARCH_BOOST -O3 \
-	$(EWOK_INC)
+	$(BOARD_CFLAGS) $(EWOK_INC)
 EWOK_LDLIB      = -L$(EWOKOS_SDK)/lib
 EWOK_LIBGCC     = $(shell $(EWOK_CC) -print-libgcc-file-name)
 EWOK_LIBC       = --start-group -lewoksys -lc -lgloss -lopenlibm --end-group
@@ -491,17 +509,26 @@ PROTO_OBJS    = $(call ewok_objs,$(PROTO_DIR)/src)
 PLATFORM_OBJS = $(call ewok_objs,$(PLATFORM_DIR)/src/ewokos)
 LIBDESK_OBJS  = $(call ewok_objs,$(LIBDESK_DIR)/src) $(call ewok_objs,$(LIBDESK_DIR)/src/ewokos)
 LIBDUI_OBJS   = $(call ewok_objs,$(LIBDUI_DIR)/src) $(call ewok_objs,$(LIBDUI_DIR)/src/ewokos)
+# In projects/ the sibling project owns its SDK artifacts. Standalone builds
+# still work from either source location, without a preinstalled library.
+ifeq ($(PROJS_MODE):$(abspath $(LIBSOKOL_DIR)),1:$(abspath $(PROJS_ROOT_DIR)/sokol))
+EWOK_SOKOL_LIB = $(EWOKOS_SDK)/lib/libsokol.a
+else
+LIBSOKOL_OBJS = $(patsubst src/%.c,$(EWOK_OBJ)/sokol/%.o,$(SOKOL_CORE))
+EWOK_SOKOL_LIB = $(EWOK_OUT)/libsokol.a
+endif
 DESKD_OBJS    = $(call ewok_objs,drivers/deskd) $(call ewok_objs,drivers/deskd/backends/ewokos)
 
 EWOK_HEADERS = $(wildcard $(PROTO_DIR)/include/desk/*.h \
 	$(PLATFORM_DIR)/include/desk_os/*.h \
 	$(LIBDESK_DIR)/include/desk/*.h $(LIBDESK_DIR)/src/*.h \
 	$(LIBDUI_DIR)/include/*.h $(LIBDUI_DIR)/include/dui/*.h $(LIBDUI_DIR)/src/*.h \
+	$(LIBSOKOL_DIR)/include/sokol/*.h $(LIBSOKOL_DIR)/src/backends/*.h \
 	drivers/deskd/*.h drivers/deskd/backends/*.h drivers/xdeskd/*.h bin/media/*.h bin/ewok/*.h)
 
 $(EWOK_OBJ)/%.o: %.c $(EWOK_HEADERS)
 	@mkdir -p $(dir $@)
-	$(EWOK_CC) $(EWOK_CFLAGS) -c $< -o $@
+	$(EWOK_CC) $(EWOK_CFLAGS) $(SOKOL_BACKEND_FLAGS) -c $< -o $@
 
 $(EWOK_OUT):
 	mkdir -p $(EWOK_OUT)
@@ -514,6 +541,15 @@ $(EWOK_OUT)/libdesk.a: $(PROTO_OBJS) $(LIBDESK_OBJS) | $(EWOK_OUT)
 
 $(EWOK_OUT)/libdui.a: $(LIBDUI_OBJS) | $(EWOK_OUT)
 	$(EWOK_AR) rcs $@ $^
+
+ifdef LIBSOKOL_OBJS
+$(EWOK_OBJ)/sokol/%.o: $(LIBSOKOL_DIR)/src/%.c $(LIBSOKOL_HDRS) $(LIBSOKOL_DIR)/sources.mk
+	@mkdir -p $(@D)
+	$(EWOK_CC) $(EWOK_CFLAGS) $(SOKOL_BACKEND_FLAGS) -c $< -o $@
+
+$(EWOK_OUT)/libsokol.a: $(LIBSOKOL_OBJS) | $(EWOK_OUT)
+	$(EWOK_AR) rcs $@ $^
+endif
 
 EWOK_LINK = $(EWOK_LD) -Ttext=100
 
@@ -558,6 +594,12 @@ $(EWOK_OUT)/desk-video: $(EWOK_OBJ)/bin/media/desk_video.o $(EWOK_OUT)/libdesk.a
 $(EWOK_OUT)/desk-3d: $(EWOK_OBJ)/bin/media/desk_3d.o $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
+$(EWOK_OUT)/desk-sokol3d: $(EWOK_OBJ)/bin/media/desk_sokol3d.o $(EWOK_SOKOL_LIB) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
+	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
+
+$(EWOK_OUT)/sokol3d-demo: $(call ewok_objs,bin/sokol3d-demo) $(EWOK_SOKOL_LIB) $(EWOK_OUT)/libdui.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
+	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
+
 $(EWOK_OUT)/ewok: $(call ewok_objs,bin/ewok) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a | $(EWOK_OUT)
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) -lsocket -lz $(EWOK_LIBC)
 
@@ -587,7 +629,7 @@ $(EWOK_OUT)/libtcc1.a: $(TCC_LIB_OBJS) | $(EWOK_OUT)
 NSH_FEATURES ?= profile-slim
 NSH_SRCS := $(shell find nsh/runtime nsh/platform/src -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' -o -name '*.ld' -o -name '*.syms' -o -name '*.sh' -o -name 'Cargo.toml' \) 2>/dev/null) \
             nsh/platform/build.rs nsh/platform/Cargo.toml usr/system/fonts/SarasaMonoSC-Regular.ttf \
-            Cargo.toml Cargo.lock scripts/build-nsh-native.sh
+            Cargo.toml Cargo.lock scripts/build-nsh-native.sh bin/media/sokol_three_shm.h
 
 NSH_PRECOMPILE_BIN := target/release/nsh-precompile
 NSH_PRECOMPILE_SRCS := nsh/precompile/Cargo.toml nsh/precompile/src/main.rs Cargo.toml Cargo.lock
@@ -610,8 +652,8 @@ nsh-native: $(NSH_PATCHES_STAMP) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EW
 	FORCE_NSH=1 NSH_FEATURES="$(NSH_FEATURES)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" ./scripts/build-nsh-native.sh
 
 ACTIVE_BOARD_EXTRA_BINS = $(if $(filter 1,$(DESK_INSTALL_BOARD_DRIVERS)),$(BOARD_EXTRA_BINS),)
-EWOK_BINS = $(ACTIVE_BOARD_EXTRA_BINS) deskd xdeskd audiod nsh deskhold deskvncd taskmgr desk-audio desk-video desk-3d ewok tcc
-ewokos: $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(addprefix $(EWOK_OUT)/,$(EWOK_BINS)) $(EWOK_OUT)/libtcc1.a
+EWOK_BINS = $(ACTIVE_BOARD_EXTRA_BINS) deskd xdeskd audiod nsh deskhold deskvncd taskmgr desk-audio desk-video desk-3d desk-sokol3d sokol3d-demo ewok tcc
+ewokos: $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EWOK_SOKOL_LIB) $(addprefix $(EWOK_OUT)/,$(EWOK_BINS)) $(EWOK_OUT)/libtcc1.a
 
 # ---------------------------------------------------------------------------
 # Deployment staging & disk image (all outputs under $(DEPLOY_OUT))
@@ -645,7 +687,7 @@ $(BASE_ROOTFS)/.stamp: $(BASE_RF_DEP)
 EWOK_CLI_ALIASES = app widget service skill window desktop pkg system
 EWOK_DRIVER_BINS = deskd xdeskd audiod
 EWOK_SBIN_BINS   = deskhold deskvncd
-EWOK_BIN_BINS    = nsh taskmgr desk-audio desk-video desk-3d ewok tcc
+EWOK_BIN_BINS    = nsh taskmgr desk-audio desk-video desk-3d desk-sokol3d sokol3d-demo ewok tcc
 
 # Guard against silently shadowing or colliding with any upstream EwokOS
 # command or app under /bin, /sbin, /drivers, or /apps (except explicit
@@ -684,14 +726,19 @@ check-collisions: $(BASE_ROOTFS)/.stamp
 
 # Stage shared C static libraries and public headers into EwokOS SDK_DIR
 # (matches ewokos/projects/{ewuikit,kllm,opengl} library staging convention).
-install-sdk: $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a
+install-sdk: $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EWOK_SOKOL_LIB)
 	mkdir -p "$(EWOKOS_SDK)/lib" "$(EWOKOS_SDK)/include/desk_os" "$(EWOKOS_SDK)/include/desk" "$(EWOKOS_SDK)/include/dui"
 	cp $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a "$(EWOKOS_SDK)/lib/"
 	cp -R $(PLATFORM_DIR)/include/desk_os/. "$(EWOKOS_SDK)/include/desk_os/"
 	cp -R $(PROTO_DIR)/include/desk/. "$(EWOKOS_SDK)/include/desk/"
 	cp -R $(LIBDESK_DIR)/include/desk/. "$(EWOKOS_SDK)/include/desk/"
 	cp -R $(LIBDUI_DIR)/include/. "$(EWOKOS_SDK)/include/"
-	@echo "[$(PROJECT_NAME)] staged libplatform.a, libdesk.a & libdui.a + headers into $(EWOKOS_SDK)"
+ifdef LIBSOKOL_OBJS
+	mkdir -p "$(EWOKOS_SDK)/include/sokol"
+	cp $(EWOK_SOKOL_LIB) "$(EWOKOS_SDK)/lib/"
+	cp -R $(LIBSOKOL_DIR)/include/sokol/. "$(EWOKOS_SDK)/include/sokol/"
+endif
+	@echo "[$(PROJECT_NAME)] staged desktop libraries and headers into $(EWOKOS_SDK)"
 
 deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	rm -rf $(OVERLAY)
@@ -734,6 +781,10 @@ deploy-rootfs: ewokos $(NSH_PRECOMPILE_BIN)
 	cp -R $(LIBDUI_DIR)/include/. $(OVERLAY)/usr/include/
 	cp $(EWOKOS_SDK)/lib/*.a $(OVERLAY)/usr/lib/
 	cp $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(OVERLAY)/usr/lib/
+ifdef LIBSOKOL_OBJS
+	cp -R $(LIBSOKOL_DIR)/include/. $(OVERLAY)/usr/include/
+	cp $(EWOK_SOKOL_LIB) $(OVERLAY)/usr/lib/
+endif
 	cp $(EWOK_OUT)/libtcc1.a $(OVERLAY)/usr/lib/tcc/
 	cp bin/tcc/include/*.h $(OVERLAY)/usr/lib/tcc/include/
 	./scripts/stage-media.sh "$(OVERLAY)/usr/media"
@@ -897,6 +948,50 @@ $(LINUX_OUT)/desk-3d: bin/media/desk_3d.c bin/media/ewok_pcm.h $(LINUX_OUT)/libd
 		bin/media/desk_3d.c $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
 		-lpthread -lm -o $@
 
+$(LINUX_OUT)/libsokol.a: $(LIBSOKOL_SRCS) $(LIBSOKOL_HDRS) $(SOKOL_VENDOR_DIR)/sokol_gfx.h $(SOKOL_VENDOR_DIR)/util/sokol_shape.h | $(LINUX_OUT)
+	@rm -f $@ $(LINUX_OUT)/sokol_*.o
+	@for f in $(LIBSOKOL_SRCS); do \
+		$(LINUX_CC) $(LINUX_CFLAGS) $(SOKOL_BACKEND_FLAGS) $(SOKOL_INC) -c "$$f" -o "$(LINUX_OUT)/sokol_$$(basename $$f .c).o" || exit 1; \
+	done
+	$(LINUX_AR) rcs $@ $(LINUX_OUT)/sokol_*.o
+
+$(LINUX_OUT)/desk-sokol3d: bin/media/desk_sokol3d.c bin/media/ewok_pcm.h bin/media/sokol_three_shm.h $(LINUX_OUT)/libsokol.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(SOKOL_BACKEND_FLAGS) $(SOKOL_INC) -Ibin/media $(LINUX_LDFLAGS) \
+		bin/media/desk_sokol3d.c $(LINUX_OUT)/libsokol.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+		-lpthread -lm -o $@
+
+# Explicit integration benchmark only; not part of the deployed image.
+$(LINUX_OUT)/sokol-window-bench: tests/sokol_window_bench.c bin/media/sokol_three_shm.h $(LINUX_OUT)/libsokol.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(SOKOL_INC) -Ibin/media $(LINUX_LDFLAGS) \
+		$(filter %.c %.a,$^) -lpthread -lm -o $@
+
+# A dynamic musl loader is required for dlopen of Vulkan/EGL. Keep this
+# binary separate so switching profiles cannot reuse a static archive.
+GPU_LINUX_TARGET ?= aarch64-unknown-linux-musl
+GPU_LINUX_LIB = $(BUILD)/sdesk-gpu/$(GPU_LINUX_TARGET)/release/libsdesk_gpu.a
+$(GPU_LINUX_LIB): $(GPU_DEPS)
+	$(GPU_BUILD) --target-dir $(BUILD)/sdesk-gpu --target $(GPU_LINUX_TARGET)
+
+$(LINUX_OUT)/desk-sokol3d-gpu: bin/media/desk_sokol3d.c bin/media/ewok_pcm.h bin/media/sokol_three_shm.h $(GPU_C_SRCS) $(LIBSOKOL_HDRS) $(GPU_LINUX_LIB) \
+        $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(GPU_CFLAGS) -Ibin/media -dynamic -Wl,--strip-debug \
+		$(filter %.c %.a,$^) -ldl -lunwind -lpthread -lm -o $@
+
+LINUX_SOKOL_BIN = $(LINUX_OUT)/desk-sokol3d$(if $(filter 1,$(SOKOL_GPU)),-gpu)
+
+$(LINUX_OUT)/sokol3d-demo: bin/sokol3d-demo/sokol3d_demo.c $(LINUX_OUT)/libsokol.a $(LIBSOKOL_HDRS) \
+        $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(SOKOL_BACKEND_FLAGS) $(SOKOL_INC) $(LINUX_LDFLAGS) \
+		bin/sokol3d-demo/sokol3d_demo.c $(LINUX_OUT)/libsokol.a $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+		-lpthread -lm -o $@
+
+$(LINUX_OUT)/sokol3d-demo-gpu: bin/sokol3d-demo/sokol3d_demo.c $(GPU_C_SRCS) $(LIBSOKOL_HDRS) $(GPU_LINUX_LIB) \
+        $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(GPU_CFLAGS) -dynamic -Wl,--strip-debug \
+		$(filter %.c %.a,$^) -ldl -lunwind -lpthread -lm -o $@
+
+LINUX_SOKOL_DEMO_BIN = $(LINUX_OUT)/sokol3d-demo$(if $(filter 1,$(SOKOL_GPU)),-gpu)
+
 $(LINUX_OUT)/desk-audio: bin/media/desk_audio.c bin/media/ewok_pcm.h $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
 	$(LINUX_CC) $(LINUX_CFLAGS) -Ibin/media $(LINUX_MINIMP3_INC) $(LINUX_LDFLAGS) \
 		bin/media/desk_audio.c $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
@@ -920,8 +1015,8 @@ $(LINUX_OUT)/nsh: $(NSH_PATCHES_STAMP) $(NSH_SRCS) $(LINUX_OUT)/libdui.a $(LINUX
 linux-nsh: linux-board-check $(LINUX_OUT)/nsh
 
 linux: linux-board-check $(LINUX_OUT)/deskd $(LINUX_OUT)/deskhold $(LINUX_OUT)/ewok $(LINUX_OUT)/nsh \
-       $(LINUX_OUT)/desk-3d $(LINUX_OUT)/desk-audio $(LINUX_OUT)/desk-video $(LINUX_OUT)/taskmgr
-	@echo "[$(BOARD)] built static $(LINUX_ZIG_TARGET) desktop stack in $(LINUX_OUT)"
+       $(LINUX_OUT)/desk-3d $(LINUX_SOKOL_BIN) $(LINUX_SOKOL_DEMO_BIN) $(LINUX_OUT)/desk-audio $(LINUX_OUT)/desk-video $(LINUX_OUT)/taskmgr
+	@echo "[$(BOARD)] built $(LINUX_ZIG_TARGET) desktop stack in $(LINUX_OUT) (renderer: $(LINUX_SOKOL_BIN))"
 
 linux-rootfs: linux $(NSH_PRECOMPILE_BIN)
 	rm -rf $(OVERLAY)
@@ -935,6 +1030,8 @@ linux-rootfs: linux $(NSH_PRECOMPILE_BIN)
 	cp $(LINUX_OUT)/ewok $(OVERLAY)/bin/ewok
 	cp $(LINUX_OUT)/nsh $(OVERLAY)/bin/nsh
 	cp $(LINUX_OUT)/desk-3d $(OVERLAY)/bin/desk-3d
+	cp $(LINUX_SOKOL_BIN) $(OVERLAY)/bin/desk-sokol3d
+	cp $(LINUX_SOKOL_DEMO_BIN) $(OVERLAY)/bin/sokol3d-demo
 	cp $(LINUX_OUT)/desk-audio $(OVERLAY)/bin/desk-audio
 	cp $(LINUX_OUT)/desk-video $(OVERLAY)/bin/desk-video
 	cp $(LINUX_OUT)/taskmgr $(OVERLAY)/bin/taskmgr
@@ -969,7 +1066,7 @@ linux-rootfs: linux $(NSH_PRECOMPILE_BIN)
 		cp -R "$(BOARD_LOCAL_OVERLAY)/." "$(OVERLAY)/"; \
 	fi
 	chmod 755 $(OVERLAY)/drivers/deskd $(OVERLAY)/sbin/deskhold $(OVERLAY)/bin/ewok $(OVERLAY)/bin/nsh \
-		$(OVERLAY)/bin/desk-3d $(OVERLAY)/bin/desk-audio $(OVERLAY)/bin/desk-video $(OVERLAY)/bin/taskmgr
+		$(OVERLAY)/bin/desk-3d $(OVERLAY)/bin/desk-sokol3d $(OVERLAY)/bin/sokol3d-demo $(OVERLAY)/bin/desk-audio $(OVERLAY)/bin/desk-video $(OVERLAY)/bin/taskmgr
 	@if [ -f "$(OVERLAY)/sbin/desk-init" ]; then chmod 755 "$(OVERLAY)/sbin/desk-init"; fi
 	chmod 777 $(OVERLAY)/etc/desk $(OVERLAY)/etc/desk/user-themes $(OVERLAY)/apps $(OVERLAY)/tmp
 	chmod 666 $(OVERLAY)/etc/desk/theme.json $(OVERLAY)/etc/desk/fonts.json $(OVERLAY)/etc/desk/session.json $(OVERLAY)/etc/desk/pkg.json $(OVERLAY)/etc/desk/ewok-agent.json

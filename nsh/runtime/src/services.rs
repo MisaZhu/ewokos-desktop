@@ -15,7 +15,8 @@ use nsh_platform_ewokos::services::ServiceRequest;
 use serde_json::{Value, json};
 
 use crate::desk_ffi::{
-    DeskConn, EwokDisplayInfo, SubCtlShm, gesture, spawn_detached, vfs_list, win_state, win_type,
+    DeskConn, EwokDisplayInfo, SubCtlShm, SubThreeShm, THREE_MAX_LIGHTS, THREE_MAX_NODES,
+    ThreeLightC, ThreeNodeC, gesture, spawn_detached, vfs_list, win_state, win_type,
     wm_policy,
 };
 use crate::hibernate;
@@ -25,6 +26,11 @@ static NEXT_SUB_SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn sub_ctl_map() -> &'static Mutex<HashMap<String, SubCtlShm>> {
     static MAP: OnceLock<Mutex<HashMap<String, SubCtlShm>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sub_three_map() -> &'static Mutex<HashMap<String, SubThreeShm>> {
+    static MAP: OnceLock<Mutex<HashMap<String, SubThreeShm>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1047,6 +1053,14 @@ pub fn dispatch_service(
             display_scale(display),
         ),
         "subsurface.cmd" => svc_subsurface_cmd(args, display_scale(display)),
+        "subsurface.uploadMesh" => ServiceOutcome {
+            reply: Ok(svc_subsurface_upload_mesh(args)),
+            action: None,
+        },
+        "subsurface.renderFrame" => ServiceOutcome {
+            reply: Ok(svc_subsurface_render_frame(args)),
+            action: None,
+        },
         "subsurface.status" => ServiceOutcome {
             reply: Ok(svc_subsurface_status(args)),
             action: None,
@@ -2377,6 +2391,7 @@ fn svc_subsurface_attach(
         "audio" => "/bin/desk-audio",
         "video" => "/bin/desk-video",
         "scene3d" | "3d" => "/bin/desk-3d",
+        "sokol3d" | "sokol" | "matrix3d" | "matrix" | "three3d" | "three" => "/bin/desk-sokol3d",
         _ => {
             return ServiceOutcome {
                 reply: Err(format!("unknown subsurface engine kind: {kind}")),
@@ -2424,6 +2439,12 @@ fn svc_subsurface_attach(
         && !media.is_empty()
     {
         argv.push(media.to_string());
+    }
+    if matches!(kind, "three3d" | "three") && args.get("underlay").and_then(Value::as_bool) == Some(true) {
+        if argv.len() == 6 {
+            argv.push("auto".to_string());
+        }
+        argv.push("--underlay".to_string());
     }
 
     let pid = spawn_detached(program, &argv);
@@ -2531,6 +2552,348 @@ pub fn cleanup_subsurface(ctl_id: &str) {
     let _ = send_subsurface_cmd(ctl_id, "quit");
     if let Ok(mut map) = sub_ctl_map().lock() {
         map.remove(ctl_id);
+    }
+    if let Ok(mut map) = sub_three_map().lock() {
+        map.remove(ctl_id);
+    }
+}
+
+fn ensure_three_shm(ctl_id: &str) -> Result<i32, String> {
+    let mut map = sub_three_map().lock().map_err(|_| "lock poisoned".to_string())?;
+    if let Some(existing) = map.get(ctl_id) {
+        return Ok(existing.shm_id);
+    }
+    let shm = SubThreeShm::create().ok_or_else(|| "ewok_three_shm_create failed".to_string())?;
+    let sid = shm.shm_id;
+    map.insert(ctl_id.to_string(), shm);
+    drop(map);
+    send_subsurface_cmd(ctl_id, &format!("three_shm {sid}"))?;
+    // Give desk-sokol3d one loop tick to attach SHM on very first upload.
+    crate::desk_ffi::sleep_ms(12);
+    Ok(sid)
+}
+
+fn json_f32_vec(v: Option<&Value>) -> Vec<f32> {
+    v.and_then(Value::as_array)
+        .map(|arr| arr.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
+        .unwrap_or_default()
+}
+
+fn json_f32_3(v: Option<&Value>, def: [f32; 3]) -> [f32; 3] {
+    if let Some(arr) = v.and_then(Value::as_array) && arr.len() >= 3 {
+        [
+            arr[0].as_f64().unwrap_or(def[0] as f64) as f32,
+            arr[1].as_f64().unwrap_or(def[1] as f64) as f32,
+            arr[2].as_f64().unwrap_or(def[2] as f64) as f32,
+        ]
+    } else {
+        def
+    }
+}
+
+/// Fast dependency-free Base64 decoder directly into a caller-provided byte slice.
+fn decode_base64_into(b64: &str, out: &mut [u8]) -> Option<usize> {
+    const LUT: [u8; 256] = {
+        let mut t = [0xFFu8; 256];
+        let mut i = 0u8;
+        while i < 26 {
+            t[(b'A' + i) as usize] = i;
+            t[(b'a' + i) as usize] = 26 + i;
+            i += 1;
+        }
+        let mut d = 0u8;
+        while d < 10 {
+            t[(b'0' + d) as usize] = 52 + d;
+            d += 1;
+        }
+        t[b'+' as usize] = 62;
+        t[b'/' as usize] = 63;
+        t
+    };
+    let bytes = b64.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return Some(0);
+    }
+    if len % 4 != 0 {
+        return None;
+    }
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let a = LUT[bytes[i] as usize];
+        let b = LUT[bytes[i + 1] as usize];
+        if a == 0xFF || b == 0xFF {
+            return None;
+        }
+        let c_raw = bytes[i + 2];
+        let d_raw = bytes[i + 3];
+        if i + 4 != len && (c_raw == b'=' || d_raw == b'=') {
+            return None;
+        }
+        if written >= out.len() {
+            return None;
+        }
+        out[written] = (a << 2) | (b >> 4);
+        written += 1;
+        if c_raw != b'=' {
+            let c = LUT[c_raw as usize];
+            if c == 0xFF || written >= out.len() {
+                return None;
+            }
+            out[written] = (b << 4) | (c >> 2);
+            written += 1;
+            if d_raw != b'=' {
+                let d = LUT[d_raw as usize];
+                if d == 0xFF || written >= out.len() {
+                    return None;
+                }
+                out[written] = (c << 6) | d;
+                written += 1;
+            }
+        } else if d_raw != b'=' {
+            return None;
+        }
+        i += 4;
+    }
+    Some(written)
+}
+
+fn svc_subsurface_upload_mesh(args: &Value) -> Value {
+    let Some(ctl_id) = args.get("id").and_then(Value::as_str) else {
+        return json!({ "ok": false, "error": "missing subsurface id" });
+    };
+    let Some(mesh_id) = args.get("meshId").and_then(Value::as_u64) else {
+        return json!({ "ok": false, "error": "missing meshId" });
+    };
+    let sid = match ensure_three_shm(ctl_id) {
+        Ok(id) => id,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+
+    let Ok(map) = sub_three_map().lock() else {
+        return json!({ "ok": false, "error": "lock poisoned" });
+    };
+    let Some(shm) = map.get(ctl_id) else {
+        return json!({ "ok": false, "error": "three shm missing" });
+    };
+
+    // Fast binary Base64 path: decodes directly into SHM with zero intermediate Vecs.
+    if let (Some(pos_b64), Some(idx_b64)) = (
+        args.get("posB64").and_then(Value::as_str),
+        args.get("idxB64").and_then(Value::as_str),
+    ) {
+        let nrm_b64 = args.get("nrmB64").and_then(Value::as_str);
+        let col_b64 = args.get("colB64").and_then(Value::as_str);
+        let res = shm.upload_mesh_with(
+            mesh_id as u32,
+            |s| {
+                let pos_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(s.pos.as_mut_ptr() as *mut u8, s.pos.len() * 4)
+                };
+                let pb = decode_base64_into(pos_b64, pos_bytes)
+                    .ok_or_else(|| "invalid posB64".to_string())?;
+                if pb % 12 != 0 {
+                    return Err("posB64 length not multiple of 12".to_string());
+                }
+                let vc = pb / 12;
+
+                if let Some(nb) = nrm_b64 {
+                    let nrm_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(s.nrm.as_mut_ptr() as *mut u8, s.nrm.len() * 4)
+                    };
+                    let got = decode_base64_into(nb, nrm_bytes)
+                        .ok_or_else(|| "invalid nrmB64".to_string())?;
+                    if got < vc * 12 {
+                        for i in (got / 12)..vc {
+                            s.nrm[i * 3] = 0.0;
+                            s.nrm[i * 3 + 1] = 1.0;
+                            s.nrm[i * 3 + 2] = 0.0;
+                        }
+                    }
+                } else {
+                    for i in 0..vc {
+                        s.nrm[i * 3] = 0.0;
+                        s.nrm[i * 3 + 1] = 1.0;
+                        s.nrm[i * 3 + 2] = 0.0;
+                    }
+                }
+
+                if let Some(cb) = col_b64 {
+                    let col_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(s.col.as_mut_ptr() as *mut u8, s.col.len() * 4)
+                    };
+                    let got = decode_base64_into(cb, col_bytes)
+                        .ok_or_else(|| "invalid colB64".to_string())?;
+                    s.has_colors = if got >= vc * 12 { 1 } else { 0 };
+                } else {
+                    s.has_colors = 0;
+                }
+
+                let idx_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(s.idx.as_mut_ptr() as *mut u8, s.idx.len() * 2)
+                };
+                let ib = decode_base64_into(idx_b64, idx_bytes)
+                    .ok_or_else(|| "invalid idxB64".to_string())?;
+                if ib % 2 != 0 {
+                    return Err("idxB64 length not multiple of 2".to_string());
+                }
+                Ok((vc, ib / 2))
+            },
+            || {
+                let _ = send_subsurface_cmd(ctl_id, &format!("three_shm {sid}"));
+            },
+        );
+        return match res {
+            Ok((vc, ic)) => json!({ "ok": true, "meshId": mesh_id, "verts": vc, "tris": ic / 3 }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        };
+    }
+
+    // Legacy JSON array fallback.
+    let positions = json_f32_vec(args.get("positions"));
+    let normals = json_f32_vec(args.get("normals"));
+    let colors = args.get("colors").and_then(Value::as_array).map(|arr| {
+        arr.iter().map(|x| x.as_f64().unwrap_or(1.0) as f32).collect::<Vec<f32>>()
+    });
+    let indices: Vec<u16> = args
+        .get("indices")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(|x| x.as_u64().unwrap_or(0) as u16).collect())
+        .unwrap_or_default();
+
+    let res = shm.upload_mesh(
+        mesh_id as u32,
+        &positions,
+        &normals,
+        colors.as_deref(),
+        &indices,
+        || {
+            let _ = send_subsurface_cmd(ctl_id, &format!("three_shm {sid}"));
+        },
+    );
+    match res {
+        Ok(()) => json!({ "ok": true, "meshId": mesh_id, "verts": positions.len() / 3, "tris": indices.len() / 3 }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// Fast path for an already attached surface. Never allocate SHM or wait for
+/// renderer startup while borrowing a QuickJS buffer on the engine thread.
+pub(crate) fn submit_three_bytes(ctl_id: &str, packet: &[u8]) -> bool {
+    let Ok(map) = sub_three_map().try_lock() else { return false };
+    let Some(shm) = map.get(ctl_id) else { return false };
+    shm.is_attached() && shm.submit_frame_with(|frame| frame.import_bytes(packet)).is_some()
+}
+
+fn svc_subsurface_render_frame(args: &Value) -> Value {
+    let Some(ctl_id) = args.get("id").and_then(Value::as_str) else {
+        return json!({ "ok": false, "error": "missing subsurface id" });
+    };
+    if let Err(e) = ensure_three_shm(ctl_id) {
+        return json!({ "ok": false, "error": e });
+    }
+
+    let Ok(map) = sub_three_map().lock() else {
+        return json!({ "ok": false, "error": "lock poisoned" });
+    };
+    let Some(shm) = map.get(ctl_id) else {
+        return json!({ "ok": false, "error": "three shm missing" });
+    };
+    if !shm.is_attached() {
+        let _ = send_subsurface_cmd(ctl_id, &format!("three_shm {}", shm.shm_id));
+    }
+
+    let cam = args.get("camera");
+    let count = shm.submit_frame_with(|frame| {
+        frame.cam_pos = json_f32_3(cam.and_then(|c| c.get("pos")), [0.0, 2.2, 2.6]);
+        frame.cam_target = json_f32_3(cam.and_then(|c| c.get("target")), [0.0, 0.6, 0.0]);
+        frame.cam_up = json_f32_3(cam.and_then(|c| c.get("up")), [0.0, 1.0, 0.0]);
+        frame.fov_deg = cam.and_then(|c| c.get("fov")).and_then(Value::as_f64).unwrap_or(45.0) as f32;
+        frame.znear = cam.and_then(|c| c.get("near")).and_then(Value::as_f64).unwrap_or(0.05) as f32;
+        frame.zfar = cam.and_then(|c| c.get("far")).and_then(Value::as_f64).unwrap_or(80.0) as f32;
+        frame.bg_top_argb = args.get("bgTop").and_then(Value::as_u64).unwrap_or(0xFF10_223A) as u32;
+        frame.bg_bottom_argb = args.get("bgBottom").and_then(Value::as_u64).unwrap_or(0xFF07_111E) as u32;
+        frame.show_grid = if args.get("showGrid").and_then(Value::as_bool).unwrap_or(false) { 1 } else { 0 };
+        frame.time_sec = args.get("time").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        frame.ambient_sky = json_f32_3(args.get("ambientSky"), [0.42, 0.50, 0.62]);
+        frame.ambient_ground = json_f32_3(args.get("ambientGround"), [0.22, 0.17, 0.14]);
+        for l in &mut frame.lights {
+            l.enabled = 0;
+        }
+        if let Some(larr) = args.get("lights").and_then(Value::as_array) {
+            for (i, l) in larr.iter().take(THREE_MAX_LIGHTS).enumerate() {
+                frame.lights[i] = ThreeLightC {
+                    enabled: 1,
+                    dir: json_f32_3(l.get("dir"), [-0.5, 0.8, 0.4]),
+                    color: json_f32_3(l.get("color"), [1.0, 0.95, 0.86]),
+                    intensity: l.get("intensity").and_then(Value::as_f64).unwrap_or(1.1) as f32,
+                };
+            }
+        }
+
+        // Fast binary Base64 path: decodes 104-byte ThreeNodeC records directly into SHM.
+        if let Some(nodes_b64) = args.get("nodesB64").and_then(Value::as_str) {
+            let node_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    frame.nodes.as_mut_ptr() as *mut u8,
+                    frame.nodes.len() * std::mem::size_of::<ThreeNodeC>(),
+                )
+            };
+            if let Some(written) = decode_base64_into(nodes_b64, node_bytes) {
+                if written % size_of::<ThreeNodeC>() != 0 {
+                    return false;
+                }
+                let n = written / size_of::<ThreeNodeC>();
+                for node in &mut frame.nodes[..n] {
+                    node.opacity = node.opacity.clamp(0.0, 1.0);
+                }
+                frame.node_count = n as u32;
+                return true;
+            }
+            return false;
+        }
+
+        // Legacy JSON tuple fallback.
+        let mut count = 0usize;
+        if let Some(narr) = args.get("nodes").and_then(Value::as_array) {
+            for n in narr.iter().take(THREE_MAX_NODES) {
+                let Some(arr) = n.as_array() else { continue };
+                if arr.len() < 27 {
+                    continue;
+                }
+                let mut m = [0.0f32; 16];
+                for k in 0..16 {
+                    m[k] = arr[3 + k].as_f64().unwrap_or(0.0) as f32;
+                }
+                frame.nodes[count] = ThreeNodeC {
+                    mesh_id: arr[0].as_u64().unwrap_or(0) as u16,
+                    shade: arr[1].as_u64().unwrap_or(0) as u8,
+                    flags: arr[2].as_u64().unwrap_or(0) as u8,
+                    matrix: m,
+                    albedo: [
+                        arr[19].as_f64().unwrap_or(1.0) as f32,
+                        arr[20].as_f64().unwrap_or(1.0) as f32,
+                        arr[21].as_f64().unwrap_or(1.0) as f32,
+                    ],
+                    emissive: [
+                        arr[22].as_f64().unwrap_or(0.0) as f32,
+                        arr[23].as_f64().unwrap_or(0.0) as f32,
+                        arr[24].as_f64().unwrap_or(0.0) as f32,
+                    ],
+                    metallic: arr[25].as_f64().unwrap_or(0.05) as f32,
+                    roughness: arr[26].as_f64().unwrap_or(0.75) as f32,
+                    opacity: arr.get(27).and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                };
+                count += 1;
+            }
+        }
+        frame.node_count = count as u32;
+        true
+    });
+    match count {
+        Some(n) => json!({ "ok": true, "nodes": n }),
+        None => json!({ "ok": false, "error": "invalid nodesB64" }),
     }
 }
 
@@ -3475,5 +3838,23 @@ mod tests {
         assert!(!is_safe_fs_read_path("/dev"));
         assert!(!is_safe_fs_read_path("/dev/mouse0"));
         assert!(!is_safe_fs_read_path("/dev/desk"));
+    }
+
+    #[test]
+    fn decode_base64_into_handles_binary_padding_and_bounds() {
+        let mut out = [0u8; 16];
+        assert_eq!(decode_base64_into("", &mut out), Some(0));
+        // "AAECAw==" -> [0, 1, 2, 3]
+        assert_eq!(decode_base64_into("AAECAw==", &mut out), Some(4));
+        assert_eq!(&out[..4], &[0, 1, 2, 3]);
+        // "AQIDBAU=" -> [1, 2, 3, 4, 5]
+        assert_eq!(decode_base64_into("AQIDBAU=", &mut out), Some(5));
+        assert_eq!(&out[..5], &[1, 2, 3, 4, 5]);
+        // Reject invalid length, invalid characters, and buffer overflow.
+        assert_eq!(decode_base64_into("abc", &mut out), None);
+        assert_eq!(decode_base64_into("!!!=", &mut out), None);
+        assert_eq!(decode_base64_into("AA==AQID", &mut out), None);
+        let mut tiny = [0u8; 2];
+        assert_eq!(decode_base64_into("AAECAw==", &mut tiny), None);
     }
 }

@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/matrix3d-skill",
+  "version": "1.0.0",
+  "description": "Control 3D Matrix Digital Rain camera modes, optical Depth-of-Field focal distance, aperture blur, color palette, and speed.",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.Matrix3d",
+      "type": "skill",
+      "name": "matrix3d",
+      "entry": "SKILL.md",
+      "description": "Control 3D Matrix Digital Rain camera modes, optical Depth-of-Field focal distance, aperture blur, color palette, and speed."
+    }
+  ]
+}

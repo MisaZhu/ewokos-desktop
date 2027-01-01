@@ -2329,10 +2329,16 @@ impl MultiAppRuntime {
                         }
                         RuntimeAction::TrackSubsurface { ctl_id } => {
                             if !app.subsurfaces.contains(&ctl_id) {
+                                app.host.handle_bytes(
+                                    "ewok.subsurface.renderFrame",
+                                    &ctl_id,
+                                    crate::services::submit_three_bytes,
+                                );
                                 app.subsurfaces.push(ctl_id);
                             }
                         }
                         RuntimeAction::UntrackSubsurface { ctl_id } => {
+                            app.host.remove_bytes_handler("ewok.subsurface.renderFrame", &ctl_id);
                             app.subsurfaces.retain(|s| s != &ctl_id);
                         }
                         RuntimeAction::TrackTerm { sid } => {

@@ -1282,3 +1282,88 @@ void ewok_sub_ctl_destroy(int32_t shm_id, void* ptr) {
 #endif
     }
 }
+
+/* ---- Zero-copy 2 MiB Three.js Core -> libsokol Scene SHM channel -------- */
+#include "../../../bin/media/sokol_three_shm.h"
+#define EWOK_THREE_SHM_MAGIC_C EWOK_THREE_SHM_MAGIC
+#define EWOK_THREE_SHM_SIZE_C  EWOK_THREE_SHM_SIZE
+
+static sub_ctl_slot_t g_three_shms[8];
+
+void* ewok_three_shm_create(int32_t* out_shm_id) {
+    if (out_shm_id == NULL) return NULL;
+    *out_shm_id = -1;
+    for (int i = 0; i < 8; i++) {
+        if (g_three_shms[i].used) continue;
+#if defined(DESK_OS_EWOKOS)
+        if (desk_os_shm_alloc(EWOK_THREE_SHM_SIZE_C, &g_three_shms[i].shm) != 0)
+            return NULL;
+        g_three_shms[i].used = true;
+        memset(g_three_shms[i].shm.ptr, 0, EWOK_THREE_SHM_SIZE_C);
+        *(uint32_t*)g_three_shms[i].shm.ptr = EWOK_THREE_SHM_MAGIC_C;
+        __sync_synchronize();
+        *out_shm_id = g_three_shms[i].shm.id;
+        return g_three_shms[i].shm.ptr;
+#else
+        static uint32_t s_three_seq = 0u;
+        int32_t id = -1;
+        char path[96];
+        int fd = -1;
+        for (int attempt = 0; attempt < 256 && fd < 0; attempt++) {
+            id = (int32_t)((((uint32_t)getpid() & 0x3FFFFFu) << 8) | ((++s_three_seq) & 0xFFu));
+            snprintf(path, sizeof(path), "/tmp/desk-sub-three-%d.shm", (int)id);
+            fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0 && errno != EEXIST) break;
+        }
+        if (fd < 0) return NULL;
+        if (ftruncate(fd, (off_t)EWOK_THREE_SHM_SIZE_C) != 0) {
+            close(fd);
+            unlink(path);
+            return NULL;
+        }
+        void* p = mmap(NULL, EWOK_THREE_SHM_SIZE_C, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED || p == NULL) {
+            unlink(path);
+            return NULL;
+        }
+        memset(p, 0, EWOK_THREE_SHM_SIZE_C);
+        *(uint32_t*)p = EWOK_THREE_SHM_MAGIC_C;
+        __sync_synchronize();
+        g_three_shms[i].used = true;
+        g_three_shms[i].id = id;
+        g_three_shms[i].ptr = p;
+        strncpy(g_three_shms[i].path, path, sizeof(g_three_shms[i].path) - 1u);
+        g_three_shms[i].path[sizeof(g_three_shms[i].path) - 1u] = '\0';
+        *out_shm_id = id;
+        return p;
+#endif
+    }
+    return NULL;
+}
+
+void ewok_three_shm_destroy(int32_t shm_id, void* ptr) {
+    for (int i = 0; i < 8; i++) {
+#if defined(DESK_OS_EWOKOS)
+        if (g_three_shms[i].used && (g_three_shms[i].shm.ptr == ptr || g_three_shms[i].shm.id == shm_id)) {
+            desk_os_shm_free(&g_three_shms[i].shm);
+            g_three_shms[i].used = false;
+            return;
+        }
+#else
+        if (g_three_shms[i].used && (g_three_shms[i].ptr == ptr || g_three_shms[i].id == shm_id)) {
+            if (g_three_shms[i].ptr != NULL) {
+                munmap(g_three_shms[i].ptr, EWOK_THREE_SHM_SIZE_C);
+                g_three_shms[i].ptr = NULL;
+            }
+            if (g_three_shms[i].path[0] != '\0') {
+                unlink(g_three_shms[i].path);
+                g_three_shms[i].path[0] = '\0';
+            }
+            g_three_shms[i].id = -1;
+            g_three_shms[i].used = false;
+            return;
+        }
+#endif
+    }
+}

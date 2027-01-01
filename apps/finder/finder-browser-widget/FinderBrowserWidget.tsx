@@ -406,7 +406,7 @@ interface LaunchSpec {
 }
 
 /** Native Desk GUI binaries under /bin (excludes pure CLI tools). */
-const DESK_GUI_BINS = new Set(["taskmgr"]);
+const DESK_GUI_BINS = new Set(["taskmgr", "sokol3d-demo"]);
 
 /** Non-runnable asset/source file extensions inside /apps subtrees. */
 const NON_EXEC_EXTS = [

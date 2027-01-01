@@ -1738,6 +1738,39 @@ void ewok_sub_ctl_destroy(int32_t shm_id, void* ptr) {
         shmctl(shm_id, IPC_RMID, NULL);
 }
 
+#include "../../../bin/media/sokol_three_shm.h"
+
+void* ewok_three_shm_create(int32_t* out_shm_id) {
+    static uint32_t seq = 1;
+    if (out_shm_id == NULL) return NULL;
+    *out_shm_id = -1;
+    for (int i = 0; i < 16; i++) {
+        uint32_t s = seq++;
+        key_t key = (key_t)(0x33544852u + (((uint32_t)getpid() & 0xffffu) << 16) + (s & 0xffffu));
+        if (key == 0 || key == IPC_PRIVATE) key = (key_t)(s | 1u);
+        int32_t id = shmget(key, (int)EWOK_THREE_SHM_SIZE, 0666 | IPC_CREAT | IPC_EXCL);
+        if (id > 0) {
+            void* p = shmat(id, NULL, 0);
+            if (p != NULL && p != (void*)-1) {
+                memset(p, 0, EWOK_THREE_SHM_SIZE);
+                *(uint32_t*)p = EWOK_THREE_SHM_MAGIC;
+                __sync_synchronize();
+                *out_shm_id = id;
+                return p;
+            }
+            shmctl(id, IPC_RMID, NULL);
+        }
+    }
+    return NULL;
+}
+
+void ewok_three_shm_destroy(int32_t shm_id, void* ptr) {
+    if (ptr != NULL && ptr != (void*)-1)
+        shmdt(ptr);
+    if (shm_id > 0)
+        shmctl(shm_id, IPC_RMID, NULL);
+}
+
 /* ---- Real Device Control (/dev/net0, /dev/wl0, /dev/bt0) & Sockets ------- */
 
 int32_t ewok_dev_exists(const char* dev_path) {

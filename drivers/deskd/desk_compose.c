@@ -1625,7 +1625,12 @@ static void blit_surface_scaled_op(const surface_t* s, int32_t dx, int32_t dy,
         };
         int64_t area = (int64_t)(x1 - x0) * (int64_t)(y1 - y0);
         uint64_t blt0 = perf_now_us();
-        if (area >= 65536) {
+#ifdef SDESK_NATIVE_CPU
+        const int64_t mt_area_min = 300000;
+#else
+        const int64_t mt_area_min = 65536;
+#endif
+        if (area >= mt_area_min) {
             desk_mt_parallel_rows(y0, y1, 16, blit_1to1_strip, &job);
         } else {
             blit_1to1_strip(y0, y1, &job);
@@ -1666,7 +1671,12 @@ static void blit_surface_scaled_op(const surface_t* s, int32_t dx, int32_t dy,
         .clip_rr   = clip_rr,
         .rr_radius = rr_radius,
     };
-    if ((int64_t)n * (int64_t)(y1 - y0) >= 65536) {
+#ifdef SDESK_NATIVE_CPU
+    const int64_t mt_area_min = 300000;
+#else
+    const int64_t mt_area_min = 65536;
+#endif
+    if ((int64_t)n * (int64_t)(y1 - y0) >= mt_area_min) {
         desk_mt_parallel_rows(y0, y1, 16, blit_scaled_strip, &sjob);
     } else {
         blit_scaled_strip(y0, y1, &sjob);
@@ -1730,7 +1740,12 @@ static void blit_surface_over_bg(const surface_t* s, int32_t dx, int32_t dy,
     };
     int64_t area = (int64_t)(x1 - x0) * (int64_t)(y1 - y0);
     uint64_t blt0 = perf_now_us();
-    if (area >= 65536) {
+#ifdef SDESK_NATIVE_CPU
+    const int64_t mt_area_min = 300000;
+#else
+    const int64_t mt_area_min = 65536;
+#endif
+    if (area >= mt_area_min) {
         desk_mt_parallel_rows(y0, y1, 16, blit_1to1_strip, &job);
     } else {
         blit_1to1_strip(y0, y1, &job);

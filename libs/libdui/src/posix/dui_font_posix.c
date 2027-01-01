@@ -558,7 +558,14 @@ bool dui_font_be_rasterize(dui_font_face_t* face, uint32_t px,
         return false;
 
     float scale = (float)px / (float)face->units_per_em;
-    out->advance_64 = (int32_t)(glyph_advance(face, gid) * scale * 64.0f + 0.5f);
+    /* Match FreeType light-autohint grid-fit (`FT_PIX_ROUND_LONG`:
+     * `(adv_64 + 32) & ~63`), which both EwokOS `fontd` and `nsh` layout
+     * (`nsh/platform/src/text.rs`) use for horizontal advance. Keeping
+     * unhinted fractional advances (e.g. 6.5px vs 7.0px at 13px Sarasa Mono)
+     * causes progressive text/cursor drift in `<Terminal>` and text inputs. */
+    int32_t raw_adv_64 = (int32_t)((double)glyph_advance(face, gid) * (double)px /
+            (double)face->units_per_em * 64.0 + 0.5);
+    out->advance_64 = (raw_adv_64 + 32) & ~63;
     out->ascender_64 = (int32_t)((float)face->ascender * scale * 64.0f + 0.5f);
     float lh = (float)(face->ascender - face->descender + face->line_gap) * scale;
     out->height_64 = (int32_t)(lh * 64.0f + 0.5f);

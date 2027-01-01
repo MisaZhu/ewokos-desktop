@@ -71,7 +71,9 @@ conflicts=0
 for p in "${PATCHES[@]}"; do
     name="$(basename "$p")"
     # 1) Already applied? (reverse dry-run succeeds cleanly without fuzz issues)
-    if patch -d "$NSH_DIR" -p1 -R --batch --dry-run -s < "$p" >/dev/null 2>&1; then
+    # Without --forward BSD patch can silently undo -R in batch mode, reporting
+    # even a missing patch as applied (leaving runtime APIs unavailable).
+    if patch -d "$NSH_DIR" -p1 -R --forward --batch --dry-run -s < "$p" >/dev/null 2>&1; then
         echo "  [applied]  $name"
         continue
     fi

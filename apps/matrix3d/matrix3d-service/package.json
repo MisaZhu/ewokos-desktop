@@ -1,0 +1,39 @@
+{
+  "name": "@ewok/matrix3d-service",
+  "version": "1.0.0",
+  "description": "Headless Sokol 3D Matrix Digital Rain subsurface controller (camera modes, optical DoF, focus depth, palette, density, speed)",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.Matrix3d",
+      "type": "service",
+      "name": "Matrix 3D Service",
+      "entry": "Matrix3dService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Headless Sokol 3D Matrix Digital Rain subsurface controller (camera modes, optical DoF, focus depth, palette, density, speed)",
+      "capabilities": {
+        "host": [
+          "ewok.gpu.info",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      },
+      "actions": [
+        { "key": "setCamMode", "description": "Switch 3D camera mode (0=Fly, 1=Orbit, 2=Bullet-Time, 3=Tunnel)" },
+        { "key": "setPalette", "description": "Switch phosphor color palette (0=Green, 1=Cyan, 2=Red)" },
+        { "key": "setFocus", "description": "Set optical Depth-of-Field focal distance (2.0..20.0)" },
+        { "key": "setDof", "description": "Set optical Depth-of-Field aperture strength (0.0..2.5)" },
+        { "key": "setSpeed", "description": "Set rain fall speed multiplier (0.1..3.0)" },
+        { "key": "setDensity", "description": "Set active 3D stream count (40..180)" },
+        { "key": "orbit", "description": "Steer camera look/orbit by (dx, dy)" },
+        { "key": "toggleFreeze", "description": "Freeze or resume falling streams" },
+        { "key": "toggleGrid", "description": "Toggle 3D perspective depth floor grid" },
+        { "key": "cycleRefresh", "description": "Cycle target refresh rate (60 / 120 / MAX)" },
+        { "key": "reset", "description": "Reset camera & optical depth parameters" }
+      ]
+    }
+  ]
+}

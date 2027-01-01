@@ -48,8 +48,8 @@
 #define VNC_DEFAULT_PASS   "ewokos"
 #define VNC_TILE_SIZE      32
 #define VNC_PTR_PACE_US    16000u            /* ~60 Hz pointer motion coalescing */
-#define VNC_BW_BUDGET_BPS  (350u * 1024u)    /* keep SDIO Wi-Fi/wland well below saturation */
-#define VNC_BW_MAX_US      180000u           /* pace huge >60 KB drag/resize frames cleanly */
+#define VNC_BW_BUDGET_BPS  (1200u * 1024u)   /* smooth 15-20+ fps over SDIO Wi-Fi without saturation */
+#define VNC_BW_MAX_US      66000u            /* cap large-frame pacing to ~15 fps instead of 5.5 fps */
 #define VNC_MAX_RECT_H     256
 #define VNC_RX_CAP         65536
 #define VNC_MAX_CUT_TEXT   (16u * 1024u * 1024u)
