@@ -77,13 +77,26 @@ export class CanyonGuardWorld {
   constructor() {
     const { world, root, game } = this.battle;
     batchStaticMeshes(world);
+    const staticFoliageParents = new Set<any>();
     world.traverse((mesh) => {
       if (mesh.material?.userData?.wind) {
         mesh.matrixAutoUpdate = false;
         this.foliage.push(mesh);
-        if (!mesh.castShadow) this.freeFoliage.push(mesh);
+        if (!mesh.castShadow) {
+          this.freeFoliage.push(mesh);
+        } else if (!mesh.material.transparent && mesh.renderOrder === 0) {
+          mesh.userData._sokolStatic = true;
+          (mesh as any)._sokolStatic = true;
+          if (mesh.parent) staticFoliageParents.add(mesh.parent);
+        }
       }
     });
+    for (const grp of staticFoliageParents) {
+      if (grp !== world && grp.children.length > 0 && grp.children.every((c: any) => c._sokolStatic === true)) {
+        grp.userData._sokolStatic = true;
+        grp._sokolStatic = true;
+      }
+    }
     // Spatial host fill after the widget's 0.38 hemisphere attenuation.
     const fillLight = new THREE.HemisphereLight(0xfffaff, 0x9797b0, 1.65 * 0.38);
     fillLight.matrixAutoUpdate = false;
@@ -204,20 +217,33 @@ export class CanyonGuardWorld {
     this.battle.setGpuAccel?.(gpu);
   }
 
+  public readonly renderTarget = new THREE.Vector3(0, TOP - 0.14, 0.04);
+  private lastShakeX = 0;
+  private lastShakeY = 0;
+  private lastShakeZ = 0;
+
   public update(rawDt: number) {
     const dt = clamp(rawDt, 0, 0.1);
     this.messageTime -= dt;
+    let camDirty = false;
     if (this.autoSpin) {
       this.yaw += dt * 0.2;
-      this.updateCamera();
+      camDirty = true;
     }
     this.battle.tick(dt, this.camera);
-    // Shear the static batches around the ground plane without re-uploading
-    // geometry; the same matrix drives lighting and the shadow pass.
-    // On pure-SW CPU rasterizers, keep shadow-casting trees/bushes static so
-    // they stay in the static shadow map & vertex cache, while grass still sways.
+    const sh = this.battle.shake;
+    if (sh && (sh.x !== this.lastShakeX || sh.y !== this.lastShakeY || sh.z !== this.lastShakeZ)) {
+      this.lastShakeX = sh.x;
+      this.lastShakeY = sh.y;
+      this.lastShakeZ = sh.z;
+      camDirty = true;
+    }
+    if (camDirty) this.updateCamera();
+    // Shear non-shadow grass batches around the ground plane without
+    // re-uploading geometry; keeping shadow-casting trees/bushes static lets
+    // every backend reuse the cached 1024x1024 static shadow map across frames.
     const tBase = this.getTimeSec() * 1.8;
-    const foliage = this.gpuAccel ? this.foliage : this.freeFoliage;
+    const foliage = this.freeFoliage;
     for (let i = 0; i < foliage.length; i++) {
       const m = foliage[i];
       const t = tBase + i * 1.27;
@@ -279,12 +305,16 @@ export class CanyonGuardWorld {
   public updateCamera(): void {
     const cp = Math.cos(this.pitch);
     const sp = Math.sin(this.pitch);
+    const sx = this.lastShakeX;
+    const sy = this.lastShakeY;
+    const sz = this.lastShakeZ;
+    this.renderTarget.set(this.camTarget.x - sx, this.camTarget.y - sy, this.camTarget.z - sz);
     this.camera.position.set(
-      this.camTarget.x + Math.sin(this.yaw) * cp * this.dist,
-      this.camTarget.y + sp * this.dist,
-      this.camTarget.z + Math.cos(this.yaw) * cp * this.dist,
+      this.renderTarget.x + Math.sin(this.yaw) * cp * this.dist,
+      this.renderTarget.y + sp * this.dist,
+      this.renderTarget.z + Math.cos(this.yaw) * cp * this.dist,
     );
-    this.camera.lookAt(this.camTarget);
+    this.camera.lookAt(this.renderTarget);
     this.camera.updateMatrix();
     this.camera.updateMatrixWorld(true);
   }

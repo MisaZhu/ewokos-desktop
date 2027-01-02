@@ -14,6 +14,7 @@ static void append_entity_json(jbuf_t* b, const ewok_entity_t* e) {
     jbuf_putc(b, '{');
     jbuf_json_kv_str(b, "id", e->id, false);
     jbuf_json_kv_str(b, "type", e->type, true);
+    jbuf_json_kv_str(b, "appType", e->app_type[0] ? e->app_type : "nsh", true);
     if (e->short_id[0]) jbuf_json_kv_str(b, "shortId", e->short_id, true);
     jbuf_json_kv_str(b, "name", e->name, true);
     jbuf_json_kv_str(b, "package", e->pkg_name, true);

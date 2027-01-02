@@ -400,13 +400,13 @@ interface EntryVisual {
 }
 
 interface LaunchSpec {
-  kind: "nsh" | "native";
+  kind: "nsh" | "rust" | "c" | "native";
   app: string;
   label: string;
 }
 
 /** Native Desk GUI binaries under /bin (excludes pure CLI tools). */
-const DESK_GUI_BINS = new Set(["taskmgr", "sokol3d-demo"]);
+const DESK_GUI_BINS = new Set(["taskmgr"]);
 
 /** Non-runnable asset/source file extensions inside /apps subtrees. */
 const NON_EXEC_EXTS = [
@@ -434,11 +434,14 @@ function describeEntry(
   if (entry.kind === "dir") {
     const full = joinPath(dirPath, entry.name);
     const bundle = bundles?.[full];
-    if (bundle?.kind === "nsh") {
-      return { icon: ICONS.apps, badge: "NSH", kindLabel: "NSH App", color: pal.orange, fill: pal.orangeFill };
+    if (bundle?.kind === "rust") {
+      return { icon: ICONS.apps, badge: "RUST", kindLabel: "RUST", color: pal.purple, fill: pal.purpleFill };
     }
-    if (bundle?.kind === "native") {
-      return { icon: ICONS.apps, badge: "APP", kindLabel: "EwokOS App", color: pal.green, fill: pal.greenFill };
+    if (bundle?.kind === "nsh") {
+      return { icon: ICONS.apps, badge: "NSH", kindLabel: "NSH", color: pal.orange, fill: pal.orangeFill };
+    }
+    if (bundle?.kind === "c" || bundle?.kind === "native") {
+      return { icon: ICONS.apps, badge: "C", kindLabel: "C", color: pal.green, fill: pal.greenFill };
     }
     return {
       icon: ICONS.folder,

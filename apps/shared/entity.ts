@@ -18,6 +18,8 @@ export interface EntityRecord {
   description: string;
   shortId?: string;
   role?: "app" | "shell" | "widget";
+  appType?: "nsh" | "rust" | "c";
+  native?: boolean;
   icon?: string;
   accent?: string;
   category?: string;

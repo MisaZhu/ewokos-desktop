@@ -363,6 +363,8 @@ pub struct ViewTree {
     pub window_commands: Vec<(NodeId, DesktopCommand)>,
     /// Window roots deleted since the host last looked.
     pub closed_windows: Vec<NodeId>,
+    /// True once any node in this tree has registered an [`EventKind::MouseDown`] listener.
+    pub has_mouse_down_listener: bool,
 }
 
 impl ViewTree {
@@ -388,6 +390,7 @@ impl ViewTree {
             window_roots: HashSet::new(),
             window_commands: Vec::new(),
             closed_windows: Vec::new(),
+            has_mouse_down_listener: false,
         }
     }
 
@@ -698,6 +701,9 @@ impl ViewTree {
                 touched.push(id);
             }
             MountItem::Events { id, events } => {
+                if events.contains(EventKind::MouseDown) {
+                    self.has_mouse_down_listener = true;
+                }
                 if let Some(node) = self.nodes.get_mut(&id) {
                     node.events = events;
                 }

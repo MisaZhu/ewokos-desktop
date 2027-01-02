@@ -334,6 +334,8 @@ static inline int32_t resize_corner_sz(void) {
 
 /* ---- shared globals ------------------------------------------------------- */
 extern desk_theme_t g_th;
+extern desk_theme_t g_th_dark;
+extern desk_theme_t g_th_light;
 extern uint32_t g_scale;
 extern server_t g_srv;
 extern bool     g_g2d_available;

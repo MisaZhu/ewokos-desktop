@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/rust-service-demo",
+  "version": "0.1.0",
+  "description": "Zero-NSH native Rust background service & CLI demo",
+  "entities": [
+    {
+      "id": "os.service.RustServiceDemo",
+      "type": "service",
+      "appType": "rust",
+      "shortId": "rust-service-demo",
+      "name": "Rust Service Demo",
+      "entry": "rust-service-demo"
+    }
+  ]
+}

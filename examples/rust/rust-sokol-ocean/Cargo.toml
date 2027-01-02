@@ -1,0 +1,22 @@
+[package]
+name = "rust-sokol-ocean"
+version = "0.1.0"
+edition = "2024"
+description = "Physically-based GPU Ocean Waves, Lighting & Shadows in Pure Rust over libsokol"
+publish = false
+
+[lib]
+name = "rust_sokol_ocean"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "rust-sokol-ocean"
+path = "src/main.rs"
+
+[dependencies]
+ewok-rt = { path = "../../../rust/ewok-rt" }
+ewok-desk = { path = "../../../rust/ewok-desk" }
+ewok-sokol = { path = "../../../rust/ewok-sokol" }
+
+[lints]
+workspace = true

@@ -38,7 +38,7 @@ crypto = ["nsh-engine/crypto", "nsh-platform-ewokos/crypto"]
 updater = ["nsh-engine/updater", "nsh-platform-ewokos/updater"]
 
 [dependencies]
-nsh-platform-ewokos = { path = "../platform", default-features = false }
+nsh-platform-ewokos = { path = "../platform", default-features = false, features = ["dynamic-font", "raster-image"] }
 nsh-core.workspace = true
 nsh-base = { workspace = true, default-features = false }
 nsh-engine = { workspace = true, default-features = false, features = ["js-core"] }

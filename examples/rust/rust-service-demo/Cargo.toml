@@ -1,0 +1,20 @@
+[package]
+name = "rust-service-demo"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-NSH native Rust CLI & background service example for EwokOS / Unkernel"
+publish = false
+
+[lib]
+name = "rust_service_demo"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "rust-service-demo"
+path = "src/main.rs"
+
+[dependencies]
+ewok-rt = { path = "../../../rust/ewok-rt" }
+
+[lints]
+workspace = true

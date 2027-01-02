@@ -278,7 +278,9 @@ export class SokolThreeRenderer {
   private words = new Uint32Array(this.packet.buffer, 0, FRAME_HEADER / 4);
   private nodeU8 = this.packet.subarray(FRAME_HEADER);
   private nodeU16 = new Uint16Array(this.packet.buffer, FRAME_HEADER);
+  private nodeU32 = new Uint32Array(this.packet.buffer, FRAME_HEADER);
   private nodeF32 = new Float32Array(this.packet.buffer, FRAME_HEADER);
+  private cacheGen = 1;
   private staticMeshes: THREE.Mesh[] = [];
   private staticCacheU8 = new Uint8Array(0);
   private staticCount = 0;
@@ -292,6 +294,10 @@ export class SokolThreeRenderer {
   private additiveSprites: THREE.Mesh[] = [];
   private particles: any[] = [];
   private lights: Array<{ dir: number[]; color: number[]; intensity: number }> = [];
+  private walkObj: any[] = [];
+  private walkPW: Array<number[] | null> = [];
+  private walkPI: boolean[] = [];
+  private walkForce: boolean[] = [];
   private static readonly RESOLVED: Promise<void> = Promise.resolve();
   public stats: SokolThreeStats = {
     uploadedMeshes: 0,
@@ -308,6 +314,7 @@ export class SokolThreeRenderer {
   public setSubsurfaceId(subId: string): void {
     if (this.subId !== subId) {
       this.subId = subId;
+      this.cacheGen++;
       this.meshSlots.clear();
       this.pendingUploads.clear();
       this.nextSlot = 0;
@@ -317,13 +324,15 @@ export class SokolThreeRenderer {
   }
 
   public invalidateGeometry(geo: THREE.BufferGeometry): void {
-    if (geo && geo.userData) {
-      geo.userData._sokolDirty = true;
+    if (geo) {
+      (geo as any)._sokolDirty = true;
+      if (geo.userData) geo.userData._sokolDirty = true;
     }
     this.staticValid = false;
   }
 
   public resetMeshCache(): void {
+    this.cacheGen++;
     this.meshSlots.clear();
     this.pendingUploads.clear();
     this.nextSlot = 0;
@@ -417,6 +426,9 @@ export class SokolThreeRenderer {
         this.nextSlot = Math.max(this.nextSlot, slot + 1);
         this.meshSlots.set(geo.uuid, slot);
       }
+      (geo as any)._sokolGen = this.cacheGen;
+      (geo as any)._sokolSlot = slot;
+      (geo as any)._sokolDirty = false;
       if (geo.userData) {
         geo.userData._sokolDirty = false;
       }
@@ -451,131 +463,20 @@ export class SokolThreeRenderer {
       const particles = this.particles;
       let shadows = false;
       let needsUpload = false;
-      const slots = this.meshSlots;
+      const cacheGen = this.cacheGen;
+      const billboardReady = (billboard as any)._sokolGen === cacheGen;
       const shadeOverride = opts.shadeOverride ?? null;
       let useStaticCache = this.staticValid && this.staticCount > 0;
       let staticSkipped = false;
-      let staticMoved = false;
+      const walkObj = this.walkObj;
+      const walkPW = this.walkPW;
+      const walkPI = this.walkPI;
+      const walkForce = this.walkForce;
 
-      // Single fused pass: update world matrices ONLY for visible objects that actually
-      // changed (skipping invisible pools & cached static subtrees before recursion), and collect renderables.
-      const walk = (obj: THREE.Object3D, parentWorld: number[] | null, parentIdent: boolean, force: boolean) => {
-        const anyObj = obj as any;
-        const isStatic = anyObj._sokolStatic === true || anyObj.userData?._sokolStatic === true;
-        if (isStatic && (force || obj.matrixWorldNeedsUpdate)) {
-          staticMoved = true;
-          this.staticValid = false;
-          useStaticCache = false;
-        }
-        if (obj.matrixAutoUpdate) obj.updateMatrix();
-        let nextForce = force;
-        const mw = obj.matrixWorld.elements;
-        if (obj.matrixWorldNeedsUpdate || force) {
-          const lm = obj.matrix.elements;
-          if (parentWorld === null || parentIdent) {
-            mw[0] = lm[0];  mw[1] = lm[1];  mw[2] = lm[2];  mw[3] = lm[3];
-            mw[4] = lm[4];  mw[5] = lm[5];  mw[6] = lm[6];  mw[7] = lm[7];
-            mw[8] = lm[8];  mw[9] = lm[9];  mw[10] = lm[10]; mw[11] = lm[11];
-            mw[12] = lm[12]; mw[13] = lm[13]; mw[14] = lm[14]; mw[15] = lm[15];
-          } else {
-            // Inlined affine 4x4 matrix multiply (last row of both is [0, 0, 0, 1]).
-            const a0 = parentWorld[0], a1 = parentWorld[1], a2 = parentWorld[2];
-            const a4 = parentWorld[4], a5 = parentWorld[5], a6 = parentWorld[6];
-            const a8 = parentWorld[8], a9 = parentWorld[9], a10 = parentWorld[10];
-            const a12 = parentWorld[12], a13 = parentWorld[13], a14 = parentWorld[14];
-            const b0 = lm[0], b1 = lm[1], b2 = lm[2];
-            const b4 = lm[4], b5 = lm[5], b6 = lm[6];
-            const b8 = lm[8], b9 = lm[9], b10 = lm[10];
-            const b12 = lm[12], b13 = lm[13], b14 = lm[14];
-            mw[0] = a0 * b0 + a4 * b1 + a8 * b2;
-            mw[1] = a1 * b0 + a5 * b1 + a9 * b2;
-            mw[2] = a2 * b0 + a6 * b1 + a10 * b2;
-            mw[3] = 0;
-            mw[4] = a0 * b4 + a4 * b5 + a8 * b6;
-            mw[5] = a1 * b4 + a5 * b5 + a9 * b6;
-            mw[6] = a2 * b4 + a6 * b5 + a10 * b6;
-            mw[7] = 0;
-            mw[8] = a0 * b8 + a4 * b9 + a8 * b10;
-            mw[9] = a1 * b8 + a5 * b9 + a9 * b10;
-            mw[10] = a2 * b8 + a6 * b9 + a10 * b10;
-            mw[11] = 0;
-            mw[12] = a0 * b12 + a4 * b13 + a8 * b14 + a12;
-            mw[13] = a1 * b12 + a5 * b13 + a9 * b14 + a13;
-            mw[14] = a2 * b12 + a6 * b13 + a10 * b14 + a14;
-            mw[15] = 1;
-          }
-          obj.matrixWorldNeedsUpdate = false;
-          nextForce = true;
-        }
-        const mat = anyObj.material;
-        if (mat !== undefined) {
-          if (mat && mat.visible !== false) {
-            if (anyObj.isPoints) {
-              particles.push(anyObj);
-              if (!slots.has(billboard.uuid)) needsUpload = true;
-            } else if (anyObj.isSprite) {
-              if (mat.blending === THREE.AdditiveBlending && anyObj.renderOrder === 0) {
-                additiveSprites.push(anyObj);
-              } else {
-                transparentMeshes.push(anyObj);
-              }
-              if (!slots.has(billboard.uuid)) needsUpload = true;
-            } else if (anyObj.isMesh) {
-              const m0 = Array.isArray(mat) ? mat[0] : mat;
-              if (m0.transparent || anyObj.renderOrder !== 0) {
-                if (m0.blending === THREE.AdditiveBlending && m0.depthWrite === false && anyObj.renderOrder === 0 && !anyObj.isInstancedMesh) {
-                  additiveMeshes.push(anyObj);
-                } else {
-                  transparentMeshes.push(anyObj);
-                }
-              } else if (isStatic && !anyObj.isInstancedMesh) {
-                staticMeshes.push(anyObj);
-              } else {
-                opaqueMeshes.push(anyObj);
-              }
-              const g = anyObj.geometry;
-              if (g && (!slots.has(g.uuid) || g.userData?._sokolDirty)) needsUpload = true;
-            }
-          }
-        } else if (anyObj.isHemisphereLight) {
-          const s = anyObj.intensity / Math.PI;
-          skyR += anyObj.color.r * s;
-          skyG += anyObj.color.g * s;
-          skyB += anyObj.color.b * s;
-          gndR += anyObj.groundColor.r * s;
-          gndG += anyObj.groundColor.g * s;
-          gndB += anyObj.groundColor.b * s;
-        } else if (anyObj.isDirectionalLight && lights.length < 4) {
-          _tmpDir.copy(anyObj.position).sub(anyObj.target ? anyObj.target.position : _tmpTarget.set(0, 0, 0));
-          if (_tmpDir.lengthSq() < 1e-6) _tmpDir.set(0.5, 1.0, 0.4);
-          _tmpDir.normalize();
-          if (lights.length === 0) shadows = anyObj.castShadow;
-          lights.push({
-            dir: [_tmpDir.x, _tmpDir.y, _tmpDir.z],
-            color: [anyObj.color.r, anyObj.color.g, anyObj.color.b],
-            intensity: anyObj.intensity / Math.PI,
-          });
-        }
-        const children = obj.children;
-        const len = children.length;
-        if (len > 0) {
-          const isIdent =
-            mw[0] === 1 && mw[5] === 1 && mw[10] === 1 &&
-            mw[1] === 0 && mw[2] === 0 && mw[4] === 0 && mw[6] === 0 &&
-            mw[8] === 0 && mw[9] === 0 && mw[12] === 0 && mw[13] === 0 && mw[14] === 0;
-          for (let i = 0; i < len; i++) {
-            const ch = children[i] as any;
-            if (!ch.visible) continue;
-            if (useStaticCache && !nextForce && !ch.matrixWorldNeedsUpdate && (ch._sokolStatic === true || ch.userData?._sokolStatic === true)) {
-              staticSkipped = true;
-              continue;
-            }
-            walk(ch, mw, isIdent, nextForce);
-          }
-        }
-      };
-
-      const runWalk = () => {
+      let cacheKey = "";
+      // Flat iterative scene walk (zero closures / recursion / JSVarRef boxing in QuickJS).
+      // Pass 1 only runs if staticCache key mismatches or gets invalidated mid-walk.
+      for (let walkPass = 0; walkPass < 2; walkPass++) {
         skyR = skyG = skyB = gndR = gndG = gndB = 0;
         lights.length = 0;
         staticMeshes.length = 0;
@@ -587,17 +488,198 @@ export class SokolThreeRenderer {
         shadows = false;
         needsUpload = false;
         staticSkipped = false;
-        if (scene.visible) walk(scene, null, true, false);
-      };
 
-      runWalk();
-      const cacheKey = `${this.subId}:${shadows ? 1 : 0}:${shadeOverride ?? -1}`;
-      if (useStaticCache && cacheKey !== this.staticCacheKey) {
-        this.staticValid = false;
-        useStaticCache = false;
-        runWalk();
-      } else if (!useStaticCache && staticSkipped) {
-        runWalk();
+        if (scene.visible) {
+          let sp = 1;
+          walkObj[0] = scene;
+          walkPW[0] = null;
+          walkPI[0] = true;
+          walkForce[0] = false;
+          while (sp > 0) {
+            sp--;
+            const anyObj = walkObj[sp];
+            const parentWorld = walkPW[sp];
+            const parentIdent = walkPI[sp];
+            const force = walkForce[sp];
+            const isStatic = anyObj._sokolStatic === true;
+            if (isStatic && (force || anyObj.matrixWorldNeedsUpdate)) {
+              this.staticValid = false;
+              useStaticCache = false;
+            }
+            if (anyObj.matrixAutoUpdate) {
+              const p = anyObj.position;
+              const q = anyObj.quaternion;
+              const s = anyObj.scale;
+              const px = p.x, py = p.y, pz = p.z;
+              const qx = q._x, qy = q._y, qz = q._z, qw = q._w;
+              const sx = s.x, sy = s.y, sz = s.z;
+              let trs = anyObj._sokolTrs as Float64Array | undefined;
+              let dirty = false;
+              if (!trs) {
+                trs = new Float64Array(10);
+                anyObj._sokolTrs = trs;
+                dirty = true;
+              } else if (
+                trs[0] !== px || trs[1] !== py || trs[2] !== pz ||
+                trs[3] !== qx || trs[4] !== qy || trs[5] !== qz || trs[6] !== qw ||
+                trs[7] !== sx || trs[8] !== sy || trs[9] !== sz
+              ) {
+                dirty = true;
+              }
+              if (dirty) {
+                trs[0] = px; trs[1] = py; trs[2] = pz;
+                trs[3] = qx; trs[4] = qy; trs[5] = qz; trs[6] = qw;
+                trs[7] = sx; trs[8] = sy; trs[9] = sz;
+                const te = anyObj.matrix.elements;
+                const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+                const xx = qx * x2, xy = qx * y2, xz = qx * z2;
+                const yy = qy * y2, yz = qy * z2, zz = qz * z2;
+                const wx = qw * x2, wy = qw * y2, wz = qw * z2;
+                te[0] = (1 - (yy + zz)) * sx;
+                te[1] = (xy + wz) * sx;
+                te[2] = (xz - wy) * sx;
+                te[3] = 0;
+                te[4] = (xy - wz) * sy;
+                te[5] = (1 - (xx + zz)) * sy;
+                te[6] = (yz + wx) * sy;
+                te[7] = 0;
+                te[8] = (xz + wy) * sz;
+                te[9] = (yz - wx) * sz;
+                te[10] = (1 - (xx + yy)) * sz;
+                te[11] = 0;
+                te[12] = px;
+                te[13] = py;
+                te[14] = pz;
+                te[15] = 1;
+                anyObj.matrixWorldNeedsUpdate = true;
+              }
+            }
+            let nextForce = force;
+            const mw = anyObj.matrixWorld.elements;
+            if (anyObj.matrixWorldNeedsUpdate || force) {
+              const lm = anyObj.matrix.elements;
+              if (parentWorld === null || parentIdent) {
+                mw[0] = lm[0];  mw[1] = lm[1];  mw[2] = lm[2];  mw[3] = lm[3];
+                mw[4] = lm[4];  mw[5] = lm[5];  mw[6] = lm[6];  mw[7] = lm[7];
+                mw[8] = lm[8];  mw[9] = lm[9];  mw[10] = lm[10]; mw[11] = lm[11];
+                mw[12] = lm[12]; mw[13] = lm[13]; mw[14] = lm[14]; mw[15] = lm[15];
+              } else {
+                const a0 = parentWorld[0], a1 = parentWorld[1], a2 = parentWorld[2];
+                const a4 = parentWorld[4], a5 = parentWorld[5], a6 = parentWorld[6];
+                const a8 = parentWorld[8], a9 = parentWorld[9], a10 = parentWorld[10];
+                const a12 = parentWorld[12], a13 = parentWorld[13], a14 = parentWorld[14];
+                const b0 = lm[0], b1 = lm[1], b2 = lm[2];
+                const b4 = lm[4], b5 = lm[5], b6 = lm[6];
+                const b8 = lm[8], b9 = lm[9], b10 = lm[10];
+                const b12 = lm[12], b13 = lm[13], b14 = lm[14];
+                mw[0] = a0 * b0 + a4 * b1 + a8 * b2;
+                mw[1] = a1 * b0 + a5 * b1 + a9 * b2;
+                mw[2] = a2 * b0 + a6 * b1 + a10 * b2;
+                mw[3] = 0;
+                mw[4] = a0 * b4 + a4 * b5 + a8 * b6;
+                mw[5] = a1 * b4 + a5 * b5 + a9 * b6;
+                mw[6] = a2 * b4 + a6 * b5 + a10 * b6;
+                mw[7] = 0;
+                mw[8] = a0 * b8 + a4 * b9 + a8 * b10;
+                mw[9] = a1 * b8 + a5 * b9 + a9 * b10;
+                mw[10] = a2 * b8 + a6 * b9 + a10 * b10;
+                mw[11] = 0;
+                mw[12] = a0 * b12 + a4 * b13 + a8 * b14 + a12;
+                mw[13] = a1 * b12 + a5 * b13 + a9 * b14 + a13;
+                mw[14] = a2 * b12 + a6 * b13 + a10 * b14 + a14;
+                mw[15] = 1;
+              }
+              anyObj.matrixWorldNeedsUpdate = false;
+              nextForce = true;
+            }
+            const mat = anyObj.material;
+            if (mat !== undefined) {
+              if (mat && mat.visible !== false) {
+                if (anyObj.isMesh) {
+                  const m0 = Array.isArray(mat) ? mat[0] : mat;
+                  if (m0.transparent || anyObj.renderOrder !== 0) {
+                    if (m0.blending === THREE.AdditiveBlending && m0.depthWrite === false && anyObj.renderOrder === 0 && !anyObj.isInstancedMesh) {
+                      additiveMeshes.push(anyObj);
+                    } else {
+                      transparentMeshes.push(anyObj);
+                    }
+                  } else if (isStatic && !anyObj.isInstancedMesh) {
+                    staticMeshes.push(anyObj);
+                  } else {
+                    opaqueMeshes.push(anyObj);
+                  }
+                  const g = anyObj.geometry;
+                  if (g && (g._sokolGen !== cacheGen || g._sokolDirty === true)) needsUpload = true;
+                } else if (anyObj.isSprite) {
+                  if (mat.blending === THREE.AdditiveBlending && anyObj.renderOrder === 0) {
+                    additiveSprites.push(anyObj);
+                  } else {
+                    transparentMeshes.push(anyObj);
+                  }
+                  if (!billboardReady) needsUpload = true;
+                } else if (anyObj.isPoints) {
+                  particles.push(anyObj);
+                  if (!billboardReady) needsUpload = true;
+                }
+              }
+            } else if (anyObj.isHemisphereLight) {
+              const s = anyObj.intensity / Math.PI;
+              skyR += anyObj.color.r * s;
+              skyG += anyObj.color.g * s;
+              skyB += anyObj.color.b * s;
+              gndR += anyObj.groundColor.r * s;
+              gndG += anyObj.groundColor.g * s;
+              gndB += anyObj.groundColor.b * s;
+            } else if (anyObj.isDirectionalLight && lights.length < 4) {
+              _tmpDir.copy(anyObj.position).sub(anyObj.target ? anyObj.target.position : _tmpTarget.set(0, 0, 0));
+              if (_tmpDir.lengthSq() < 1e-6) _tmpDir.set(0.5, 1.0, 0.4);
+              _tmpDir.normalize();
+              if (lights.length === 0) shadows = anyObj.castShadow;
+              lights.push({
+                dir: [_tmpDir.x, _tmpDir.y, _tmpDir.z],
+                color: [anyObj.color.r, anyObj.color.g, anyObj.color.b],
+                intensity: anyObj.intensity / Math.PI,
+              });
+            }
+            const children = anyObj.children;
+            const len = children.length;
+            if (len > 0) {
+              const isIdent =
+                mw[0] === 1 && mw[5] === 1 && mw[10] === 1 &&
+                mw[12] === 0 && mw[13] === 0 && mw[14] === 0 &&
+                mw[1] === 0 && mw[2] === 0 && mw[4] === 0 && mw[6] === 0 &&
+                mw[8] === 0 && mw[9] === 0;
+              for (let i = len - 1; i >= 0; i--) {
+                const ch = children[i];
+                if (!ch.visible) continue;
+                if (useStaticCache && !nextForce && !ch.matrixWorldNeedsUpdate && ch._sokolStatic === true) {
+                  staticSkipped = true;
+                  continue;
+                }
+                walkObj[sp] = ch;
+                walkPW[sp] = mw;
+                walkPI[sp] = isIdent;
+                walkForce[sp] = nextForce;
+                sp++;
+              }
+            }
+          }
+          walkObj.length = 0;
+          walkPW.length = 0;
+        }
+
+        if (walkPass === 0) {
+          cacheKey = `${this.subId}:${shadows ? 1 : 0}:${shadeOverride ?? -1}`;
+          if (useStaticCache && cacheKey !== this.staticCacheKey) {
+            this.staticValid = false;
+            useStaticCache = false;
+            continue;
+          }
+          if (!useStaticCache && staticSkipped) {
+            continue;
+          }
+        }
+        break;
       }
 
       if (needsUpload) {
@@ -700,10 +782,10 @@ export class SokolThreeRenderer {
     }
 
     const nodeU8 = this.nodeU8;
-    const nodeU16 = this.nodeU16;
+    const nodeU32 = this.nodeU32;
     const nodeF32 = this.nodeF32;
     const slots = this.meshSlots;
-    const subId = this.subId;
+    const cacheGen = this.cacheGen;
     const shadeOverride = opts.shadeOverride ?? null;
 
     // Helper to resolve & cache per-mesh descriptor + batch key for GPU instancing.
@@ -713,8 +795,8 @@ export class SokolThreeRenderer {
       if (!geo) return null;
       const mat = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as any;
       let meta = anyMesh._sokolMeta;
-      if (!meta || meta.geo !== geo || meta.mat !== mat || meta.subId !== subId) {
-        const meshId = slots.get(geo.uuid);
+      if (!meta || meta.geo !== geo || meta.mat !== mat || meta.cacheGen !== cacheGen) {
+        const meshId = geo._sokolGen === cacheGen ? geo._sokolSlot : slots.get(geo.uuid);
         const useVertexColor = !!(mat.vertexColors && geo.attributes.color);
         const staticFlags =
           FLAG_LINEAR |
@@ -729,14 +811,18 @@ export class SokolThreeRenderer {
         else if (mat.userData?.sokolShade !== undefined) baseShade = mat.userData.sokolShade | 0;
         else if (mat.isMeshLambertMaterial) baseShade = 5;
         else if (mat.isMeshBasicMaterial) baseShade = 4;
+        const resolvedId = meshId === undefined ? -1 : meshId;
+        const castRecv = (mesh.castShadow ? FLAG_CAST : 0) | (mesh.receiveShadow ? FLAG_RECEIVE : 0);
         meta = {
           geo,
           mat,
-          subId,
-          meshId: meshId === undefined ? -1 : meshId,
+          cacheGen,
+          meshId: resolvedId,
           staticFlags,
-          castRecv: (mesh.castShadow ? FLAG_CAST : 0) | (mesh.receiveShadow ? FLAG_RECEIVE : 0),
+          castRecv,
           baseShade,
+          header0: resolvedId >= 0 ? ((resolvedId & 0xffff) | ((baseShade & 0xff) << 16) | ((staticFlags & 0xff) << 24)) >>> 0 : 0,
+          header1: resolvedId >= 0 ? ((resolvedId & 0xffff) | ((baseShade & 0xff) << 16) | (((staticFlags | castRecv) & 0xff) << 24)) >>> 0 : 0,
           isShadowMat: !!mat.isShadowMaterial,
           isInstanced: !!anyMesh.isInstancedMesh,
           hasUniforms: !!mat.uniforms,
@@ -744,7 +830,7 @@ export class SokolThreeRenderer {
           metal: mat.metalness ?? 0,
           rough: typeof mat.roughness === "number" ? mat.roughness : 0.72,
         };
-        if (meta.meshId >= 0) anyMesh._sokolMeta = meta;
+        if (resolvedId >= 0) anyMesh._sokolMeta = meta;
       }
       return meta;
     };
@@ -783,8 +869,8 @@ export class SokolThreeRenderer {
     let dropped = 0;
 
     // Precompute camera billboard 3x3 basis once per frame from camera.quaternion.
-    const cq = camera.quaternion;
-    const qx = cq.x, qy = cq.y, qz = cq.z, qw = cq.w;
+    const cq = camera.quaternion as any;
+    const qx = cq._x, qy = cq._y, qz = cq._z, qw = cq._w;
     const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
     const xx = qx * x2, xy = qx * y2, xz = qx * z2;
     const yy = qy * y2, yz = qy * z2, zz = qz * z2;
@@ -792,142 +878,169 @@ export class SokolThreeRenderer {
     const b00 = 1 - (yy + zz), b01 = xy + wz, b02 = xz - wy;
     const b10 = xy - wz,       b11 = 1 - (xx + zz), b12 = yz + wx;
     const b20 = xz + wy,       b21 = yz - wx,       b22 = 1 - (xx + yy);
-    const billboardSlot = slots.get(billboard.uuid);
+    const billboardSlot = (billboard as any)._sokolGen === cacheGen ? (billboard as any)._sokolSlot as number : slots.get(billboard.uuid);
 
-    const emitMesh = (mesh: THREE.Mesh) => {
-      const anyMesh = mesh as any;
-      if (anyMesh.isSprite) {
-        const m = anyMesh.material;
-        const opacity = m.opacity;
-        if (opacity < 0.004) return;
-        if (billboardSlot === undefined || nodeCount >= MAX_NODES) {
-          dropped++;
-          return;
-        }
-        const e = mesh.matrixWorld.elements;
-        const sx = (e[1] === 0 && e[2] === 0) ? Math.abs(e[0]) : Math.hypot(e[0], e[1], e[2]);
-        const sy = (e[4] === 0 && e[6] === 0) ? Math.abs(e[5]) : Math.hypot(e[4], e[5], e[6]);
-        const sz = (e[8] === 0 && e[9] === 0) ? Math.abs(e[10]) : Math.hypot(e[8], e[9], e[10]);
-        const idx = nodeCount++;
-        const byteOff = idx * NODE_BYTES;
-        nodeU16[idx * NODE_U16_STRIDE] = billboardSlot;
-        nodeU8[byteOff + 2] = 6;
-        nodeU8[byteOff + 3] = FLAG_LINEAR | FLAG_BLEND | (m.blending === THREE.AdditiveBlending ? FLAG_ADDITIVE : 0);
-        const f = idx * NODE_F32_STRIDE;
-        nodeF32[f + 1] = b00 * sx; nodeF32[f + 2] = b01 * sx; nodeF32[f + 3] = b02 * sx; nodeF32[f + 4] = 0;
-        nodeF32[f + 5] = b10 * sy; nodeF32[f + 6] = b11 * sy; nodeF32[f + 7] = b12 * sy; nodeF32[f + 8] = 0;
-        nodeF32[f + 9] = b20 * sz; nodeF32[f + 10] = b21 * sz; nodeF32[f + 11] = b22 * sz; nodeF32[f + 12] = 0;
-        nodeF32[f + 13] = e[12];   nodeF32[f + 14] = e[13];   nodeF32[f + 15] = e[14];   nodeF32[f + 16] = 1;
-        const mc = m.color;
-        nodeF32[f + 17] = mc.r; nodeF32[f + 18] = mc.g; nodeF32[f + 19] = mc.b;
-        nodeF32[f + 20] = 0;    nodeF32[f + 21] = 0;    nodeF32[f + 22] = 0;
-        nodeF32[f + 23] = 0;    nodeF32[f + 24] = 1;    nodeF32[f + 25] = opacity;
-        return;
-      }
-      let meta = anyMesh._sokolMeta;
-      if (!meta || meta.subId !== subId || meta.mat !== mesh.material || meta.geo !== mesh.geometry) {
-        meta = getMeta(mesh);
-        if (!meta) return;
-      }
-      const mat = meta.mat;
-      const u = meta.hasUniforms ? mat.uniforms : null;
-      const opacity = u ? mat.opacity * (u.uOpacity?.value ?? u.uGlow?.value ?? u.uPower?.value ?? 1) : mat.opacity;
-      if (opacity <= 0) return;
-
-      const meshId = meta.meshId;
-      if (meshId < 0 || nodeCount >= MAX_NODES) {
-        dropped += meta.isInstanced ? anyMesh.count : 1;
-        return;
-      }
-      const flags = meta.staticFlags | (shadows ? meta.castRecv : 0);
-      const shade = meta.isShadowMat ? 13 : shadeOverride !== null ? shadeOverride : meta.baseShade;
-
-      const color = u ? (u.uColor?.value ?? mat.color) : mat.color;
-      const ar = color ? color.r : 1, ag = color ? color.g : 1, ab = color ? color.b : 1;
-      let er = 0.0, eg = 0.0, eb = 0.0;
-      if (meta.hasEmissive) {
-        const em = mat.emissive;
-        const ei = mat.emissiveIntensity;
-        const eScale = typeof ei === "number" ? ei : 1.0;
-        er = em.r * eScale; eg = em.g * eScale; eb = em.b * eScale;
-      }
-      const metal = meta.metal;
-      const rough = meta.rough;
-
-      if (meta.isInstanced) {
-        const im = anyMesh as THREE.InstancedMesh;
-        const cnt = Math.min(im.count, MAX_NODES - nodeCount);
-        dropped += im.count - cnt;
-        const we = im.matrixWorld.elements;
-        const w0 = we[0], w1 = we[1], w2 = we[2], w3 = we[3];
-        const w4 = we[4], w5 = we[5], w6 = we[6], w7 = we[7];
-        const w8 = we[8], w9 = we[9], w10 = we[10], w11 = we[11];
-        const w12 = we[12], w13 = we[13], w14 = we[14], w15 = we[15];
-        const imArr = im.instanceMatrix.array as Float32Array;
-        const icArr = im.instanceColor ? (im.instanceColor.array as Float32Array) : null;
-        for (let k = 0; k < cnt; k++) {
-          const o = k * 16;
-          const m0 = imArr[o], m1 = imArr[o + 1], m2 = imArr[o + 2], m3 = imArr[o + 3];
-          const m4 = imArr[o + 4], m5 = imArr[o + 5], m6 = imArr[o + 6], m7 = imArr[o + 7];
-          const m8 = imArr[o + 8], m9 = imArr[o + 9], m10 = imArr[o + 10], m11 = imArr[o + 11];
-          const m12 = imArr[o + 12], m13 = imArr[o + 13], m14 = imArr[o + 14], m15 = imArr[o + 15];
-          const idx = nodeCount++;
-          const byteOff = idx * NODE_BYTES;
-          nodeU16[idx * NODE_U16_STRIDE] = meshId;
-          nodeU8[byteOff + 2] = shade;
-          nodeU8[byteOff + 3] = flags;
-          const f = idx * NODE_F32_STRIDE;
-          nodeF32[f + 1]  = w0 * m0 + w4 * m1 + w8 * m2 + w12 * m3;
-          nodeF32[f + 2]  = w1 * m0 + w5 * m1 + w9 * m2 + w13 * m3;
-          nodeF32[f + 3]  = w2 * m0 + w6 * m1 + w10 * m2 + w14 * m3;
-          nodeF32[f + 4]  = w3 * m0 + w7 * m1 + w11 * m2 + w15 * m3;
-          nodeF32[f + 5]  = w0 * m4 + w4 * m5 + w8 * m6 + w12 * m7;
-          nodeF32[f + 6]  = w1 * m4 + w5 * m5 + w9 * m6 + w13 * m7;
-          nodeF32[f + 7]  = w2 * m4 + w6 * m5 + w10 * m6 + w14 * m7;
-          nodeF32[f + 8]  = w3 * m4 + w7 * m5 + w11 * m6 + w15 * m7;
-          nodeF32[f + 9]  = w0 * m8 + w4 * m9 + w8 * m10 + w12 * m11;
-          nodeF32[f + 10] = w1 * m8 + w5 * m9 + w9 * m10 + w13 * m11;
-          nodeF32[f + 11] = w2 * m8 + w6 * m9 + w10 * m10 + w14 * m11;
-          nodeF32[f + 12] = w3 * m8 + w7 * m9 + w11 * m10 + w15 * m11;
-          nodeF32[f + 13] = w0 * m12 + w4 * m13 + w8 * m14 + w12 * m15;
-          nodeF32[f + 14] = w1 * m12 + w5 * m13 + w9 * m14 + w13 * m15;
-          nodeF32[f + 15] = w2 * m12 + w6 * m13 + w10 * m14 + w14 * m15;
-          nodeF32[f + 16] = w3 * m12 + w7 * m13 + w11 * m14 + w15 * m15;
-          if (icArr) {
-            const co = k * 3;
-            nodeF32[f + 17] = ar * icArr[co];
-            nodeF32[f + 18] = ag * icArr[co + 1];
-            nodeF32[f + 19] = ab * icArr[co + 2];
-          } else {
-            nodeF32[f + 17] = ar; nodeF32[f + 18] = ag; nodeF32[f + 19] = ab;
-          }
-          nodeF32[f + 20] = er; nodeF32[f + 21] = eg; nodeF32[f + 22] = eb;
-          nodeF32[f + 23] = metal; nodeF32[f + 24] = rough; nodeF32[f + 25] = opacity;
-        }
-      } else {
-        const idx = nodeCount++;
-        const byteOff = idx * NODE_BYTES;
-        nodeU16[idx * NODE_U16_STRIDE] = meshId;
-        nodeU8[byteOff + 2] = shade;
-        nodeU8[byteOff + 3] = flags;
-        const f = idx * NODE_F32_STRIDE;
-        const e = mesh.matrixWorld.elements;
-        nodeF32[f + 1]  = e[0];  nodeF32[f + 2]  = e[1];  nodeF32[f + 3]  = e[2];  nodeF32[f + 4]  = e[3];
-        nodeF32[f + 5]  = e[4];  nodeF32[f + 6]  = e[5];  nodeF32[f + 7]  = e[6];  nodeF32[f + 8]  = e[7];
-        nodeF32[f + 9]  = e[8];  nodeF32[f + 10] = e[9];  nodeF32[f + 11] = e[10]; nodeF32[f + 12] = e[11];
-        nodeF32[f + 13] = e[12]; nodeF32[f + 14] = e[13]; nodeF32[f + 15] = e[14]; nodeF32[f + 16] = e[15];
-        nodeF32[f + 17] = ar; nodeF32[f + 18] = ag; nodeF32[f + 19] = ab;
-        nodeF32[f + 20] = er; nodeF32[f + 21] = eg; nodeF32[f + 22] = eb;
-        nodeF32[f + 23] = metal; nodeF32[f + 24] = rough; nodeF32[f + 25] = opacity;
-      }
-    };
-
+    // Zero-closure flat emitter loop: keeps nodeU32/nodeF32/nodeCount/b00..b22 in QuickJS local registers.
+    let listStart = 1;
     if (useStaticCache && this.staticCount > 0) {
       nodeU8.set(this.staticCacheU8.subarray(0, this.staticCount * NODE_BYTES), 0);
       nodeCount = this.staticCount;
     } else if (staticMeshes.length > 0) {
-      for (let i = 0, len = staticMeshes.length; i < len; i++) emitMesh(staticMeshes[i]);
-      if (canBuildStaticCache && nodeCount > 0) {
+      listStart = 0;
+    }
+    for (let li = listStart; li < 5; li++) {
+      const list =
+        li === 0 ? staticMeshes :
+        li === 1 ? opaqueMeshes :
+        li === 2 ? transparentMeshes :
+        li === 3 ? additiveMeshes :
+        additiveSprites;
+      for (let i = 0, len = list.length; i < len; i++) {
+        const anyMesh = list[i] as any;
+        if (anyMesh.isSprite) {
+          const m = anyMesh.material;
+          const opacity = m.opacity;
+          if (opacity < 0.004) continue;
+          if (billboardSlot === undefined || nodeCount >= MAX_NODES) {
+            dropped++;
+            continue;
+          }
+          const e = anyMesh.matrixWorld.elements;
+          const sx = (e[1] === 0 && e[2] === 0) ? Math.abs(e[0]) : Math.hypot(e[0], e[1], e[2]);
+          const sy = (e[4] === 0 && e[6] === 0) ? Math.abs(e[5]) : Math.hypot(e[4], e[5], e[6]);
+          const sz = (e[8] === 0 && e[9] === 0) ? Math.abs(e[10]) : Math.hypot(e[8], e[9], e[10]);
+          const f = nodeCount++ * NODE_F32_STRIDE;
+          const sFlags = FLAG_LINEAR | FLAG_BLEND | (m.blending === THREE.AdditiveBlending ? FLAG_ADDITIVE : 0);
+          nodeU32[f] = ((billboardSlot & 0xffff) | (6 << 16) | (sFlags << 24)) >>> 0;
+          nodeF32[f + 1] = b00 * sx; nodeF32[f + 2] = b01 * sx; nodeF32[f + 3] = b02 * sx; nodeF32[f + 4] = 0;
+          nodeF32[f + 5] = b10 * sy; nodeF32[f + 6] = b11 * sy; nodeF32[f + 7] = b12 * sy; nodeF32[f + 8] = 0;
+          nodeF32[f + 9] = b20 * sz; nodeF32[f + 10] = b21 * sz; nodeF32[f + 11] = b22 * sz; nodeF32[f + 12] = 0;
+          nodeF32[f + 13] = e[12];   nodeF32[f + 14] = e[13];   nodeF32[f + 15] = e[14];   nodeF32[f + 16] = 1;
+          const mc = m.color;
+          nodeF32[f + 17] = mc.r; nodeF32[f + 18] = mc.g; nodeF32[f + 19] = mc.b;
+          nodeF32[f + 20] = 0;    nodeF32[f + 21] = 0;    nodeF32[f + 22] = 0;
+          nodeF32[f + 23] = 0;    nodeF32[f + 24] = 1;    nodeF32[f + 25] = opacity;
+          continue;
+        }
+        let meta = anyMesh._sokolMeta;
+        if (!meta || meta.cacheGen !== cacheGen || meta.mat !== anyMesh.material || meta.geo !== anyMesh.geometry) {
+          meta = getMeta(anyMesh);
+          if (!meta) continue;
+        }
+        const mat = meta.mat;
+        const u = meta.hasUniforms ? mat.uniforms : null;
+        const opacity = u ? mat.opacity * (u.uOpacity?.value ?? u.uGlow?.value ?? u.uPower?.value ?? 1) : mat.opacity;
+        if (opacity <= 0) continue;
+
+        const meshId = meta.meshId;
+        if (meshId < 0 || nodeCount >= MAX_NODES) {
+          dropped += meta.isInstanced ? anyMesh.count : 1;
+          continue;
+        }
+        const header =
+          shadeOverride === null || meta.isShadowMat
+            ? (shadows ? meta.header1 : meta.header0)
+            : (((meshId & 0xffff) | ((shadeOverride & 0xff) << 16) | (((meta.staticFlags | (shadows ? meta.castRecv : 0)) & 0xff) << 24)) >>> 0);
+
+        const color = u ? (u.uColor?.value ?? mat.color) : mat.color;
+        const ar = color ? color.r : 1, ag = color ? color.g : 1, ab = color ? color.b : 1;
+        let er = 0.0, eg = 0.0, eb = 0.0;
+        if (meta.hasEmissive) {
+          const em = mat.emissive;
+          const ei = mat.emissiveIntensity;
+          const eScale = typeof ei === "number" ? ei : 1.0;
+          er = em.r * eScale; eg = em.g * eScale; eb = em.b * eScale;
+        }
+        const metal = meta.metal;
+        const rough = meta.rough;
+
+        if (meta.isInstanced) {
+          const im = anyMesh as THREE.InstancedMesh;
+          const cnt = Math.min(im.count, MAX_NODES - nodeCount);
+          dropped += im.count - cnt;
+          if (cnt <= 0) continue;
+          const we = im.matrixWorld.elements;
+          const w0 = we[0], w1 = we[1], w2 = we[2], w3 = we[3];
+          const w4 = we[4], w5 = we[5], w6 = we[6], w7 = we[7];
+          const w8 = we[8], w9 = we[9], w10 = we[10], w11 = we[11];
+          const w12 = we[12], w13 = we[13], w14 = we[14], w15 = we[15];
+          const weIsIdent =
+            w0 === 1 && w5 === 1 && w10 === 1 &&
+            w12 === 0 && w13 === 0 && w14 === 0 &&
+            w1 === 0 && w2 === 0 && w4 === 0 && w6 === 0 && w8 === 0 && w9 === 0;
+          const imArr = im.instanceMatrix.array as Float32Array;
+          const icArr = im.instanceColor ? (im.instanceColor.array as Float32Array) : null;
+          let f = nodeCount * NODE_F32_STRIDE;
+          nodeCount += cnt;
+          if (weIsIdent) {
+            for (let k = 0; k < cnt; k++, f += NODE_F32_STRIDE) {
+              const o = k * 16;
+              nodeU32[f] = header;
+              nodeF32[f + 1]  = imArr[o];      nodeF32[f + 2]  = imArr[o + 1];  nodeF32[f + 3]  = imArr[o + 2];  nodeF32[f + 4]  = imArr[o + 3];
+              nodeF32[f + 5]  = imArr[o + 4];  nodeF32[f + 6]  = imArr[o + 5];  nodeF32[f + 7]  = imArr[o + 6];  nodeF32[f + 8]  = imArr[o + 7];
+              nodeF32[f + 9]  = imArr[o + 8];  nodeF32[f + 10] = imArr[o + 9];  nodeF32[f + 11] = imArr[o + 10]; nodeF32[f + 12] = imArr[o + 11];
+              nodeF32[f + 13] = imArr[o + 12]; nodeF32[f + 14] = imArr[o + 13]; nodeF32[f + 15] = imArr[o + 14]; nodeF32[f + 16] = imArr[o + 15];
+              if (icArr) {
+                const co = k * 3;
+                nodeF32[f + 17] = ar * icArr[co];
+                nodeF32[f + 18] = ag * icArr[co + 1];
+                nodeF32[f + 19] = ab * icArr[co + 2];
+              } else {
+                nodeF32[f + 17] = ar; nodeF32[f + 18] = ag; nodeF32[f + 19] = ab;
+              }
+              nodeF32[f + 20] = er; nodeF32[f + 21] = eg; nodeF32[f + 22] = eb;
+              nodeF32[f + 23] = metal; nodeF32[f + 24] = rough; nodeF32[f + 25] = opacity;
+            }
+          } else {
+            for (let k = 0; k < cnt; k++, f += NODE_F32_STRIDE) {
+              const o = k * 16;
+              const m0 = imArr[o], m1 = imArr[o + 1], m2 = imArr[o + 2], m3 = imArr[o + 3];
+              const m4 = imArr[o + 4], m5 = imArr[o + 5], m6 = imArr[o + 6], m7 = imArr[o + 7];
+              const m8 = imArr[o + 8], m9 = imArr[o + 9], m10 = imArr[o + 10], m11 = imArr[o + 11];
+              const m12 = imArr[o + 12], m13 = imArr[o + 13], m14 = imArr[o + 14], m15 = imArr[o + 15];
+              nodeU32[f] = header;
+              nodeF32[f + 1]  = w0 * m0 + w4 * m1 + w8 * m2 + w12 * m3;
+              nodeF32[f + 2]  = w1 * m0 + w5 * m1 + w9 * m2 + w13 * m3;
+              nodeF32[f + 3]  = w2 * m0 + w6 * m1 + w10 * m2 + w14 * m3;
+              nodeF32[f + 4]  = w3 * m0 + w7 * m1 + w11 * m2 + w15 * m3;
+              nodeF32[f + 5]  = w0 * m4 + w4 * m5 + w8 * m6 + w12 * m7;
+              nodeF32[f + 6]  = w1 * m4 + w5 * m5 + w9 * m6 + w13 * m7;
+              nodeF32[f + 7]  = w2 * m4 + w6 * m5 + w10 * m6 + w14 * m7;
+              nodeF32[f + 8]  = w3 * m4 + w7 * m5 + w11 * m6 + w15 * m7;
+              nodeF32[f + 9]  = w0 * m8 + w4 * m9 + w8 * m10 + w12 * m11;
+              nodeF32[f + 10] = w1 * m8 + w5 * m9 + w9 * m10 + w13 * m11;
+              nodeF32[f + 11] = w2 * m8 + w6 * m9 + w10 * m10 + w14 * m11;
+              nodeF32[f + 12] = w3 * m8 + w7 * m9 + w11 * m10 + w15 * m11;
+              nodeF32[f + 13] = w0 * m12 + w4 * m13 + w8 * m14 + w12 * m15;
+              nodeF32[f + 14] = w1 * m12 + w5 * m13 + w9 * m14 + w13 * m15;
+              nodeF32[f + 15] = w2 * m12 + w6 * m13 + w10 * m14 + w14 * m15;
+              nodeF32[f + 16] = w3 * m12 + w7 * m13 + w11 * m14 + w15 * m15;
+              if (icArr) {
+                const co = k * 3;
+                nodeF32[f + 17] = ar * icArr[co];
+                nodeF32[f + 18] = ag * icArr[co + 1];
+                nodeF32[f + 19] = ab * icArr[co + 2];
+              } else {
+                nodeF32[f + 17] = ar; nodeF32[f + 18] = ag; nodeF32[f + 19] = ab;
+              }
+              nodeF32[f + 20] = er; nodeF32[f + 21] = eg; nodeF32[f + 22] = eb;
+              nodeF32[f + 23] = metal; nodeF32[f + 24] = rough; nodeF32[f + 25] = opacity;
+            }
+          }
+        } else {
+          const f = nodeCount++ * NODE_F32_STRIDE;
+          nodeU32[f] = header;
+          const e = anyMesh.matrixWorld.elements;
+          nodeF32[f + 1]  = e[0];  nodeF32[f + 2]  = e[1];  nodeF32[f + 3]  = e[2];  nodeF32[f + 4]  = e[3];
+          nodeF32[f + 5]  = e[4];  nodeF32[f + 6]  = e[5];  nodeF32[f + 7]  = e[6];  nodeF32[f + 8]  = e[7];
+          nodeF32[f + 9]  = e[8];  nodeF32[f + 10] = e[9];  nodeF32[f + 11] = e[10]; nodeF32[f + 12] = e[11];
+          nodeF32[f + 13] = e[12]; nodeF32[f + 14] = e[13]; nodeF32[f + 15] = e[14]; nodeF32[f + 16] = e[15];
+          nodeF32[f + 17] = ar; nodeF32[f + 18] = ag; nodeF32[f + 19] = ab;
+          nodeF32[f + 20] = er; nodeF32[f + 21] = eg; nodeF32[f + 22] = eb;
+          nodeF32[f + 23] = metal; nodeF32[f + 24] = rough; nodeF32[f + 25] = opacity;
+        }
+      }
+      if (li === 0 && canBuildStaticCache && nodeCount > 0) {
         const bytes = nodeCount * NODE_BYTES;
         if (this.staticCacheU8.byteLength < bytes) {
           this.staticCacheU8 = new Uint8Array(bytes);
@@ -938,10 +1051,6 @@ export class SokolThreeRenderer {
         this.staticValid = true;
       }
     }
-    for (let i = 0, len = opaqueMeshes.length; i < len; i++) emitMesh(opaqueMeshes[i]);
-    for (let i = 0; i < tLen; i++) emitMesh(transparentMeshes[i]);
-    for (let i = 0, len = additiveMeshes.length; i < len; i++) emitMesh(additiveMeshes[i]);
-    for (let i = 0, len = additiveSprites.length; i < len; i++) emitMesh(additiveSprites[i]);
 
     // Decorative particles yield capacity to actors, HP bars and controls.
     if (billboardSlot !== undefined) {
@@ -956,16 +1065,17 @@ export class SokolThreeRenderer {
         const m4 = pe[4], m5 = pe[5], m6 = pe[6];
         const m8 = pe[8], m9 = pe[9], m10 = pe[10];
         const m12 = pe[12], m13 = pe[13], m14 = pe[14];
-        const scale = Math.hypot(m0, m1, m2);
         const isIdent =
           m0 === 1 && m5 === 1 && m10 === 1 &&
-          m1 === 0 && m2 === 0 && m4 === 0 && m6 === 0 && m8 === 0 && m9 === 0 &&
-          m12 === 0 && m13 === 0 && m14 === 0;
+          m12 === 0 && m13 === 0 && m14 === 0 &&
+          m1 === 0 && m2 === 0 && m4 === 0 && m6 === 0 && m8 === 0 && m9 === 0;
         const posArr = a.position.array as Float32Array;
         const colArr = a.aColor.array as Float32Array;
         const sizeArr = a.aSize.array as Float32Array;
         const alphaArr = a.aAlpha.array as Float32Array;
         const pFlags = FLAG_LINEAR | FLAG_BLEND | (pts.material.blending === THREE.AdditiveBlending ? FLAG_ADDITIVE : 0);
+        const pHeader = ((billboardSlot & 0xffff) | (6 << 16) | (pFlags << 24)) >>> 0;
+        let f = nodeCount * NODE_F32_STRIDE;
         if (isIdent) {
           for (let i = 0; i < n; i++) {
             const op = alphaArr[i];
@@ -976,12 +1086,8 @@ export class SokolThreeRenderer {
             }
             const s = sizeArr[i];
             const k3 = i * 3;
-            const idx = nodeCount++;
-            const byteOff = idx * NODE_BYTES;
-            nodeU16[idx * NODE_U16_STRIDE] = billboardSlot;
-            nodeU8[byteOff + 2] = 6;
-            nodeU8[byteOff + 3] = pFlags;
-            const f = idx * NODE_F32_STRIDE;
+            nodeCount++;
+            nodeU32[f] = pHeader;
             nodeF32[f + 1] = b00 * s; nodeF32[f + 2] = b01 * s; nodeF32[f + 3] = b02 * s; nodeF32[f + 4] = 0;
             nodeF32[f + 5] = b10 * s; nodeF32[f + 6] = b11 * s; nodeF32[f + 7] = b12 * s; nodeF32[f + 8] = 0;
             nodeF32[f + 9] = b20;     nodeF32[f + 10] = b21;    nodeF32[f + 11] = b22;    nodeF32[f + 12] = 0;
@@ -989,8 +1095,10 @@ export class SokolThreeRenderer {
             nodeF32[f + 17] = colArr[k3]; nodeF32[f + 18] = colArr[k3 + 1]; nodeF32[f + 19] = colArr[k3 + 2];
             nodeF32[f + 20] = 0; nodeF32[f + 21] = 0; nodeF32[f + 22] = 0;
             nodeF32[f + 23] = 0; nodeF32[f + 24] = 1; nodeF32[f + 25] = op;
+            f += NODE_F32_STRIDE;
           }
         } else {
+          const scale = Math.hypot(m0, m1, m2);
           for (let i = 0; i < n; i++) {
             const op = alphaArr[i];
             if (op < 0.004) continue;
@@ -1001,12 +1109,8 @@ export class SokolThreeRenderer {
             const s = sizeArr[i] * scale;
             const k3 = i * 3;
             const px = posArr[k3], py = posArr[k3 + 1], pz = posArr[k3 + 2];
-            const idx = nodeCount++;
-            const byteOff = idx * NODE_BYTES;
-            nodeU16[idx * NODE_U16_STRIDE] = billboardSlot;
-            nodeU8[byteOff + 2] = 6;
-            nodeU8[byteOff + 3] = pFlags;
-            const f = idx * NODE_F32_STRIDE;
+            nodeCount++;
+            nodeU32[f] = pHeader;
             nodeF32[f + 1] = b00 * s; nodeF32[f + 2] = b01 * s; nodeF32[f + 3] = b02 * s; nodeF32[f + 4] = 0;
             nodeF32[f + 5] = b10 * s; nodeF32[f + 6] = b11 * s; nodeF32[f + 7] = b12 * s; nodeF32[f + 8] = 0;
             nodeF32[f + 9] = b20;     nodeF32[f + 10] = b21;    nodeF32[f + 11] = b22;    nodeF32[f + 12] = 0;
@@ -1017,6 +1121,7 @@ export class SokolThreeRenderer {
             nodeF32[f + 17] = colArr[k3]; nodeF32[f + 18] = colArr[k3 + 1]; nodeF32[f + 19] = colArr[k3 + 2];
             nodeF32[f + 20] = 0; nodeF32[f + 21] = 0; nodeF32[f + 22] = 0;
             nodeF32[f + 23] = 0; nodeF32[f + 24] = 1; nodeF32[f + 25] = op;
+            f += NODE_F32_STRIDE;
           }
         }
       }

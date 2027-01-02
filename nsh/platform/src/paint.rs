@@ -6,7 +6,10 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use nsh_core::{Color, FamilyName, Gradient, GradientKind, NodeId, ROOT_ID, TextAlign, ViewKind};
+use nsh_core::{
+    Color, FamilyName, Gradient, GradientKind, NodeId, ROOT_ID, TextAlign, ViewKind,
+    platform::ColorScheme,
+};
 
 use crate::{
     nsp,
@@ -15,8 +18,10 @@ use crate::{
     tree::{ViewNode, ViewTree},
 };
 
-/// Default window clear color (`#0b0f16` in native `0xAARRGGBB`).
+/// Default dark window clear color (`#0b0f16` in native `0xAARRGGBB`).
 pub const DEFAULT_CLEAR_ARGB: u32 = 0xFF0B_0F16;
+/// Default light window clear color (`#f5f6f8` in native `0xAARRGGBB`).
+pub const DEFAULT_CLEAR_LIGHT_ARGB: u32 = 0xFFF5_F6F8;
 /// Clear color of a transparent window (`<Window transparent>`).
 pub const TRANSPARENT_CLEAR_ARGB: u32 = 0x0000_0000;
 /// Hard cap on ops per painted frame.
@@ -883,6 +888,7 @@ struct PaintCtx<'a> {
     viewport_h: i32,
     ops: Vec<DrawCmd>,
     scrolls: Vec<ScrollSnapshot>,
+    color_scheme: ColorScheme,
 }
 
 /// Walks `tree` from [`ROOT_ID`] and produces a strongly-typed display list.
@@ -911,6 +917,33 @@ pub fn paint_root(
     source_images: &mut SourceImageCache,
     images: &mut ImageTable,
 ) -> PaintedFrame {
+    paint_root_with_scheme(
+        tree,
+        root,
+        size,
+        transparent,
+        ColorScheme::Dark,
+        text_engine,
+        assets,
+        source_images,
+        images,
+    )
+}
+
+/// Like [`paint_root`], honoring a window's effective [`ColorScheme`] for its
+/// default fallback clear color and overlay scrollbar contrast.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_root_with_scheme(
+    tree: &ViewTree,
+    root: NodeId,
+    size: (f32, f32),
+    transparent: bool,
+    color_scheme: ColorScheme,
+    text_engine: &EwokTextEngine,
+    assets: Option<&dyn nsh_engine::Assets>,
+    source_images: &mut SourceImageCache,
+    images: &mut ImageTable,
+) -> PaintedFrame {
     let viewport_w = size.0.round().max(1.0) as i32;
     let viewport_h = size.1.round().max(1.0) as i32;
 
@@ -922,7 +955,7 @@ pub fn paint_root(
     let clear = if transparent {
         TRANSPARENT_CLEAR_ARGB
     } else {
-        pick_clear_color(tree, root)
+        pick_clear_color(tree, root, color_scheme)
     };
 
     let mut ctx = PaintCtx {
@@ -935,6 +968,7 @@ pub fn paint_root(
         viewport_h,
         ops: Vec::with_capacity(256),
         scrolls: Vec::with_capacity(2),
+        color_scheme,
     };
 
     let full_clip = RectI {
@@ -964,7 +998,7 @@ pub fn paint_root(
     }
 }
 
-fn pick_clear_color(tree: &ViewTree, root: NodeId) -> u32 {
+fn pick_clear_color(tree: &ViewTree, root: NodeId, color_scheme: ColorScheme) -> u32 {
     if let Some(root) = tree.nodes.get(&root) {
         if (root.style.background_color.0 & 0xff) == 0xff {
             return nsp::color_to_argb(root.style.background_color, 1.0);
@@ -976,7 +1010,10 @@ fn pick_clear_color(tree: &ViewTree, root: NodeId) -> u32 {
             return nsp::color_to_argb(child.style.background_color, 1.0);
         }
     }
-    DEFAULT_CLEAR_ARGB
+    match color_scheme {
+        ColorScheme::Light => DEFAULT_CLEAR_LIGHT_ARGB,
+        ColorScheme::Dark => DEFAULT_CLEAR_ARGB,
+    }
 }
 
 impl<'a> PaintCtx<'a> {
@@ -1616,7 +1653,11 @@ impl<'a> PaintCtx<'a> {
     }
 
     fn paint_scrollbar(&mut self, node: &ViewNode, x: i32, y: i32, w: i32, h: i32, opacity: f32) {
-        let fill = nsp::color_to_argb(Color::rgba(0x94, 0xa3, 0xb8, 0x66), opacity);
+        let thumb_color = match self.color_scheme {
+            ColorScheme::Light => Color::rgba(0x0f, 0x17, 0x2a, 0x4d),
+            ColorScheme::Dark => Color::rgba(0x94, 0xa3, 0xb8, 0x66),
+        };
+        let fill = nsp::color_to_argb(thumb_color, opacity);
         if node.scroll.horizontal {
             let cw = node.scroll.content_size.width.0;
             let vw = node.frame.size.width.0;
@@ -1880,5 +1921,39 @@ mod tests {
             rounded.compute_opaque_rect(1200, 800),
             Some([0, 16, 1200, 768])
         );
+    }
+
+    #[test]
+    fn paint_root_with_scheme_selects_clear_color_per_window() {
+        let tree = ViewTree::new(nsh_core::Size::new(nsh_core::Points(320.0), nsh_core::Points(200.0)));
+        let text_engine = EwokTextEngine::default();
+        let mut src = SourceImageCache::default();
+        let mut imgs = ImageTable::new();
+
+        let dark = paint_root_with_scheme(
+            &tree,
+            ROOT_ID,
+            (320.0, 200.0),
+            false,
+            ColorScheme::Dark,
+            &text_engine,
+            None,
+            &mut src,
+            &mut imgs,
+        );
+        let light = paint_root_with_scheme(
+            &tree,
+            ROOT_ID,
+            (320.0, 200.0),
+            false,
+            ColorScheme::Light,
+            &text_engine,
+            None,
+            &mut src,
+            &mut imgs,
+        );
+        assert_eq!(dark.clear, DEFAULT_CLEAR_ARGB);
+        assert_eq!(light.clear, DEFAULT_CLEAR_LIGHT_ARGB);
+        assert_ne!(dark.hash, light.hash);
     }
 }

@@ -1,0 +1,27 @@
+[package]
+name = "ewok-rust-zygote"
+version = "0.1.0"
+edition = "2024"
+description = "Shared COW Rust UI host (/bin/rust-zygote): preloads ewok-nsh-ui once and forks thin .so UI plugins via libdl"
+publish = false
+
+[lib]
+name = "ewok_rust_zygote"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "rust-zygote"
+path = "src/main.rs"
+
+[dependencies]
+ewok-rt = { path = "../ewok-rt" }
+ewok-desk = { path = "../ewok-desk" }
+ewok-nsh-ui = { path = "../ewok-nsh-ui" }
+ewok-ui-abi = { path = "../ewok-ui-abi" }
+nsh-core.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

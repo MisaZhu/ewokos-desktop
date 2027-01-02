@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -1048,7 +1049,7 @@ int __musl_truncate64(const char* path, int64_t length) {
 /* ============================================================================
  * 10. Minimal stubs for optional symbols referenced by libstd / musl crates
  * ============================================================================ */
-int bcmp(const void* s1, const void* s2, size_t n) {
+__attribute__((weak)) int bcmp(const void* s1, const void* s2, size_t n) {
     return memcmp(s1, s2, n);
 }
 
@@ -1126,7 +1127,7 @@ int eventfd(unsigned int initval, int flags) {
     (void)initval; (void)flags; g_musl_errno = LINUX_ENOSYS; return -1;
 }
 
-void* dlsym(void* handle, const char* symbol) {
+__attribute__((weak)) void* dlsym(void* handle, const char* symbol) {
     (void)handle; (void)symbol;
     return NULL;
 }
@@ -1156,6 +1157,195 @@ int __musl_unlink(const char* pathname) {
 
 int __musl_rename(const char* oldpath, const char* newpath) {
     int rc = rename(oldpath, newpath);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_chmod(const char* pathname, mode_t mode) {
+    int rc = chmod(pathname, mode);
+    if (rc < 0) {
+        int e = errno;
+        g_musl_errno = e != 0 ? ewok_to_linux_errno(e) : 1; /* EPERM */
+    }
+    return rc;
+}
+
+int __musl_fchmod(int fd, mode_t mode) {
+    int rc = fchmod(fd, mode);
+    if (rc < 0) {
+        int e = errno;
+        g_musl_errno = e != 0 ? ewok_to_linux_errno(e) : 1; /* EPERM */
+    }
+    return rc;
+}
+
+/* ============================================================================
+ * 10. POSIX Socket ABI translation (Linux aarch64-musl <-> EwokOS libsocket)
+ * ============================================================================
+ * Linux musl differs from EwokOS libsocket on:
+ *   - SOCK_NONBLOCK (0x800) / SOCK_CLOEXEC (0x80000) bits in `socket()`/`accept4()`
+ *   - SOL_SOCKET (1 on Linux vs 0xFFFF on EwokOS)
+ *   - SO_* option numbers (SO_ERROR, SO_KEEPALIVE, SO_RCVTIMEO, SO_SNDTIMEO)
+ *   - errno numbering (translated via set_musl_errno_from_ewok()).
+ */
+#define LINUX_SOCK_NONBLOCK  0x800
+#define LINUX_SOCK_CLOEXEC   0x80000
+#define LINUX_SOL_SOCKET     1
+#define LINUX_SO_REUSEADDR   2
+#define LINUX_SO_ERROR       4
+#define LINUX_SO_KEEPALIVE   9
+#define LINUX_SO_RCVTIMEO    20
+#define LINUX_SO_SNDTIMEO    21
+
+static void translate_sockopt(int level, int optname, int* out_level, int* out_opt) {
+    if (level == LINUX_SOL_SOCKET) {
+        *out_level = SOL_SOCKET;
+        switch (optname) {
+        case LINUX_SO_REUSEADDR: *out_opt = SO_REUSEADDR; return;
+        case LINUX_SO_ERROR:     *out_opt = SO_ERROR;     return;
+        case LINUX_SO_KEEPALIVE: *out_opt = SO_KEEPALIVE; return;
+        case LINUX_SO_RCVTIMEO:  *out_opt = SO_RCVTIMEO;  return;
+        case LINUX_SO_SNDTIMEO:  *out_opt = SO_SNDTIMEO;  return;
+        default:                 *out_opt = optname;      return;
+        }
+    }
+    *out_level = level;
+    *out_opt = optname;
+}
+
+int __musl_socket(int domain, int type, int protocol) {
+    bool nonblock = (type & LINUX_SOCK_NONBLOCK) != 0;
+    int base_type = type & ~(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC);
+    int fd = socket(domain, base_type, protocol);
+    if (fd < 0) {
+        set_musl_errno_from_ewok();
+        return -1;
+    }
+    if (nonblock) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    return fd;
+}
+
+int __musl_socketpair(int domain, int type, int protocol, int sv[2]) {
+    bool nonblock = (type & LINUX_SOCK_NONBLOCK) != 0;
+    int base_type = type & ~(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC);
+    int rc = socketpair(domain, base_type, protocol, sv);
+    if (rc < 0) {
+        set_musl_errno_from_ewok();
+        return -1;
+    }
+    if (nonblock) {
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(sv[i], F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(sv[i], F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+    return 0;
+}
+
+int __musl_bind(int fd, const struct sockaddr* addr, uint32_t len) {
+    int rc = bind(fd, addr, len);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_connect(int fd, const struct sockaddr* addr, uint32_t len) {
+    int rc = connect(fd, addr, len);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_listen(int fd, int backlog) {
+    int rc = listen(fd, backlog);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_accept(int fd, struct sockaddr* addr, uint32_t* len) {
+    int cfd = accept(fd, addr, len);
+    if (cfd < 0) set_musl_errno_from_ewok();
+    return cfd;
+}
+
+int __musl_accept4(int fd, struct sockaddr* addr, uint32_t* len, int flags) {
+    int cfd = accept(fd, addr, len);
+    if (cfd < 0) {
+        set_musl_errno_from_ewok();
+        return -1;
+    }
+    if ((flags & LINUX_SOCK_NONBLOCK) != 0) {
+        int fl = fcntl(cfd, F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+    }
+    return cfd;
+}
+
+int __musl_setsockopt(int fd, int level, int optname, const void* optval, uint32_t optlen) {
+    int ewok_level, ewok_opt;
+    translate_sockopt(level, optname, &ewok_level, &ewok_opt);
+    int rc = setsockopt(fd, ewok_level, ewok_opt, optval, optlen);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_getsockopt(int fd, int level, int optname, void* optval, uint32_t* optlen) {
+    int ewok_level, ewok_opt;
+    translate_sockopt(level, optname, &ewok_level, &ewok_opt);
+    int rc = getsockopt(fd, ewok_level, ewok_opt, optval, optlen);
+    if (rc < 0) {
+        set_musl_errno_from_ewok();
+        return rc;
+    }
+    if (level == LINUX_SOL_SOCKET && optname == LINUX_SO_ERROR &&
+        optval != NULL && optlen != NULL && *optlen >= sizeof(int)) {
+        int ewok_err = *(int*)optval;
+        *(int*)optval = ewok_to_linux_errno(ewok_err);
+    }
+    return rc;
+}
+
+ssize_t __musl_send(int fd, const void* buf, size_t len, int flags) {
+    int32_t n = send(fd, buf, (uint32_t)len, flags);
+    if (n < 0) { set_musl_errno_from_ewok(); return -1; }
+    return (ssize_t)n;
+}
+
+ssize_t __musl_recv(int fd, void* buf, size_t len, int flags) {
+    int32_t n = recv(fd, buf, (uint32_t)len, flags);
+    if (n < 0) { set_musl_errno_from_ewok(); return -1; }
+    return (ssize_t)n;
+}
+
+ssize_t __musl_sendto(int fd, const void* buf, size_t len, int flags,
+                      const struct sockaddr* addr, uint32_t addrlen) {
+    int32_t n = sendto(fd, buf, (uint32_t)len, flags, addr, addrlen);
+    if (n < 0) { set_musl_errno_from_ewok(); return -1; }
+    return (ssize_t)n;
+}
+
+ssize_t __musl_recvfrom(int fd, void* buf, size_t len, int flags,
+                        struct sockaddr* addr, uint32_t* addrlen) {
+    int32_t n = recvfrom(fd, buf, (uint32_t)len, flags, addr, addrlen);
+    if (n < 0) { set_musl_errno_from_ewok(); return -1; }
+    return (ssize_t)n;
+}
+
+int __musl_shutdown(int fd, int how) {
+    int rc = shutdown(fd, how);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_getpeername(int fd, struct sockaddr* addr, uint32_t* len) {
+    int rc = getpeername(fd, addr, len);
+    if (rc < 0) set_musl_errno_from_ewok();
+    return rc;
+}
+
+int __musl_getsockname(int fd, struct sockaddr* addr, uint32_t* len) {
+    int rc = getsockname(fd, addr, len);
     if (rc < 0) set_musl_errno_from_ewok();
     return rc;
 }
@@ -1190,3 +1380,13 @@ int __musl_fstatat64(int d, const char* p, musl_stat_t* o, int f) __attribute__(
 musl_dirent_t* __musl_readdir64(void* d) __attribute__((alias("__musl_readdir")));
 int __musl_readdir64_r(void* d, musl_dirent_t* e, musl_dirent_t** r) __attribute__((alias("__musl_readdir_r")));
 void* __musl_mmap64(void* a, size_t l, int p, int f, int fd, off_t o) __attribute__((alias("__musl_mmap")));
+
+/* Advisory file locking stub for crates (e.g. nsh-core::temp_media) calling libc::flock. */
+int flock(int fd, int operation) {
+    (void)operation;
+    if (fd < 0) {
+        g_musl_errno = 9; /* EBADF */
+        return -1;
+    }
+    return 0;
+}

@@ -73,6 +73,7 @@ export interface AppEntry {
   dockOrder: number;
   pinned: boolean;
   accent: string;
+  appType?: "rust" | "nsh" | "c";
   native: boolean;
   iconFile?: string;
   xapp?: boolean;

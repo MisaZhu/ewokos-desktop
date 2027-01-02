@@ -28,8 +28,8 @@ pub use crate::{
     },
     nsp::{DisplayInfo, KeyAction, PointerAction, WireModifiers},
     paint::{
-        DEFAULT_CLEAR_ARGB, DrawCmd, FontRole, PaintedFrame, TRANSPARENT_CLEAR_ARGB, paint_root,
-        paint_tree,
+        DEFAULT_CLEAR_ARGB, DEFAULT_CLEAR_LIGHT_ARGB, DrawCmd, FontRole, PaintedFrame,
+        TRANSPARENT_CLEAR_ARGB, paint_root, paint_root_with_scheme, paint_tree,
     },
     raster::{DecodedImage, ImageTable, SourceImageCache, decode_file_argb},
     text::{EwokTextEngine, EwokTextLayout},

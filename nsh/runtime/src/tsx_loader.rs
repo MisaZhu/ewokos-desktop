@@ -75,6 +75,52 @@ pub fn primary_launch_entity(pkg: &Value) -> Option<&Value> {
         })
 }
 
+/// If `dir` contains a `package.json` declaring a native (`appType: "rust"` / `"c"`
+/// or `"native": true`) application — in either `entities[]` or legacy `ewokos{}`
+/// format — returns the resolved executable or `.so` plugin path.
+/// Returns `None` for NSH (TSX/JS) packages or non-package directories.
+pub fn resolve_native_package_entry(dir: &Path) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let text = fs::read_to_string(dir.join("package.json")).ok()?;
+    let pkg: Value = serde_json::from_str(&text).ok()?;
+    let meta = primary_launch_entity(&pkg)
+        .or_else(|| pkg.get("entities").and_then(Value::as_array).and_then(|a| a.first()))
+        .or_else(|| pkg.get("ewokos"))
+        .unwrap_or(&pkg);
+    let raw_app_type = meta
+        .get("appType")
+        .or_else(|| pkg.get("appType"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_native = matches!(raw_app_type, "rust" | "c")
+        || meta.get("native").and_then(Value::as_bool).unwrap_or(false)
+        || pkg.get("native").and_then(Value::as_bool).unwrap_or(false);
+    if !is_native {
+        return None;
+    }
+    let fallback_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app");
+    let entry = meta
+        .get("binary")
+        .or_else(|| meta.get("entry"))
+        .or_else(|| pkg.get("binary"))
+        .or_else(|| pkg.get("entry"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_name);
+    if entry.starts_with('/') {
+        Some(entry.to_string())
+    } else {
+        let base = dir.to_string_lossy();
+        let trimmed = base.trim_end_matches('/');
+        Some(format!("{trimmed}/{entry}"))
+    }
+}
+
 /// Returns `true` if `path` is an installed NSH shell package (`package.json`
 /// declares a launchable entity with `"role": "shell"`).
 pub fn is_valid_shell_target(path: &str) -> bool {
@@ -354,6 +400,8 @@ pub fn discover_entities_in_root(
                 for key in [
                     "shortId",
                     "role",
+                    "appType",
+                    "native",
                     "icon",
                     "accent",
                     "category",
@@ -369,6 +417,11 @@ pub fn discover_entities_in_root(
                     if let Some(v) = ent.get(key) {
                         obj.insert(key.to_string(), v.clone());
                     }
+                }
+                if !obj.contains_key("appType")
+                    && let Some(v) = pkg.get("appType")
+                {
+                    obj.insert("appType".to_string(), v.clone());
                 }
             }
             out.push(item);
@@ -461,6 +514,7 @@ pub fn discover_apps_in_root(
                 let icon_png = p.join("res").join("icon.png");
                 let icon_file = discover_icon_file(&icon_png, &dir_name);
                 let short_id = dir_name.to_ascii_lowercase();
+                let inferred_app_type = if short_id.starts_with("rust-") { "rust" } else { "c" };
                 let mut entry = json!({
                     "id": format!("org.ewokos.x.{short_id}"),
                     "shortId": short_id,
@@ -476,6 +530,7 @@ pub fn discover_apps_in_root(
                     "dockOrder": dock_order,
                     "pinned": false,
                     "accent": accent,
+                    "appType": inferred_app_type,
                     "native": true,
                     "xapp": true,
                 });
@@ -575,8 +630,33 @@ pub fn discover_apps_in_root(
             .get("version")
             .and_then(Value::as_str)
             .unwrap_or("0.0.0");
-        let path = format!("{apps_root_prefix}/{rel_slug}");
-        entries.push(json!({
+        let raw_app_type = m
+            .get("appType")
+            .or_else(|| pkg.get("appType"))
+            .and_then(Value::as_str)
+            .unwrap_or("nsh");
+        let app_type = match raw_app_type {
+            "rust" => "rust",
+            "c" => "c",
+            _ => "nsh",
+        };
+        let is_native_app = app_type == "rust" || app_type == "c"
+            || m.get("native").and_then(Value::as_bool).unwrap_or(false);
+        let path = if is_native_app {
+            let entry = m
+                .get("binary")
+                .or_else(|| m.get("entry"))
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_slug);
+            if entry.starts_with('/') {
+                entry.to_string()
+            } else {
+                format!("{apps_root_prefix}/{rel_slug}/{entry}")
+            }
+        } else {
+            format!("{apps_root_prefix}/{rel_slug}")
+        };
+        let mut entry_val = json!({
             "id": id,
             "shortId": short_id,
             "name": name,
@@ -593,16 +673,24 @@ pub fn discover_apps_in_root(
             "dockOrder": dock_order,
             "pinned": pinned,
             "accent": accent,
-            "native": false,
-        }));
+            "appType": app_type,
+            "native": is_native_app,
+        });
+        if is_native_app
+            && let Some(uri) = discover_icon_file(&p.join("res").join("icon.png"), fallback_slug)
+            && let Some(obj) = entry_val.as_object_mut()
+        {
+            obj.insert("iconFile".to_string(), Value::String(uri));
+        }
+        entries.push(entry_val);
     }
 
-    // Optional native binary app entries (e.g. /bin/taskmgr) in /etc/desk/apps.json.
+    // Optional native binary app entries (rust / c) in /etc/desk/apps.json.
     if let Some(json_path) = apps_json_path
         && let Ok(text) = fs::read_to_string(json_path)
         && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text)
     {
-        for item in arr {
+        for mut item in arr {
             let role = item.get("role").and_then(Value::as_str).unwrap_or("app");
             if let Some(want_role) = filter_role
                 && role != want_role
@@ -613,6 +701,37 @@ pub fn discover_apps_in_root(
                 && let Some(ffs) = item.get("formFactors").and_then(Value::as_array)
                 && !ffs.iter().any(|x| x.as_str() == Some(ff))
             {
+                continue;
+            }
+            if let Some(obj) = item.as_object_mut()
+                && !obj.contains_key("appType")
+            {
+                let is_native = obj.get("native").and_then(Value::as_bool).unwrap_or(false);
+                obj.insert(
+                    "appType".to_string(),
+                    Value::String(if is_native { "c" } else { "nsh" }.to_string()),
+                );
+            }
+            let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            let item_short = item.get("shortId").and_then(Value::as_str).unwrap_or("");
+            let item_path = item.get("path").and_then(Value::as_str).unwrap_or("");
+            if let Some(pos) = entries.iter().position(|existing| {
+                let eid = existing.get("id").and_then(Value::as_str).unwrap_or("");
+                let eshort = existing
+                    .get("shortId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let epath = existing.get("path").and_then(Value::as_str).unwrap_or("");
+                (!item_id.is_empty() && eid.eq_ignore_ascii_case(item_id))
+                    || (!item_short.is_empty() && eshort.eq_ignore_ascii_case(item_short))
+                    || (!item_path.is_empty() && epath == item_path)
+            }) {
+                // Explicit `/etc/desk/apps.json` metadata overrides heuristic X-app scans
+                // (e.g. standalone native Rust binaries without a `package.json`), while
+                // `package.json` remains authoritative when both exist.
+                if entries[pos].get("xapp").and_then(Value::as_bool) == Some(true) {
+                    entries[pos] = item;
+                }
                 continue;
             }
             entries.push(item);
@@ -2246,6 +2365,21 @@ mod tests {
         )
         .unwrap();
 
+        // Native rust package declared via `package.json` with `appType: "rust"`.
+        fs::create_dir_all(tmp.join("rust-paint")).unwrap();
+        fs::write(tmp.join("rust-paint/rust-paint"), b"ELF").unwrap();
+        fs::write(
+            tmp.join("rust-paint/package.json"),
+            r#"{
+              "name": "@ewok/rust-paint",
+              "version": "0.1.0",
+              "entities": [
+                {"id":"os.app.RustPaint","type":"app","appType":"rust","shortId":"rust-paint","name":"Rust Paint","entry":"rust-paint","dockOrder":55}
+              ]
+            }"#,
+        )
+        .unwrap();
+
         fs::create_dir_all(tmp.join("xterm/res")).unwrap();
         fs::write(tmp.join("xterm/xterm"), b"ELF").unwrap();
         fs::write(tmp.join("xterm/res/icon.png"), b"PNG").unwrap();
@@ -2258,20 +2392,29 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
 
-        assert_eq!(apps.len(), 3);
+        assert_eq!(apps.len(), 4);
         assert_eq!(apps[0]["id"], "os.app.Finder");
         assert_eq!(apps[0]["shortId"], "finder");
+        assert_eq!(apps[0]["appType"], "nsh");
         assert_eq!(apps[0]["native"], false);
 
-        assert_eq!(apps[1]["id"], "os.widget.Weather");
-        assert_eq!(apps[1]["entityType"], "widget");
+        assert_eq!(apps[1]["id"], "os.app.RustPaint");
+        assert_eq!(apps[1]["shortId"], "rust-paint");
+        assert_eq!(apps[1]["appType"], "rust");
+        assert_eq!(apps[1]["native"], true);
+        assert!(apps[1]["path"].as_str().unwrap().ends_with("/rust-paint/rust-paint"));
 
-        assert_eq!(apps[2]["shortId"], "xterm");
-        assert_eq!(apps[2]["native"], true);
-        assert_eq!(apps[2]["xapp"], true);
+        assert_eq!(apps[2]["id"], "os.widget.Weather");
+        assert_eq!(apps[2]["entityType"], "widget");
+        assert_eq!(apps[2]["appType"], "nsh");
 
-        // 4 from finder + 1 from weather + 1 from ops-skill = 6 total entities
-        assert_eq!(entities.len(), 6);
+        assert_eq!(apps[3]["shortId"], "xterm");
+        assert_eq!(apps[3]["appType"], "c");
+        assert_eq!(apps[3]["native"], true);
+        assert_eq!(apps[3]["xapp"], true);
+
+        // 4 from finder + 1 from weather + 1 from ops-skill + 1 from rust-paint = 7 total entities
+        assert_eq!(entities.len(), 7);
         assert!(entities.iter().any(|e| e["id"] == "os.service.Finder" && e["type"] == "service"));
         assert!(entities.iter().any(|e| e["id"] == "os.skill.Ops" && e["type"] == "skill"));
     }

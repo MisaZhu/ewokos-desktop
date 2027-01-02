@@ -1390,7 +1390,6 @@ export function createBattle(notify) {
     coreMat,
   );
   coreGem.scale.set(0.04, 0.07, 0.04);
-  coreGem.castShadow = true;
   core.add(coreGem);
   const coreRings = [0.062, 0.076].map((r, i) => {
     const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.003, 6, 64), M.gold);
@@ -1488,11 +1487,10 @@ export function createBattle(notify) {
     pts.frustumCulled = false;
     pts.raycast = noRaycast;
     pts.renderOrder = additive ? 6 : 5;
-    const fx = new Float32Array(max), fy = new Float32Array(max), fz = new Float32Array(max);
     const fvx = new Float32Array(max), fvy = new Float32Array(max), fvz = new Float32Array(max);
-    const flife = new Float32Array(max), fmax = new Float32Array(max);
+    const flife = new Float32Array(max), finvMax = new Float32Array(max);
     const fs0 = new Float32Array(max), fs1 = new Float32Array(max);
-    const fr = new Float32Array(max), fg = new Float32Array(max), fb = new Float32Array(max), fa = new Float32Array(max);
+    const fa = new Float32Array(max);
     const fgrav = new Float32Array(max), fdrag = new Float32Array(max), fmode = new Float32Array(max);
     let n = 0;
     return {
@@ -1505,13 +1503,12 @@ export function createBattle(notify) {
         if (n >= max) return;
         const i = n;
         n += 1;
-        fx[i] = x; fy[i] = y; fz[i] = z;
+        const j = i * 3;
+        pos[j] = x; pos[j + 1] = y; pos[j + 2] = z;
         fvx[i] = vx; fvy[i] = vy; fvz[i] = vz;
-        flife[i] = life; fmax[i] = life;
+        flife[i] = life; finvMax[i] = life > 0 ? 1 / life : 1;
         fs0[i] = s0; fs1[i] = s1;
         const hc = hexColor(hex);
-        fr[i] = hc.r; fg[i] = hc.g; fb[i] = hc.b;
-        const j = i * 3;
         colA[j] = hc.r; colA[j + 1] = hc.g; colA[j + 2] = hc.b;
         fa[i] = a;
         fgrav[i] = grav; fdrag[i] = drag; fmode[i] = mode;
@@ -1523,32 +1520,32 @@ export function createBattle(notify) {
           if (lf <= 0) {
             n -= 1;
             if (i < n) {
-              fx[i] = fx[n]; fy[i] = fy[n]; fz[i] = fz[n];
-              fvx[i] = fvx[n]; fvy[i] = fvy[n]; fvz[i] = fvz[n];
-              flife[i] = flife[n]; fmax[i] = fmax[n];
-              fs0[i] = fs0[n]; fs1[i] = fs1[n];
-              fr[i] = fr[n]; fg[i] = fg[n]; fb[i] = fb[n]; fa[i] = fa[n];
               const ji = i * 3, jn = n * 3;
+              pos[ji] = pos[jn]; pos[ji + 1] = pos[jn + 1]; pos[ji + 2] = pos[jn + 2];
               colA[ji] = colA[jn]; colA[ji + 1] = colA[jn + 1]; colA[ji + 2] = colA[jn + 2];
+              fvx[i] = fvx[n]; fvy[i] = fvy[n]; fvz[i] = fvz[n];
+              flife[i] = flife[n]; finvMax[i] = finvMax[n];
+              fs0[i] = fs0[n]; fs1[i] = fs1[n];
+              fa[i] = fa[n];
               fgrav[i] = fgrav[n]; fdrag[i] = fdrag[n]; fmode[i] = fmode[n];
             }
             continue;
           }
           flife[i] = lf;
-          const dr = Math.max(0, 1 - fdrag[i] * dt);
-          const vx = fvx[i] * dr;
-          const vy = fvy[i] * dr - fgrav[i] * dt;
-          const vz = fvz[i] * dr;
+          const dr = 1 - fdrag[i] * dt;
+          const dragMul = dr > 0 ? dr : 0;
+          const vx = fvx[i] * dragMul;
+          const vy = fvy[i] * dragMul - fgrav[i] * dt;
+          const vz = fvz[i] * dragMul;
           fvx[i] = vx; fvy[i] = vy; fvz[i] = vz;
-          const nx = fx[i] + vx * dt;
-          const ny = fy[i] + vy * dt;
-          const nz = fz[i] + vz * dt;
-          fx[i] = nx; fy[i] = ny; fz[i] = nz;
-          const t = 1 - lf / fmax[i];
           const j = i * 3;
-          pos[j] = nx; pos[j + 1] = ny; pos[j + 2] = nz;
-          size[i] = fs0[i] + (fs1[i] - fs0[i]) * t;
-          alpha[i] = fa[i] * (fmode[i] > 0.5 ? Math.sin(t * Math.PI) : (1 - t) * (1 - t * 0.3));
+          pos[j] += vx * dt;
+          pos[j + 1] += vy * dt;
+          pos[j + 2] += vz * dt;
+          const t = 1 - lf * finvMax[i];
+          const s0 = fs0[i];
+          size[i] = s0 + (fs1[i] - s0) * t;
+          alpha[i] = fa[i] * (fmode[i] > 0.5 ? 4 * t * (1 - t) : (1 - t) * (1 - t * 0.3));
           i += 1;
         }
         g2.setDrawRange(0, n);
@@ -1938,7 +1935,6 @@ export function createBattle(notify) {
         ),
         M.vc,
       );
-      turn.castShadow = true;
       const cradle = new THREE.Group();
       cradle.position.y = 0.04;
       cradle.rotation.x = -0.08;
@@ -1958,9 +1954,7 @@ export function createBattle(notify) {
         ),
         M.vc,
       );
-      stock.castShadow = true;
       const bow = new THREE.Mesh(bowGeo, M.vc);
-      bow.castShadow = true;
       const bow2 = new THREE.Mesh(bowGeo, M.vc);
       bow2.position.y = 0.02;
       bow2.scale.setScalar(0.92);
@@ -2071,7 +2065,6 @@ export function createBattle(notify) {
         M.teal,
       );
       gem.scale.set(0.03, 0.05, 0.03);
-      gem.castShadow = true;
       const halo = glowSprite(C.teal, 0.14, 0.55);
       const orbit = new THREE.Group();
       for (let k = 0; k < 5; k += 1) {
@@ -2191,7 +2184,6 @@ export function createBattle(notify) {
         ),
         M.vc,
       );
-      tube.castShadow = true;
       const tube2 = tube.clone();
       tube2.position.x = 0.03;
       tube2.scale.setScalar(0.88);
@@ -2483,15 +2475,18 @@ export function createBattle(notify) {
   const _hpPos = new THREE.Vector3();
   const _hpScl = new THREE.Vector3();
   const _hpMat = new THREE.Matrix4();
+  const _hpBlue = hexColor(0x6ce0ff);
+  const _hpRed = hexColor(0xff4048);
+  const _hpOrange = hexColor(0xff9a3a);
   function syncHpBars(camObj) {
     if (!camObj) return;
-    if (game.intro >= 1.85 && shake.mag === 0) {
+    if (game.intro >= 1.85) {
       _hpQ.copy(camObj.quaternion);
     } else {
       world.getWorldQuaternion(_hpWorldQ).invert();
       camObj.getWorldQuaternion(_hpQ).premultiply(_hpWorldQ);
     }
-    const qx = _hpQ.x, qy = _hpQ.y, qz = _hpQ.z, qw = _hpQ.w;
+    const qx = _hpQ._x, qy = _hpQ._y, qz = _hpQ._z, qw = _hpQ._w;
     const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
     const xx = qx * x2, xy = qx * y2, xz = qx * z2;
     const yy = qy * y2, yz = qy * z2, zz = qz * z2;
@@ -2541,8 +2536,7 @@ export function createBattle(notify) {
       flArr[o + 13] = py + r1 * fShift + f1 * 0.0012;
       flArr[o + 14] = pz + r2 * fShift + f2 * 0.0012;
       flArr[o + 15] = 1;
-      const fillHex = e.slowT > 0 ? 0x6ce0ff : ratio > 0.35 ? 0xff4048 : 0xff9a3a;
-      hpFillInst.setColorAt(idx, hexColor(fillHex));
+      hpFillInst.setColorAt(idx, e.slowT > 0 ? _hpBlue : ratio > 0.35 ? _hpRed : _hpOrange);
       idx += 1;
     }
     hpBgInst.count = idx;
@@ -2620,7 +2614,7 @@ export function createBattle(notify) {
       return m;
     };
     if (kind === "grub") {
-      e.body.add(add(enemyGeo.soldier(), e.mat, [0, 0, 0], true));
+      e.body.add(add(enemyGeo.soldier(), e.mat, [0, 0, 0], false));
       [1, -1].forEach((side) => {
         const leg = add(enemyGeo.soldierLeg(), e.mat, [side * 0.0075, 0.026, 0], false);
         leg.userData = { side, i: 0 };
@@ -2628,7 +2622,7 @@ export function createBattle(notify) {
         e.limbs.push(leg);
       });
     } else if (kind === "runner") {
-      e.body.add(add(enemyGeo.assassin(), e.mat, [0, 0, 0], true));
+      e.body.add(add(enemyGeo.assassin(), e.mat, [0, 0, 0], false));
       const tail = add(enemyGeo.scarf(), e.mat, [0, 0.058, -0.01], false);
       tail.rotation.x = -0.35;
       e.body.add(tail);
@@ -2656,7 +2650,7 @@ export function createBattle(notify) {
         ),
       );
     } else if (kind === "bulwark") {
-      e.body.add(add(enemyGeo.cart(), e.mat, [0, 0, 0], true));
+      e.body.add(add(enemyGeo.cart(), e.mat, [0, 0, 0], false));
       [
         [0.03, 0.022],
         [-0.03, 0.022],
@@ -2669,12 +2663,12 @@ export function createBattle(notify) {
         e.limbs.push(w);
       });
     } else if (kind === "colossus") {
-      e.body.add(add(enemyGeo.tyrant(), e.mat, [0, 0, 0], true));
+      e.body.add(add(enemyGeo.tyrant(), e.mat, [0, 0, 0], false));
       [
         [0.044, 0.092],
         [-0.044, 0.092],
       ].forEach(([x, y], i) => {
-        const arm = add(enemyGeo.tyrantArm(), e.mat, [x, y, 0], true);
+        const arm = add(enemyGeo.tyrantArm(), e.mat, [x, y, 0], false);
         arm.userData = { arm: true, i };
         e.body.add(arm);
         e.limbs.push(arm);
@@ -2732,7 +2726,7 @@ export function createBattle(notify) {
       aura.position.y = 0.08;
       e.body.add(aura);
     } else if (kind === "wisp") {
-      e.body.add(add(enemyGeo.bat(), e.mat, [0, 0, 0], true));
+      e.body.add(add(enemyGeo.bat(), e.mat, [0, 0, 0], false));
       e.wings = [1, -1].map((side) => {
         const w = add(enemyGeo.wing(), wingMat, [side * 0.009, 0.002, -0.002], false);
         w.scale.x = side;
@@ -3075,7 +3069,7 @@ export function createBattle(notify) {
     });
   }
   function startGame() {
-    _worldSettled = false;
+    _introSettled = false;
     resetBoard();
     game.state = "build";
     game.countdown = game.countdownMax = 30;
@@ -3598,16 +3592,21 @@ export function createBattle(notify) {
       animateEnemy(e, dt * moveMul);
     }
 
-    for (const t of towers) {
+    for (let ti = 0; ti < towers.length; ti += 1) {
+      const t = towers[ti];
       t.cd -= dt;
       const rate = towerStat(t, "rate");
       const range = towerStat(t, "range");
+      const rangeSq = range * range;
+      const canAir = TOWERS[t.type].air;
       let best = null;
-      for (const e of enemies) {
-        if (e.fly && !TOWERS[t.type].air) continue;
+      for (let ei = 0; ei < enemies.length; ei += 1) {
+        const e = enemies[ei];
+        if (e.fly && !canAir) continue;
         if (e.spawnT < 0.3) continue;
-        const d = Math.hypot(e.root.position.x - t.x, e.root.position.z - t.z);
-        if (d <= range && (!best || e.dist > best.dist)) best = e;
+        const dx = e.root.position.x - t.x;
+        const dz = e.root.position.z - t.z;
+        if (dx * dx + dz * dz <= rangeSq && (!best || e.dist > best.dist)) best = e;
       }
       if (best) {
         const want = Math.atan2(best.root.position.x - t.x, best.root.position.z - t.z);
@@ -3651,7 +3650,11 @@ export function createBattle(notify) {
         delta.multiplyScalar(1 / dist);
         p.pos.addScaledVector(delta, step);
         p.mesh.quaternion.setFromUnitVectors(Z_AXIS, delta);
-        glow.spawn(p.pos.x, p.pos.y, p.pos.z, 0, 0, 0, 0.18, 0.009, 0.002, 0xffc070, 0.7, 0, 0);
+        p.trailT = (p.trailT || 0) + dt;
+        if (p.trailT >= 1 / 45) {
+          p.trailT -= 1 / 45;
+          glow.spawn(p.pos.x, p.pos.y, p.pos.z, 0, 0, 0, 0.18, 0.009, 0.002, 0xffc070, 0.7, 0, 0);
+        }
       } else if (p.type === "fire") {
         p.t += dt / p.T;
         const k = Math.min(1, p.t);
@@ -3660,23 +3663,27 @@ export function createBattle(notify) {
         p.mesh.rotation.x += dt * 9;
         p.mesh.rotation.y += dt * 7;
         const mp = p.mesh.position;
-        glow.spawn(
-          mp.x,
-          mp.y,
-          mp.z,
-          rand(-0.02, 0.02),
-          rand(0.0, 0.04),
-          rand(-0.02, 0.02),
-          rand(0.25, 0.45),
-          0.02,
-          0.004,
-          0xff7a30,
-          0.9,
-          -0.05,
-          0.5,
-        );
-        if (Math.random() < 0.5)
-          haze.spawn(mp.x, mp.y, mp.z, 0, 0.02, 0, 0.7, 0.012, 0.03, 0x4a4048, 0.35, -0.01, 0.5, 1);
+        p.trailT = (p.trailT || 0) + dt;
+        if (p.trailT >= 1 / 45) {
+          p.trailT -= 1 / 45;
+          glow.spawn(
+            mp.x,
+            mp.y,
+            mp.z,
+            rand(-0.02, 0.02),
+            rand(0.0, 0.04),
+            rand(-0.02, 0.02),
+            rand(0.25, 0.45),
+            0.02,
+            0.004,
+            0xff7a30,
+            0.9,
+            -0.05,
+            0.5,
+          );
+          if (Math.random() < 0.5)
+            haze.spawn(mp.x, mp.y, mp.z, 0, 0.02, 0, 0.7, 0.012, 0.03, 0x4a4048, 0.35, -0.01, 0.5, 1);
+        }
         if (k >= 1) {
           explode(p);
           fxRoot.remove(p.mesh);
@@ -3796,16 +3803,27 @@ export function createBattle(notify) {
 
   // ───────────────────────────── ambient motion ─────────────────────────────
   const amb = { fire: 0, cloud: 0, mist: 0, portal: 0, core: 0, ember: 0 };
-  let _worldSettled = false;
+  const _coreBlue = hexColor(0x2a7cff);
+  const _coreRed = hexColor(0xff3060);
+  const _padTeal = hexColor(C.teal);
+  const _padSel = hexColor(0xffe2a8);
+  const _towerColorCache = {
+    ballista: hexColor(TOWERS.ballista.color),
+    prism: hexColor(TOWERS.prism.color),
+    ember: hexColor(TOWERS.ember.color),
+  };
+  let _introSettled = false;
   function ambient(dt, t) {
     const intro = game.intro;
     const introActive = intro < 1.85;
     let worldMoved = introActive;
     if (introActive) {
+      _introSettled = false;
       const introK = easeOutBack(clamp(intro / 1.6, 0, 1));
       world.scale.setScalar(Math.max(0.001, introK));
       world.rotation.y = (1 - easeOutCubic(clamp(intro / 1.8, 0, 1))) * -0.6;
-    } else if (!_worldSettled) {
+    } else if (!_introSettled) {
+      _introSettled = true;
       world.scale.setScalar(1);
       world.rotation.y = 0;
       worldMoved = true;
@@ -3815,14 +3833,11 @@ export function createBattle(notify) {
       shake.x = Math.sin(t * 73) * shake.mag;
       shake.y = Math.cos(t * 97) * shake.mag * 0.7;
       shake.z = Math.sin(t * 61 + 1.3) * shake.mag;
-      world.position.set(shake.x, shake.y, shake.z);
-      worldMoved = true;
-      _worldSettled = false;
-    } else if (!_worldSettled) {
+    } else if (shake.mag !== 0) {
       shake.mag = 0;
-      world.position.set(0, 0, 0);
-      worldMoved = true;
-      if (!introActive) _worldSettled = true;
+      shake.x = 0;
+      shake.y = 0;
+      shake.z = 0;
     }
     if (worldMoved) {
       world.updateMatrix();
@@ -3855,14 +3870,12 @@ export function createBattle(notify) {
     const lifeK = game.lives / 20;
     if (game.coreHit > 0) game.coreHit = Math.max(0, game.coreHit - dt * 2);
     const coreHit = game.coreHit || 0;
-    const cBlue = hexColor(0x2a7cff);
     if (coreHit > 0) {
-      const cRed = hexColor(0xff3060);
-      coreMat.emissive.r = cBlue.r + (cRed.r - cBlue.r) * coreHit;
-      coreMat.emissive.g = cBlue.g + (cRed.g - cBlue.g) * coreHit;
-      coreMat.emissive.b = cBlue.b + (cRed.b - cBlue.b) * coreHit;
+      coreMat.emissive.r = _coreBlue.r + (_coreRed.r - _coreBlue.r) * coreHit;
+      coreMat.emissive.g = _coreBlue.g + (_coreRed.g - _coreBlue.g) * coreHit;
+      coreMat.emissive.b = _coreBlue.b + (_coreRed.b - _coreBlue.b) * coreHit;
     } else {
-      coreMat.emissive.copy(cBlue);
+      coreMat.emissive.copy(_coreBlue);
     }
     coreMat.emissiveIntensity = 0.8 + lifeK * 1.2 + coreHit * 2;
     coreGlow.material.opacity = 0.35 + lifeK * 0.55;
@@ -3905,7 +3918,7 @@ export function createBattle(notify) {
       const u = pad.rune.material.uniforms;
       const idle = pad.tower ? 0.18 : playing ? 0.45 + Math.sin(t * 2.2 + i * 0.7) * 0.15 : 0.3;
       u.uGlow.value = sel || foc ? 1.1 : idle;
-      u.uColor.value.copy(hexColor(pad.tower ? TOWERS[pad.tower.type].color : sel ? 0xffe2a8 : C.teal));
+      u.uColor.value.copy(pad.tower ? _towerColorCache[pad.tower.type] : sel ? _padSel : _padTeal);
       u.uSpin.value = sel ? 0.35 : 0.08;
     }
 
@@ -4405,7 +4418,7 @@ export function createBattle(notify) {
   portal.matrixAutoUpdate = false; portal.updateMatrix();
   portalRune.matrixAutoUpdate = false; portalRune.updateMatrix();
   bastion.matrixAutoUpdate = false; bastion.updateMatrix();
-  freezeTree(bastionBody, true);
+  freezeTree(bastionBody, false);
   for (let i = 0; i < pads.length; i += 1) freezeTree(pads[i].group, true);
   haze.points.matrixAutoUpdate = false; haze.points.updateMatrix();
   glow.points.matrixAutoUpdate = false; glow.points.updateMatrix();
@@ -4460,6 +4473,7 @@ export function createBattle(notify) {
     bastion: BASTION,
     glow,
     haze,
+    shake,
     setGpuAccel,
   };
 }

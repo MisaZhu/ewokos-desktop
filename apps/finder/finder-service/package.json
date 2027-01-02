@@ -16,6 +16,7 @@
         "host": [
           "ewok.fs.list",
           "ewok.fs.read",
+          "ewok.apps.list",
           "ewok.sys.launch"
         ]
       },

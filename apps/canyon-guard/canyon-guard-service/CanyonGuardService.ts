@@ -83,7 +83,7 @@ export function createCanyonGuardService() {
   let renderer: SokolThreeRenderer | null = null;
   let attaching = false;
   let initialStatusSynced = false;
-  let simTimer: ReturnType<typeof setInterval> | null = null;
+  let simTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let rectProvider: (() => StageRect) | null = null;
   let lastTickMs = Date.now();
@@ -139,7 +139,7 @@ export function createCanyonGuardService() {
       bgBottom: 0xff152943,
       showGrid: false,
       timeSec: world.getTimeSec(),
-      target: world.camTarget,
+      target: world.renderTarget,
       shadeOverride,
     });
   };
@@ -148,16 +148,15 @@ export function createCanyonGuardService() {
     if (simTimer) return;
     lastTickMs = Date.now();
     nextHudMs = lastTickMs + 160;
-    // The native consumer paces at 120 Hz and reads the latest slot. Round
-    // down to whole milliseconds so production never caps it at 111 Hz.
-    simTimer = setInterval(() => {
+    // The native consumer paces at 120 Hz and reads the latest slot. Use a
+    // self-scheduled setTimeout with phase-preserving 8 ms pacing (125 Hz) on
+    // GPU backends instead of setInterval: nsh-js reschedules overrun intervals
+    // to `now + period`, which otherwise injects a full dead sleep after every
+    // slow wave tick.
+    let nextTickMs = lastTickMs;
+    const step = () => {
+      simTimer = null;
       const now = Date.now();
-      if (!lastGpuAccel) {
-        // On pure-SW CPU rasterizers, pace production ~50% ahead of actual
-        // consumer fps so the renderer is never starved while saving ~30% CPU.
-        const minMs = Math.max(14, Math.min(26, Math.floor(1000 / Math.max(38, lastRenderFps * 1.5))));
-        if (now - lastTickMs < minMs) return;
-      }
       const dt = (now - lastTickMs) * 0.001;
       lastTickMs = now;
       world.update(dt);
@@ -166,7 +165,19 @@ export function createCanyonGuardService() {
         nextHudMs = now + 500;
         publishHud(false);
       }
-    }, Math.floor(1000 / 120));
+      const after = Date.now();
+      let delayMs: number;
+      if (!lastGpuAccel) {
+        const minMs = Math.max(14, Math.min(26, Math.floor(1000 / Math.max(38, lastRenderFps * 1.5))));
+        delayMs = Math.max(1, minMs - (after - now));
+      } else {
+        nextTickMs += 8;
+        if (nextTickMs + 8 < after) nextTickMs = after;
+        delayMs = Math.max(0, nextTickMs - after);
+      }
+      simTimer = setTimeout(step, delayMs);
+    };
+    simTimer = setTimeout(step, 0);
   };
 
   const attach = async (getRect: () => StageRect) => {
@@ -268,7 +279,7 @@ export function createCanyonGuardService() {
 
   const dispose = () => {
     if (simTimer) {
-      clearInterval(simTimer);
+      clearTimeout(simTimer);
       simTimer = null;
     }
     if (pollTimer) {

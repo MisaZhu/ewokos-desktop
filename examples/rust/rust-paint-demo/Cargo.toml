@@ -1,0 +1,21 @@
+[package]
+name = "rust-paint-demo"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-NSH self-drawn native Rust GUI example over libdesk"
+publish = false
+
+[lib]
+name = "rust_paint_demo"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "rust-paint-demo"
+path = "src/main.rs"
+
+[dependencies]
+ewok-rt = { path = "../../../rust/ewok-rt" }
+ewok-desk = { path = "../../../rust/ewok-desk" }
+
+[lints]
+workspace = true

@@ -209,6 +209,7 @@ typedef struct {
     char  pkg_version[32];
     char  pkg_slug[128];     /* "<dir>" or "<cluster>/<sub-entity>" under /apps/ */
     char  pkg_dir[256];      /* /apps/<slug> */
+    char  app_type[16];      /* "nsh" | "rust" | "c" */
     bool  standalone;
     bool  native_bin;
     char  depends_on[EWOK_MAX_DEPS][96];

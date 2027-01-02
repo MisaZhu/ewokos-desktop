@@ -66,23 +66,99 @@ if [ -z "$VK_INC" ]; then
     VK_INC="$CACHE_DIR/vulkan-headers/include"
 fi
 
-# Stage sources in build/ so $UNKERNEL_DIR stays clean, and skip redundant
-# host-to-GPU diff scans + double-memcpy merge_read on pure TRANSFER_DST
-# readback staging buffers (cuts per-frame flush/readback overhead on wgpu-hal).
+# Stage sources in build/ so $UNKERNEL_DIR stays clean:
+# 1. Skip redundant host-to-GPU diff scans + double-memcpy merge_read on pure
+#    TRANSFER_DST readback staging buffers.
+# 2. Tag GPU-written buffer dirty ranges with submit sequence numbers so
+#    waiting on frame N's fence only reads back buffers written by <= N,
+#    allowing true 2-slot CPU/GPU/vsock pipelining without stalling on frame N+1.
 cp "$ICD_SRC/kwvk.h" "$ICD_SRC/icd.c" "$ICD_SRC/link.c" "$ICD_SRC/wsi.c" "$WORK_DIR/"
-python3 - "$WORK_DIR/icd.c" <<'PY'
+python3 - "$WORK_DIR/kwvk.h" "$WORK_DIR/icd.c" <<'PY'
 import sys
-path = sys.argv[1]
-src = open(path, 'r', encoding='utf-8').read()
+hpath, cpath = sys.argv[1], sys.argv[2]
+
+hsrc = open(hpath, 'r', encoding='utf-8').read()
+hsrc = hsrc.replace(
+    "\tint fence_sync; /* KWVK_FENCE_SYNC=1: fences signal at their submit's reply */\n",
+    "\tint fence_sync; /* KWVK_FENCE_SYNC=1: fences signal at their submit's reply */\n\tuint64_t submit_seq, done_seq;\n",
+    1,
+)
+hsrc = hsrc.replace(
+    "\tstruct kw_ranges dirty; /* what submitted work may have written: read back at the next wait (or map) */\n",
+    "\tstruct kw_ranges dirty; /* what submitted work may have written: read back at the next wait (or map) */\n\tuint64_t dirty_seq;\n",
+    1,
+)
+hsrc = hsrc.replace(
+    "\tuint32_t polls; /* vkGetFenceStatus calls that found r pending */\n",
+    "\tuint32_t polls; /* vkGetFenceStatus calls that found r pending */\n\tuint64_t submit_seq;\n",
+    1,
+)
+open(hpath, 'w', encoding='utf-8').write(hsrc)
+
+src = open(cpath, 'r', encoding='utf-8').read()
 old1 = "static void send_diff_range(struct kw_device *d, struct kw_buffer *b, uint64_t lo, uint64_t hi)\n{"
 new1 = old1 + "\n\tif (b->usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT)\n\t\treturn;"
 old2 = "merge_read(b->mem->shadow + at, b->mem->sent ? b->mem->sent + at : NULL, rep->bin, n2);"
 new2 = "merge_read(b->mem->shadow + at, (b->mem->sent && b->usage != VK_BUFFER_USAGE_TRANSFER_DST_BIT) ? b->mem->sent + at : NULL, rep->bin, n2);"
-if old1 in src and "b->usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT" not in src:
-    src = src.replace(old1, new1, 1)
-if old2 in src:
-    src = src.replace(old2, new2, 1)
-open(path, 'w', encoding='utf-8').write(src)
+old3 = "\t\t\tif (!b->dirty.n || !b->mem || !b->mem->shadow || (only ? b->mem != only : !b->mem->mapped))\n\t\t\t\tcontinue;"
+new3 = (
+    "\t\t\tif (!b->dirty.n || !b->mem || !b->mem->shadow || (only ? b->mem != only : !b->mem->mapped))\n\t\t\t\tcontinue;\n"
+    "\t\t\tif (!only && b->dirty_seq > __atomic_load_n(&d->done_seq, __ATOMIC_ACQUIRE))\n\t\t\t\tcontinue;"
+)
+old4 = "\t\t__atomic_store_n(&f->signaled, 1, __ATOMIC_RELEASE);\n\t\treturn 1;"
+new4 = (
+    "\t\tuint64_t fseq = f->submit_seq;\n"
+    "\t\tuint64_t cur = __atomic_load_n(&d->done_seq, __ATOMIC_RELAXED);\n"
+    "\t\twhile (fseq > cur && !__atomic_compare_exchange_n(&d->done_seq, &cur, fseq, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))\n"
+    "\t\t\t;\n"
+    "\t\t__atomic_store_n(&f->signaled, 1, __ATOMIC_RELEASE);\n\t\treturn 1;"
+)
+old5 = """\t\t\tfor (size_t w = 0; w < cb->nwritten; w++)
+\t\t\t\tfor (int q = 0; q < cb->written[w].r.n; q++)
+\t\t\t\t\tkw_ranges_add(&cb->written[w].buf->dirty, cb->written[w].r.lo[q], cb->written[w].r.hi[q]);
+\t\t}
+\tJS(&j, "]}");
+\tuint32_t fast = 0;
+\tint writes_mapped = 0; /* the GPU may write host-visible memory (the lists hold no device-only buffer) */
+\tfor (uint32_t i = 0; i < n && !writes_mapped; i++)
+\t\tfor (uint32_t k = 0; k < si[i].commandBufferCount; k++)
+\t\t\twrites_mapped |= CB(si[i].pCommandBuffers[k])->nwritten > 0;
+\tif (f && (d->fence_sync || writes_mapped)) {
+\t\tf->signaled = 0;
+\t\tf->polls = 0;
+\t\tf->r = link_send(d->link, &j, NULL, 0, 1);
+\t} else if (f) {"""
+new5 = """\t\t}
+\tJS(&j, "]}");
+\tuint32_t fast = 0;
+\tint writes_mapped = 0; /* the GPU may write host-visible memory (the lists hold no device-only buffer) */
+\tfor (uint32_t i = 0; i < n && !writes_mapped; i++)
+\t\tfor (uint32_t k = 0; k < si[i].commandBufferCount; k++)
+\t\t\twrites_mapped |= CB(si[i].pCommandBuffers[k])->nwritten > 0;
+\tuint64_t wseq = (f && (d->fence_sync || writes_mapped)) ? ++d->submit_seq : 0;
+\tfor (uint32_t i = 0; i < n; i++)
+\t\tfor (uint32_t k = 0; k < si[i].commandBufferCount; k++) {
+\t\t\tstruct kw_cmdbuf *cb = CB(si[i].pCommandBuffers[k]);
+\t\t\tfor (size_t w = 0; w < cb->nwritten; w++) {
+\t\t\t\tcb->written[w].buf->dirty_seq = wseq;
+\t\t\t\tfor (int q = 0; q < cb->written[w].r.n; q++)
+\t\t\t\t\tkw_ranges_add(&cb->written[w].buf->dirty, cb->written[w].r.lo[q], cb->written[w].r.hi[q]);
+\t\t\t}
+\t\t}
+\tif (f && (d->fence_sync || writes_mapped)) {
+\t\tf->signaled = 0;
+\t\tf->polls = 0;
+\t\tf->submit_seq = wseq;
+\t\tf->r = link_send(d->link, &j, NULL, 0, 1);
+\t} else if (f) {
+\t\tf->submit_seq = 0;"""
+old6 = "\tif (lost || d->link->dead)\n\t\treturn VK_ERROR_DEVICE_LOST;\n\tkw_readback(d, NULL);"
+new6 = "\tif (lost || d->link->dead)\n\t\treturn VK_ERROR_DEVICE_LOST;\n\t__atomic_store_n(&d->done_seq, d->submit_seq, __ATOMIC_RELEASE);\n\tkw_readback(d, NULL);"
+
+for label, old, new in [("1", old1, new1), ("2", old2, new2), ("3", old3, new3), ("4", old4, new4), ("5", old5, new5), ("6", old6, new6)]:
+    assert old in src, f"kwvk patch {label} anchor not found"
+    src = src.replace(old, new, 1)
+open(cpath, 'w', encoding='utf-8').write(src)
 PY
 
 "$ZIG" cc -target "$TARGET" -shared -fPIC -O2 -D_GNU_SOURCE -Wl,--strip-debug \

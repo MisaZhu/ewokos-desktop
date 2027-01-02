@@ -188,6 +188,17 @@ bool ewok_registry_scan(ewok_registry_t* reg, const char* apps_root) {
             copy_str(e->pkg_version, sizeof(e->pkg_version), pkg_ver);
             copy_str(e->pkg_slug, sizeof(e->pkg_slug), slugs[i]);
             copy_str(e->pkg_dir, sizeof(e->pkg_dir), pkg_dir);
+            const char* at = jval_str(eo, "appType", "");
+            if (!at[0]) at = jval_str(doc, "appType", "nsh");
+            if (strcmp(at, "rust") != 0 && strcmp(at, "c") != 0) at = "nsh";
+            copy_str(e->app_type, sizeof(e->app_type), at);
+            e->native_bin = (strcmp(at, "rust") == 0 || strcmp(at, "c") == 0 ||
+                             jval_bool(eo, "native", false));
+            if (e->native_bin && e->entry[0] && e->entry[0] != '/') {
+                char abs_bin[384];
+                snprintf(abs_bin, sizeof(abs_bin), "%s/%s", pkg_dir, e->entry);
+                copy_str(e->entry, sizeof(e->entry), abs_bin);
+            }
             e->standalone = jval_bool(eo, "standalone", false);
             read_dep_array(eo, "dependsOn", e->depends_on, &e->ndepends);
             read_dep_array(eo, "optionalDependsOn", e->opt_depends, &e->nopt_depends);
@@ -196,7 +207,7 @@ bool ewok_registry_scan(ewok_registry_t* reg, const char* apps_root) {
         free(slugs[i]);
     }
 
-    /* Also discover native C/ELF applications declared in /etc/desk/apps.json
+    /* Also discover native rust/c executables declared in /etc/desk/apps.json
      * when scanning the default system registry (apps_root == NULL). */
     if (!apps_root || !apps_root[0]) {
         char* raw_apps = ewok_read_file("/etc/desk/apps.json", NULL);
@@ -215,13 +226,18 @@ bool ewok_registry_scan(ewok_registry_t* reg, const char* apps_root) {
                     if (ewok_registry_find(reg, eid, NULL)) continue;
                     ewok_entity_t* e = reg_push_entity(reg);
                     if (!e) continue;
+                    const char* at = jval_str(ao, "appType", "c");
+                    if (strcmp(at, "rust") != 0 && strcmp(at, "nsh") != 0) at = "c";
                     copy_str(e->id, sizeof(e->id), eid);
                     copy_str(e->type, sizeof(e->type), "app");
+                    copy_str(e->app_type, sizeof(e->app_type), at);
                     copy_str(e->short_id, sizeof(e->short_id), jval_str(ao, "shortId", ""));
                     copy_str(e->name, sizeof(e->name), jval_str(ao, "name", eid));
                     copy_str(e->entry, sizeof(e->entry), bin);
-                    copy_str(e->description, sizeof(e->description), "Native EwokOS executable");
-                    copy_str(e->pkg_name, sizeof(e->pkg_name), "native");
+                    copy_str(e->description, sizeof(e->description),
+                             strcmp(at, "rust") == 0 ? "Native EwokOS rust executable"
+                                                     : "Native EwokOS c executable");
+                    copy_str(e->pkg_name, sizeof(e->pkg_name), at);
                     copy_str(e->pkg_version, sizeof(e->pkg_version), "native");
                     copy_str(e->pkg_slug, sizeof(e->pkg_slug),
                              e->short_id[0] ? e->short_id : eid);

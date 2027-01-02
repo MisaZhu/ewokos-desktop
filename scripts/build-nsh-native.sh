@@ -6,9 +6,10 @@
 #      staticlib with `-C panic=abort -C target-feature=-crt-static --cfg rustix_use_libc`
 #      so zero Linux `svc` instructions are emitted.
 #   2. Strip debug info and redirect ABI-divergent musl symbols to `__musl_*` via
-#      `aarch64-none-elf-objcopy --redefine-syms=nsh/runtime/ewok_abi/musl_redefine.syms`.
-#   3. Compile `nsh/runtime/ewok_abi/{main_entry,musl_shim,desk_bridge}.c` against EwokOS SDK.
-#   4. Link with `nsh/runtime/ewok_abi/ewok_rust.ld` (64-byte aligned `.tdata` so Rust ELF TLS
+#      `aarch64-none-elf-objcopy --redefine-syms=libs/ewok-rust-abi/musl_redefine.syms`.
+#   3. Compile `libs/ewok-rust-abi/musl_shim.c` and
+#      `nsh/runtime/ewok_abi/{main_entry,desk_bridge,term_bridge}.c` against EwokOS SDK.
+#   4. Link with `libs/ewok-rust-abi/ewok_rust.ld` (64-byte aligned `.tdata` so Rust ELF TLS
 #      coexists cleanly with EwokOS's 24-byte `emutls_block_t` at `TPIDR_EL0`) against
 #      `libdesk.a`, `libdui.a`, EwokOS SDK libs, and `libgcc.a`.
 set -eu
@@ -52,7 +53,8 @@ EWOK_STRIP="$EWOK_TC/aarch64-none-elf-strip"
 GCC_INC="$("$EWOK_CC" -print-file-name=include)"
 NEWLIB_INC="$EWOK_TC_ROOT/aarch64-none-elf/include"
 LIBGCC="$("$EWOK_CC" -print-libgcc-file-name)"
-COMPAT_H="$ROOT/nsh/runtime/ewok_abi/ewok_compat.h"
+RUST_ABI_DIR="$ROOT/libs/ewok-rust-abi"
+COMPAT_H="$RUST_ABI_DIR/ewok_compat.h"
 
 OUT_DIR="${EWOK_OUT:-$ROOT/build/ewokos/aarch64}"
 BOARD_BSP_LIBS="${BOARD_BSP_LIBS:--lbsp -larch_virt}"
@@ -78,7 +80,7 @@ CC_aarch64_unknown_linux_musl="$EWOK_CC" \
 AR_aarch64_unknown_linux_musl="$EWOK_AR" \
 CFLAGS_aarch64_unknown_linux_musl="-march=armv8-a -I$EWOK_SDK/include -D__ewokos__=1 -DDESK_OS_EWOKOS=1 -mno-outline-atomics -include $COMPAT_H" \
 BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-unknown-linux-musl -I$EWOK_SDK/include -isystem $GCC_INC -isystem $NEWLIB_INC -D__ewokos__=1 -DDESK_OS_EWOKOS=1" \
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$ROOT/nsh/runtime/ewok_abi/rust_cdylib_linker.sh" \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$RUST_ABI_DIR/rust_cdylib_linker.sh" \
 RUSTFLAGS="-C linker-flavor=ld.lld -C link-arg=--unresolved-symbols=ignore-all -C link-arg=--allow-shlib-undefined -C target-feature=-crt-static -C panic=abort -C relocation-model=pic --cfg rustix_use_libc" \
 cargo build --release --target aarch64-unknown-linux-musl -p nsh-ewokos-runtime --lib --no-default-features --features "$FEATURES"
 
@@ -90,12 +92,12 @@ if [ "${FORCE_NSH:-0}" != "1" ] && [ -x "$NSH_BIN" ]; then
         "$OUT_DIR/libdui.a" \
         "$OUT_DIR/libplatform.a" \
         "$ROOT/nsh/runtime/ewok_abi/main_entry.c" \
-        "$ROOT/nsh/runtime/ewok_abi/musl_shim.c" \
+        "$RUST_ABI_DIR/musl_shim.c" \
         "$ROOT/nsh/runtime/ewok_abi/desk_bridge.c" \
         "$ROOT/nsh/runtime/ewok_abi/term_bridge.c" \
-        "$ROOT/nsh/runtime/ewok_abi/ewok_compat.h" \
-        "$ROOT/nsh/runtime/ewok_abi/ewok_rust.ld" \
-        "$ROOT/nsh/runtime/ewok_abi/musl_redefine.syms" \
+        "$RUST_ABI_DIR/ewok_compat.h" \
+        "$RUST_ABI_DIR/ewok_rust.ld" \
+        "$RUST_ABI_DIR/musl_redefine.syms" \
         "$0"; do
         if [ -e "$dep" ] && [ "$dep" -nt "$NSH_BIN" ]; then
             up_to_date=0
@@ -111,12 +113,21 @@ fi
 
 echo "[nsh-native] redefining musl ABI symbols on staticlib"
 "$EWOK_OBJCOPY" --strip-debug \
-    --redefine-syms="$ROOT/nsh/runtime/ewok_abi/musl_redefine.syms" \
+    --redefine-syms="$RUST_ABI_DIR/musl_redefine.syms" \
     "$RUST_LIB" \
     "$OUT_DIR/libnsh_ewokos_runtime_ewok.a"
 
-echo "[nsh-native] compiling nsh/runtime/ewok_abi/*.c"
-for f in main_entry musl_shim desk_bridge term_bridge; do
+echo "[nsh-native] compiling libs/ewok-rust-abi/musl_shim.c & nsh/runtime/ewok_abi/*.c"
+"$EWOK_CC" \
+    -march=armv8-a -Wall -Wextra -fPIC \
+    -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
+    -Wno-unused-parameter -mno-outline-atomics -std=gnu11 \
+    -D__ewokos__=1 -DDESK_OS_EWOKOS=1 -DARCH_BOOST -O3 \
+    -I"$EWOK_SDK/include" \
+    -c "$RUST_ABI_DIR/musl_shim.c" \
+    -o "$OBJ_DIR/musl_shim.o"
+
+for f in main_entry desk_bridge term_bridge; do
     "$EWOK_CC" \
         -march=armv8-a -Wall -Wextra -fPIC \
         -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset \
@@ -133,7 +144,7 @@ for f in main_entry musl_shim desk_bridge term_bridge; do
 done
 
 echo "[nsh-native] linking $OUT_DIR/nsh"
-"$EWOK_LD" -T "$ROOT/nsh/runtime/ewok_abi/ewok_rust.ld" --gc-sections \
+"$EWOK_LD" -T "$RUST_ABI_DIR/ewok_rust.ld" --gc-sections \
     "$OBJ_DIR/main_entry.o" \
     "$OBJ_DIR/musl_shim.o" \
     "$OBJ_DIR/desk_bridge.o" \

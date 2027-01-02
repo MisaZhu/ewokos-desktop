@@ -1,0 +1,23 @@
+[package]
+name = "rust-nsh-ui-demo"
+version = "0.1.0"
+edition = "2024"
+description = "Native Rust GUI app built with NSH built-in Rust components (nsh_base::button, switch, progress, theme — zero QuickJS)"
+publish = false
+
+[lib]
+name = "rust_nsh_ui_demo"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "rust-nsh-ui-demo"
+path = "src/main.rs"
+
+[dependencies]
+ewok-rt = { path = "../../../rust/ewok-rt" }
+ewok-nsh-ui = { path = "../../../rust/ewok-nsh-ui" }
+nsh-core.workspace = true
+nsh-base = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

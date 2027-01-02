@@ -285,6 +285,17 @@ fn resolve_package_entry(pkg_dir: &Path) -> Result<Option<LaunchEntry>, String> 
     let Some(ent) = launch_ent else {
         return Ok(None);
     };
+    let raw_app_type = ent
+        .get("appType")
+        .or_else(|| pkg.get("appType"))
+        .and_then(Value::as_str)
+        .unwrap_or("nsh");
+    let is_native = matches!(raw_app_type, "rust" | "c")
+        || ent.get("native").and_then(Value::as_bool).unwrap_or(false)
+        || pkg.get("native").and_then(Value::as_bool).unwrap_or(false);
+    if is_native {
+        return Ok(None);
+    }
     let Some(entry_rel) = ent.get("entry").and_then(Value::as_str) else {
         return Err(format!(
             "{}: launchable entity missing \"entry\"",

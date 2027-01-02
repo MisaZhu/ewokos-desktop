@@ -24,6 +24,7 @@ use nsh_core::{
         OpenWindow, TitleBarStyle, WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel,
         WindowPosition,
     },
+    platform::ColorScheme,
 };
 use serde_json::{Value, json};
 
@@ -213,6 +214,17 @@ impl Surface {
                 .is_none_or(|bar| bar.style != TitleBarStyle::Hidden)
     }
 
+    /// Per-window explicit color scheme override (`<Window colorScheme="dark" | "light">`),
+    /// or `None` when the window follows the app/system theme.
+    pub fn color_scheme(&self) -> Option<ColorScheme> {
+        self.attributes.color_scheme.flatten()
+    }
+
+    /// Effective color scheme for painting this surface, falling back to `app_scheme`.
+    pub fn effective_color_scheme(&self, app_scheme: ColorScheme) -> ColorScheme {
+        self.color_scheme().unwrap_or(app_scheme)
+    }
+
     /// Serialized surface metadata (used by tests and surface inspection).
     pub fn spec(&self) -> Value {
         let a = &self.attributes;
@@ -238,6 +250,11 @@ impl Surface {
             "alpha": self.transparent(),
             "visible": self.visible,
             "background": self.background.clone().unwrap_or(Value::Null),
+            "colorScheme": match self.color_scheme() {
+                Some(ColorScheme::Dark) => Value::from("dark"),
+                Some(ColorScheme::Light) => Value::from("light"),
+                None => Value::Null,
+            },
         });
         if let Some((x, y)) = self.position {
             spec["x"] = Value::from(x);

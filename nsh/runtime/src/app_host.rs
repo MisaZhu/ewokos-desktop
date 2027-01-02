@@ -28,7 +28,8 @@ use nsh_engine::{CacheOptions, EngineConfig, EngineControl, HostChannel, LocalEn
 use nsh_platform_ewokos::{
     EwokEnvironmentOptions, EwokTextEngine, ImageTable, InputController, KeyAction, PointerAction,
     Role, SourceImageCache, Surface, Surfaces, TouchAction, TreeSink, ViewTree, WireModifiers,
-    ewokos_environment_full, paint_root, services as nsh_services, services::ServiceRequest,
+    ewokos_environment_full, paint_root, paint_root_with_scheme, services as nsh_services,
+    services::ServiceRequest,
     wheel_axis_to_px, windows::DEFAULT_SIZE,
 };
 use serde_json::{Value, json};
@@ -240,6 +241,8 @@ pub struct AppInstance {
     ended: bool,
     /// Latest NSH lifecycle state (`Active`, `Inactive`, `Background`).
     lifecycle: Lifecycle,
+    /// App-level fallback color scheme inherited by windows that omit `colorScheme`.
+    color_scheme: ColorScheme,
     /// Fallback root viewport size.
     viewport: (u32, u32),
     /// Logical window id currently being dragged via `ewok.window.startMove`.
@@ -469,6 +472,7 @@ impl AppInstance {
             had_windows: false,
             ended: false,
             lifecycle: Lifecycle::Active,
+            color_scheme,
             viewport,
             moving_win: None,
             cpu_us_total: 0,
@@ -892,13 +896,24 @@ impl AppInstance {
                 }
             }
             DesktopCommand::SetAttributes(attrs) if root == ROOT_ID => {
-                if let Some(title) = attrs.title.as_deref()
+                let scheme_changed = attrs.color_scheme.is_some();
+                if let Some(surface) = self.surfaces.by_root(ROOT_ID) {
+                    surface.attributes.merge(&attrs);
+                    let surface_clone = surface.clone();
+                    if let Some(slot) = self.slots.get_mut(&0) {
+                        slot.sync_from_surface(desk, &surface_clone, None, false);
+                    }
+                } else if let Some(title) = attrs.title.as_deref()
                     && let Some(slot) = self.slots.get_mut(&0)
                 {
                     desk.set_title(slot.conf.win_id, title);
                 }
+                if scheme_changed {
+                    self.mark_dirty();
+                }
             }
             DesktopCommand::SetAttributes(attrs) => {
+                let scheme_changed = attrs.color_scheme.is_some();
                 if let Some(surface) = self.surfaces.by_root(root) {
                     surface.attributes.merge(&attrs);
                     let sid = surface.sid;
@@ -906,6 +921,9 @@ impl AppInstance {
                     if let Some(slot) = self.slots.get_mut(&sid) {
                         slot.sync_from_surface(desk, &surface_clone, None, false);
                     }
+                }
+                if scheme_changed {
+                    self.mark_dirty();
                 }
             }
             DesktopCommand::Request(req) if root != ROOT_ID => {
@@ -1164,11 +1182,12 @@ impl AppInstance {
                 }
                 slot.repaint_pending = false;
                 let size = (surface.size.0 as f32, surface.size.1 as f32);
-                let frame = paint_root(
+                let frame = paint_root_with_scheme(
                     &t,
                     surface.root,
                     size,
                     surface.transparent(),
+                    surface.effective_color_scheme(self.color_scheme),
                     text_engine,
                     assets,
                     source_images,
@@ -2038,8 +2057,12 @@ impl MultiAppRuntime {
             }
             if let Some(dl) = next_wakeup {
                 let rem = dl.saturating_duration_since(Instant::now());
-                let rem_ms = ((rem.as_micros() + 500) / 1000).min(i32::MAX as u128) as i32;
-                wait_ms = wait_ms.min(rem_ms.max(1));
+                if rem.is_zero() {
+                    wait_ms = 0;
+                } else {
+                    let rem_ms = ((rem.as_micros() + 500) / 1000).min(i32::MAX as u128) as i32;
+                    wait_ms = wait_ms.min(rem_ms.max(1));
+                }
             }
             if ctrl_woke || self.any_pending_wake() || crate::desk_ffi::term_has_events() {
                 wait_ms = 0;
@@ -3085,6 +3108,7 @@ impl MultiAppRuntime {
         let scale = display_scale(&self.display);
         let refresh_hz = self.display.refresh_hz;
         for app in &mut self.apps {
+            app.color_scheme = self.color_scheme;
             app.input.set_ui_scale(scale);
             app.input.set_refresh_hz(refresh_hz);
             app.control.set_environment(ewokos_environment_full(&EwokEnvironmentOptions {

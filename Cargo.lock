@@ -312,6 +312,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -867,6 +868,7 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1068,6 +1070,57 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "ewok-desk"
+version = "0.1.0"
+dependencies = [
+ "ewok-rt",
+]
+
+[[package]]
+name = "ewok-nsh-ui"
+version = "0.1.0"
+dependencies = [
+ "ewok-desk",
+ "ewok-rt",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-platform-ewokos",
+ "tokio",
+]
+
+[[package]]
+name = "ewok-rt"
+version = "0.1.0"
+
+[[package]]
+name = "ewok-rust-zygote"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "ewok-desk",
+ "ewok-nsh-ui",
+ "ewok-rt",
+ "ewok-ui-abi",
+ "nsh-core",
+]
+
+[[package]]
+name = "ewok-sokol"
+version = "0.1.0"
+
+[[package]]
+name = "ewok-ui-abi"
+version = "0.1.0"
+
+[[package]]
+name = "ewok-ui-plugin"
+version = "0.1.0"
+dependencies = [
+ "ewok-ui-abi",
 ]
 
 [[package]]
@@ -2294,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "html5ever",
@@ -2326,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-bundler"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -2356,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -2380,10 +2433,12 @@ dependencies = [
  "sha2",
  "simplecss",
  "skrifa 0.50.0",
+ "svgtypes",
  "taffy",
  "tokio",
  "unicode-linebreak",
  "unicode-properties",
+ "unicode-segmentation",
  "url",
  "windows-sys 0.61.2",
  "wuff",
@@ -2391,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -2406,6 +2461,7 @@ dependencies = [
  "oxc_sourcemap",
  "rustc-hash",
  "serde_json",
+ "sha2",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -2427,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-i18n"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "jiff-tzdb",
  "rust-i18n-support",
@@ -2435,15 +2491,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsh-js"
-version = "0.11.1"
+name = "nsh-intl"
+version = "0.12.0"
 dependencies = [
- "getrandom 0.4.4",
  "icu_normalizer",
- "libc",
  "log",
  "nsh-core",
  "nsh-i18n",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nsh-js"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "log",
+ "nsh-core",
+ "nsh-intl",
  "percent-encoding",
  "quickjs-jit",
  "quickjs-jit-stdlib",
@@ -2457,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -2469,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2510,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3367,9 +3433,9 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pkcs1"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f485dbafe293ea6ccaa7d82bc591651a796eb8a9aec3df040b057b706073dbc3"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
 dependencies = [
  "der",
  "spki",
@@ -3551,9 +3617,9 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quickjs-jit"
-version = "0.15.3"
+version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01581d3951cc9cedf06010a2eefd706bec0f3982c4a716858f8702d9b6950c3b"
+checksum = "48487f1ec2ccc6ec81a9a77e979d3848c0081ffecc773aa5950c1adcbd1ea85b"
 dependencies = [
  "quickjs-jit-core",
  "quickjs-jit-macro",
@@ -3561,9 +3627,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-core"
-version = "0.15.3"
+version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fa65319e1ac5bdd978a7f43182dd7159a41360bc5b99641dd37230ec45847b9"
+checksum = "3781a2d0c45db2b7543ae16b86747b463bcf38861514495af5294067e9b35492"
 dependencies = [
  "async-lock",
  "half",
@@ -3574,9 +3640,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-macro"
-version = "0.15.3"
+version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa1c2cbf41c04874d54796c7bbc0d3128dc4e41d9035c8ef40659287d6a99939"
+checksum = "30f1ffae2df36220c7b5c319b425814ca0b153b63b3386df11751ea5d52f0ec1"
 dependencies = [
  "convert_case",
  "indexmap",
@@ -3589,9 +3655,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-stdlib"
-version = "0.15.3"
+version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "194636e38eda3b4142c65a263b6f4a3f513decf8badd7a583e95df812dca5055"
+checksum = "40da8fa07d5d3a042ca6e56ebfd889d9fb7d468781b26fedc0d2d414492f4164"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3648,9 +3714,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-sys"
-version = "0.15.3"
+version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "799b2000a4ae845191d883d37cc64d2a4b359243e6a6801ff1d90b4918e5981d"
+checksum = "b080a8d1fd3ce6ccfe918aa99f09d574a1fdb8ecfc6461aeaae5f435a342d3af"
 dependencies = [
  "bindgen",
  "cc",
@@ -4413,14 +4479,16 @@ dependencies = [
 
 [[package]]
 name = "rsa"
-version = "0.10.0-rc.19"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33405e321e16ef941ca66e254f6904c3aafd3c7ff001fb88bf11c73eb75c2b85"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
 dependencies = [
  "const-oid",
  "crypto-bigint",
+ "crypto-common",
  "crypto-primes",
  "digest",
+ "hmac",
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
@@ -4476,6 +4544,47 @@ dependencies = [
  "siphasher",
  "toml",
  "triomphe",
+]
+
+[[package]]
+name = "rust-nsh-ui-demo"
+version = "0.1.0"
+dependencies = [
+ "ewok-nsh-ui",
+ "ewok-rt",
+ "nsh-base",
+ "nsh-core",
+]
+
+[[package]]
+name = "rust-paint-demo"
+version = "0.1.0"
+dependencies = [
+ "ewok-desk",
+ "ewok-rt",
+]
+
+[[package]]
+name = "rust-service-demo"
+version = "0.1.0"
+dependencies = [
+ "ewok-rt",
+]
+
+[[package]]
+name = "rust-sokol-ocean"
+version = "0.1.0"
+dependencies = [
+ "ewok-desk",
+ "ewok-rt",
+ "ewok-sokol",
+]
+
+[[package]]
+name = "rust-ui-plugin-demo"
+version = "0.1.0"
+dependencies = [
+ "ewok-ui-plugin",
 ]
 
 [[package]]

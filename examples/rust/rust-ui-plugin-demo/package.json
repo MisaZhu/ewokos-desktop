@@ -1,0 +1,19 @@
+{
+  "name": "rust-ui-plugin-demo",
+  "version": "0.1.0",
+  "ewokos": {
+    "id": "os.app.RustUiPluginDemo",
+    "shortId": "rust-ui-plugin-demo",
+    "name": "Rust UI Plugin",
+    "role": "app",
+    "appType": "rust",
+    "entry": "rust-ui-plugin-demo.so",
+    "icon": "settings",
+    "category": "system",
+    "accent": "#22c55e",
+    "formFactors": ["desktop", "tablet", "mobile"],
+    "launchMode": "singleInstance",
+    "dockOrder": 49,
+    "pinned": false
+  }
+}

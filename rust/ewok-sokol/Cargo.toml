@@ -1,0 +1,11 @@
+[package]
+name = "ewok-sokol"
+version = "0.1.0"
+edition = "2024"
+description = "Safe pure-Rust bindings to libsokol (GPU Metal/Vulkan/WebGPU/GLES3 + NEON fallback) and EwokOS X window fallback"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

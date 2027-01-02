@@ -11,15 +11,18 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     fs::File,
-    io::{Read as _, Seek as _, SeekFrom},
+    io::Read as _,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
+#[cfg(feature = "dynamic-font")]
+use std::io::{Seek as _, SeekFrom};
 
 use nsh_core::{
     AttachmentAlignments, AttributedText, EllipsizeMode, Points, ResolvedTextStyle, Size,
     TextAlign, TextEngine, TextLayout, TextLine, TextOptions,
 };
+#[cfg(feature = "dynamic-font")]
 use skrifa::{MetadataProvider as _, instance::LocationRef, prelude::Size as SkrifaSize};
 use unicode_linebreak::linebreaks;
 use unicode_width::UnicodeWidthChar;
@@ -142,6 +145,7 @@ struct FontMetrics {
 /// container (~200–400 KiB instead of reading a 24 MiB font with `glyf`
 /// outlines into RAM). Returns `None` for non-SFNT files (e.g. `.ttc`) so the
 /// caller can fall back to `std::fs::read`.
+#[cfg(feature = "dynamic-font")]
 fn read_sfnt_metrics_tables(path: &Path) -> Option<Vec<u8>> {
     const KEEP_TAGS: &[[u8; 4]] = &[
         *b"head", *b"hhea", *b"maxp", *b"hmtx", *b"cmap", *b"OS/2",
@@ -216,6 +220,7 @@ fn read_sfnt_metrics_tables(path: &Path) -> Option<Vec<u8>> {
 }
 
 impl FontMetrics {
+    #[cfg(feature = "dynamic-font")]
     fn from_bytes(data: &[u8]) -> Option<Self> {
         let font = skrifa::FontRef::from_index(data, 0).ok()?;
         let m_unscaled = font.metrics(SkrifaSize::unscaled(), LocationRef::default());
@@ -334,15 +339,22 @@ impl FontMetrics {
         if let Some(metrics) = Self::from_builtin_path(path) {
             return Some(metrics);
         }
-        if let Some(mini) = read_sfnt_metrics_tables(path)
-            && let Some(metrics) = Self::from_bytes(&mini)
+        #[cfg(feature = "dynamic-font")]
         {
-            return Some(metrics);
+            if let Some(mini) = read_sfnt_metrics_tables(path)
+                && let Some(metrics) = Self::from_bytes(&mini)
+            {
+                return Some(metrics);
+            }
+            // Fallback for TTC collections or unusual tables: read full file,
+            // extract compact tables, and drop the raw bytes immediately.
+            let full = std::fs::read(path).ok()?;
+            return Self::from_bytes(&full);
         }
-        // Fallback for TTC collections or unusual tables: read full file,
-        // extract compact tables, and drop the raw bytes immediately.
-        let full = std::fs::read(path).ok()?;
-        Self::from_bytes(&full)
+        #[cfg(not(feature = "dynamic-font"))]
+        {
+            Self::from_builtin_static()
+        }
     }
 
     #[inline]
@@ -473,9 +485,19 @@ impl EwokTextEngine {
     }
 
     /// Creates a text engine from raw TTF/OTF bytes (useful in tests).
+    #[cfg(feature = "dynamic-font")]
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
             font: FontMetrics::from_bytes(&bytes).map(Arc::new),
+        }
+    }
+
+    /// Creates a text engine from raw TTF/OTF bytes (falls back to built-in
+    /// `.rodata` metrics when the `dynamic-font` feature is disabled).
+    #[cfg(not(feature = "dynamic-font"))]
+    pub fn from_bytes(_bytes: Vec<u8>) -> Self {
+        Self {
+            font: FontMetrics::from_builtin_static().map(Arc::new),
         }
     }
 
@@ -568,8 +590,37 @@ pub struct EwokPrepared {
     indent: f32,
     strut_height: f32,
     strut_font_size: f32,
-    /// Byte offsets where Unicode line-breaking allows a soft wrap.
-    break_bytes: Vec<usize>,
+    /// True if `text` contains any explicit `\n` hard line break.
+    has_newline: bool,
+    /// Exact unrounded sum of character advance widths on one line (excluding `indent`).
+    single_line_advance: f32,
+    /// Exact unrounded single-line height matching [`EwokTextEngine::build_line`].
+    single_line_height: f32,
+    /// Byte offsets where Unicode line-breaking allows a soft wrap (computed lazily
+    /// only when text actually wraps across lines).
+    break_bytes: OnceLock<Vec<usize>>,
+}
+
+impl EwokPrepared {
+    #[inline]
+    fn fits_single_line(&self, limit: Option<f32>) -> bool {
+        if self.has_newline {
+            return false;
+        }
+        match limit {
+            None => true,
+            Some(max_w) => {
+                let avail = (max_w - self.indent).max(0.0);
+                self.single_line_advance <= avail
+            }
+        }
+    }
+
+    #[inline]
+    fn break_bytes(&self) -> &[usize] {
+        self.break_bytes
+            .get_or_init(|| linebreaks(&self.text).map(|(b, _)| b).collect())
+    }
 }
 
 impl EwokTextEngine {
@@ -674,6 +725,16 @@ impl EwokTextEngine {
             return;
         };
 
+        // Fast path: whole single-paragraph text fits on one line without wrapping
+        // or computing Unicode line-break opportunities.
+        if para_start == 0
+            && para_end == prepared.chars.len()
+            && prepared.fits_single_line(Some(max_w))
+        {
+            out.push((para_start, para_end, true));
+            return;
+        }
+
         // Single-line ellipsis mode: fill as many characters as fit in `max_w`
         // rather than breaking early at an earlier word boundary, matching
         // macOS/Windows/CSS single-line `text-overflow: ellipsis`.
@@ -703,6 +764,7 @@ impl EwokTextEngine {
             return;
         }
 
+        let break_bytes = prepared.break_bytes();
         let mut line_start = para_start;
         let mut is_first = true;
         while line_start < para_end {
@@ -719,12 +781,7 @@ impl EwokTextEngine {
                 }
                 width += sc.width;
                 idx += 1;
-                if idx < para_end
-                    && prepared
-                        .break_bytes
-                        .binary_search(&sc.byte_end)
-                        .is_ok()
-                {
+                if idx < para_end && break_bytes.binary_search(&sc.byte_end).is_ok() {
                     last_break = Some(idx);
                 }
             }
@@ -765,41 +822,43 @@ impl EwokTextEngine {
         limit: Option<f32>,
         add_ellipsis: bool,
     ) -> LaidLine {
-        let mut chars_slice: Vec<StyledChar> = prepared.chars[start..end].to_vec();
-
-        if add_ellipsis && prepared.ellipsize != EllipsizeMode::Clip && !chars_slice.is_empty() {
-            let last_style = chars_slice.last().unwrap().style;
-            let ell_w = self.char_width('…', &last_style);
-            if let Some(max_w) = limit {
-                let mut total: f32 = indent + chars_slice.iter().map(|c| c.width).sum::<f32>();
-                while !chars_slice.is_empty() && total + ell_w > max_w {
-                    total -= chars_slice.pop().unwrap().width;
+        let chars_cow: Cow<'_, [StyledChar]> =
+            if add_ellipsis && prepared.ellipsize != EllipsizeMode::Clip && start < end {
+                let mut v = prepared.chars[start..end].to_vec();
+                let last_style = v.last().unwrap().style;
+                let ell_w = self.char_width('…', &last_style);
+                if let Some(max_w) = limit {
+                    let mut total: f32 = indent + v.iter().map(|c| c.width).sum::<f32>();
+                    while !v.is_empty() && total + ell_w > max_w {
+                        total -= v.pop().unwrap().width;
+                    }
+                    // Trim trailing whitespace before the ellipsis so `"Foo …"` becomes `"Foo…"`.
+                    while v.len() > 1 && v.last().is_some_and(|c| c.ch.is_whitespace()) {
+                        v.pop();
+                    }
                 }
-                // Trim trailing whitespace before the ellipsis so `"Foo …"` becomes `"Foo…"`.
-                while chars_slice.len() > 1
-                    && chars_slice.last().is_some_and(|c| c.ch.is_whitespace())
-                {
-                    chars_slice.pop();
-                }
-            }
-            let end_u16 = chars_slice.last().map_or(0, |c| c.utf16_end);
-            chars_slice.push(StyledChar {
-                ch: '…',
-                byte_end: 0,
-                utf16_start: end_u16,
-                utf16_end: end_u16,
-                width: ell_w,
-                line_height: self.resolved_line_height(&last_style),
-                style: last_style,
-            });
-        }
+                let end_u16 = v.last().map_or(0, |c| c.utf16_end);
+                v.push(StyledChar {
+                    ch: '…',
+                    byte_end: 0,
+                    utf16_start: end_u16,
+                    utf16_end: end_u16,
+                    width: ell_w,
+                    line_height: self.resolved_line_height(&last_style),
+                    style: last_style,
+                });
+                Cow::Owned(v)
+            } else {
+                Cow::Borrowed(&prepared.chars[start..end])
+            };
+        let chars_slice: &[StyledChar] = &chars_cow;
 
         let (line_h, dom_font) = if chars_slice.is_empty() {
             (prepared.strut_height, prepared.strut_font_size)
         } else {
             let mut lh = 0.0f32;
             let mut df = 0.0f32;
-            for sc in &chars_slice {
+            for sc in chars_slice {
                 if sc.line_height > lh {
                     lh = sc.line_height;
                 }
@@ -817,7 +876,7 @@ impl EwokTextEngine {
 
         let mut runs: Vec<LaidRun> = Vec::new();
         let mut pen_x = indent;
-        for sc in &chars_slice {
+        for sc in chars_slice {
             if let Some(last) = runs.last_mut()
                 && last.style == sc.style
             {
@@ -873,9 +932,18 @@ impl TextEngine for EwokTextEngine {
             .or_else(|| text.spans.first().map(|s| s.style))
             .unwrap_or_default();
 
+        let strut_height = self.resolved_line_height(&default_style);
+        let strut_font_size = default_style.font_size.0.clamp(8.0, 128.0);
+
         let mut chars = Vec::with_capacity(text.text.len());
         let mut utf16_pos = 0u32;
         let mut span_idx = 0usize;
+        let mut cached_style = default_style;
+        let mut cached_lh = strut_height;
+        let mut has_newline = false;
+        let mut single_line_advance = 0.0f32;
+        let mut max_char_lh = 0.0f32;
+        let mut max_char_fs = 0.0f32;
 
         for (byte_start, ch) in text.text.char_indices() {
             let byte_end = byte_start + ch.len_utf8();
@@ -893,12 +961,31 @@ impl TextEngine for EwokTextEngine {
                 .filter(|s| utf16_start >= s.start && utf16_start < s.end)
                 .map_or(default_style, |s| s.style);
 
-            let width = if ch == '\n' || ch == '\r' {
+            let line_height = if style == cached_style {
+                cached_lh
+            } else {
+                let lh = self.resolved_line_height(&style);
+                cached_style = style;
+                cached_lh = lh;
+                lh
+            };
+
+            let width = if ch == '\n' {
+                has_newline = true;
+                0.0
+            } else if ch == '\r' {
                 0.0
             } else {
-                self.char_width(ch, &style)
+                let w = self.char_width(ch, &style);
+                single_line_advance += w;
+                w
             };
-            let line_height = self.resolved_line_height(&style);
+            if line_height > max_char_lh {
+                max_char_lh = line_height;
+            }
+            if style.font_size.0 > max_char_fs {
+                max_char_fs = style.font_size.0;
+            }
             chars.push(StyledChar {
                 ch,
                 byte_end,
@@ -910,7 +997,11 @@ impl TextEngine for EwokTextEngine {
             });
         }
 
-        let break_bytes: Vec<usize> = linebreaks(&text.text).map(|(b, _)| b).collect();
+        let single_line_height = if chars.is_empty() {
+            strut_height
+        } else {
+            max_char_lh.max(strut_height.min(max_char_fs * 1.5))
+        };
 
         EwokPrepared {
             text: text.text.clone(),
@@ -921,13 +1012,20 @@ impl TextEngine for EwokTextEngine {
             no_wrap: text.no_wrap,
             rtl: text.rtl,
             indent: options.indent.map_or(0.0, |p| p.0),
-            strut_height: self.resolved_line_height(&default_style),
-            strut_font_size: default_style.font_size.0.clamp(8.0, 128.0),
-            break_bytes,
+            strut_height,
+            strut_font_size,
+            has_newline,
+            single_line_advance,
+            single_line_height,
+            break_bytes: OnceLock::new(),
         }
     }
 
     fn breaks_lines_greedily(&self) -> bool {
+        true
+    }
+
+    fn uniform_input_line_height(&self) -> bool {
         true
     }
 
@@ -938,8 +1036,26 @@ impl TextEngine for EwokTextEngine {
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        if prepared.chars.is_empty() {
+            return Size::new(Points(0.0), Points(prepared.strut_height.ceil()));
+        }
+        let limit = if prepared.no_wrap {
+            None
+        } else {
+            max_width.map(|p| p.0).filter(|w| w.is_finite() && *w >= 0.0)
+        };
+        if prepared.fits_single_line(limit) {
+            return Size::new(
+                Points((prepared.indent + prepared.single_line_advance).ceil()),
+                Points(prepared.single_line_height.ceil()),
+            );
+        }
         let (_, w, h) = self.layout_lines(prepared, max_width.map(|p| p.0));
         Size::new(Points(w.ceil()), Points(h.ceil()))
+    }
+
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        Points(prepared.single_line_advance)
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
@@ -1048,6 +1164,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "dynamic-font")]
     #[test]
     fn builtin_font_metrics_match_dynamic_sfnt_parse() {
         let font_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1134,5 +1251,45 @@ mod tests {
             "single-line ellipsis should fill available width instead of breaking early: w={}/{box_w}, text={rendered:?}",
             line.width
         );
+    }
+
+    #[test]
+    fn measure_advance_is_unrounded_and_single_line_measure_matches_layout() {
+        let engine = EwokTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(13.0),
+            ..ResolvedTextStyle::default()
+        };
+        let mut text = AttributedText::default();
+        text.push("Hello EwokOS 123", style);
+        let prep = engine.prepare(&text);
+
+        // Single-line text must not eagerly initialize break_bytes.
+        assert!(prep.break_bytes.get().is_none());
+
+        let adv = engine.measure_advance(&prep);
+        let expected_adv: f32 = "Hello EwokOS 123"
+            .chars()
+            .map(|c| engine.char_width(c, &style))
+            .sum();
+        assert!(
+            (adv.0 - expected_adv).abs() < 1e-4,
+            "measure_advance {} != expected {}",
+            adv.0,
+            expected_adv
+        );
+
+        let fast_sz = engine.measure(&prep, Some(Points(400.0)));
+        let (_, laid_w, laid_h) = engine.layout_lines(&prep, Some(400.0));
+        assert_eq!(fast_sz.width.0, laid_w.ceil());
+        assert_eq!(fast_sz.height.0, laid_h.ceil());
+        // Still never needed Unicode line-break scanning when it fits on one line.
+        assert!(prep.break_bytes.get().is_none());
+
+        // Narrow width forces wrapping and lazily initializes break_bytes.
+        let wrapped = engine.measure(&prep, Some(Points(40.0)));
+        assert!(wrapped.height.0 > fast_sz.height.0);
+        assert!(prep.break_bytes.get().is_some());
+        assert!(engine.uniform_input_line_height());
     }
 }

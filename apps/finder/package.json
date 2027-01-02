@@ -39,6 +39,7 @@
         "host": [
           "ewok.fs.list",
           "ewok.fs.read",
+          "ewok.apps.list",
           "ewok.sys.launch",
           "ewok.window.setBackdrop",
           "ewok.state.save",

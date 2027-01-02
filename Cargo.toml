@@ -13,7 +13,23 @@
 
 [workspace]
 resolver = "3"
-members = ["nsh/platform", "nsh/runtime", "nsh/precompile"]
+members = [
+    "nsh/platform",
+    "nsh/runtime",
+    "nsh/precompile",
+    "rust/ewok-rt",
+    "rust/ewok-desk",
+    "rust/ewok-nsh-ui",
+    "rust/ewok-ui-abi",
+    "rust/ewok-ui-plugin",
+    "rust/ewok-rust-zygote",
+    "rust/ewok-sokol",
+    "examples/rust/rust-service-demo",
+    "examples/rust/rust-paint-demo",
+    "examples/rust/rust-nsh-ui-demo",
+    "examples/rust/rust-ui-plugin-demo",
+    "examples/rust/rust-sokol-ocean",
+]
 exclude = ["third_party/nsh"]
 
 [workspace.package]
@@ -106,3 +122,17 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.nsh-platform-ewokos]
 opt-level = 3
+
+# Size-optimized profile for standalone Rust UI apps (`--mode nsh-ui`) and
+# thin `.so` UI plugins (`--mode ui-plugin`), trimming binary size & RAM.
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+[profile.release-small.package."*"]
+opt-level = "z"
+[profile.release-small.package.taffy]
+opt-level = "s"
+[profile.release-small.package.nsh-platform-ewokos]
+opt-level = "s"

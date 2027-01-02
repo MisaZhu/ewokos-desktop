@@ -300,8 +300,13 @@ impl DeskSurfaceSlot {
 
         let (_, wflags) = desk_type_and_flags(surface);
         if wflags != self.last_flags {
+            let scheme_mask = win_flag::SCHEME_DARK | win_flag::SCHEME_LIGHT;
+            let scheme_changed = (wflags & scheme_mask) != (self.last_flags & scheme_mask);
             desk.set_flags(self.conf.win_id, wflags);
             self.last_flags = wflags;
+            if scheme_changed {
+                self.mark_full_dirty();
+            }
         }
 
         let (want_w, want_h) = (surface.size.0.max(1), surface.size.1.max(1));
@@ -902,6 +907,12 @@ pub fn desk_type_and_flags(surface: &Surface) -> (u32, u32) {
         flags |= win_flag::NO_INPUT;
     }
 
+    match surface.color_scheme() {
+        Some(nsh_core::platform::ColorScheme::Dark) => flags |= win_flag::SCHEME_DARK,
+        Some(nsh_core::platform::ColorScheme::Light) => flags |= win_flag::SCHEME_LIGHT,
+        None => {}
+    }
+
     (kind, flags)
 }
 
@@ -965,5 +976,31 @@ mod tests {
         let fixed = widget_surface(fixed_attrs);
         let (_, fixed_flags) = desk_type_and_flags(&fixed);
         assert_eq!(fixed_flags & win_flag::RESIZABLE, 0);
+    }
+
+    #[test]
+    fn surface_color_scheme_maps_to_desk_window_flags() {
+        let mut dark_attrs = WindowAttributes::default();
+        dark_attrs.color_scheme = Some(Some(nsh_core::platform::ColorScheme::Dark));
+        let mut dark = widget_surface(dark_attrs);
+        dark.attributes.level = None;
+        let (_, dark_flags) = desk_type_and_flags(&dark);
+        assert_ne!(dark_flags & win_flag::SCHEME_DARK, 0);
+        assert_eq!(dark_flags & win_flag::SCHEME_LIGHT, 0);
+
+        let mut light_attrs = WindowAttributes::default();
+        light_attrs.color_scheme = Some(Some(nsh_core::platform::ColorScheme::Light));
+        let mut light = widget_surface(light_attrs);
+        light.attributes.level = None;
+        let (_, light_flags) = desk_type_and_flags(&light);
+        assert_ne!(light_flags & win_flag::SCHEME_LIGHT, 0);
+        assert_eq!(light_flags & win_flag::SCHEME_DARK, 0);
+
+        let mut inherit_attrs = WindowAttributes::default();
+        inherit_attrs.color_scheme = Some(None);
+        let mut inherit = widget_surface(inherit_attrs);
+        inherit.attributes.level = None;
+        let (_, inherit_flags) = desk_type_and_flags(&inherit);
+        assert_eq!(inherit_flags & (win_flag::SCHEME_DARK | win_flag::SCHEME_LIGHT), 0);
     }
 }

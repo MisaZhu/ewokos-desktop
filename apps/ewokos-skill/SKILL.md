@@ -112,9 +112,9 @@ ewok pkg registry [get|set <url>|ping]          # 查看/设置/测试包仓库�
    - **编程式**：需要 JS `transform`/`filter`（支持 `BINDING_SKIP`）或动态 `pause()`/`resume()` 时，在组件里调用 `apps/shared/bindings` 的 `useEntityBindings(rules, opts)`。完整模板见 `/apps/ewokos-skill/references/app-dev.md`。
 5. **桌面独立小组件**：目录命名为 `<name>-widget/`，在 `package.json` 给 `widget` 实体设 `"standalone": true` 且入口为 `<Name>Widget.tsx`，窗口使用 `level="desktopIcon"` 并提供 `onPress`，`deskd` 会自动渲染悬浮拖拽条和关闭按钮。
 6. **构建与同步**：内置应用在宿主机执行 `make deploy-apps`（热同步至镜像，自动调用 `nsh-precompile` 编译 `bundle.nshb`）；外置应用直接放在宿主机 `~/Documents/ewokos-apps/`（由 `ewok-registry.py` 托管在 `http://10.0.2.2:4873`）后在 EwokOS 内执行 `ewok install <name>` 即可安装。
-7. **原生 C 应用（机内 `/bin/tcc` 或宿主机 `bin/<app>/`）**：需要直接调用内核系统调用、硬件 `/dev/g2d` 或高性能原生渲染时，使用 `libdesk` + `libdui` 编写原生 C 应用：
-   - **机内直接编译运行**：`tcc /tmp/app.c -o /bin/myapp -ldesk -ldui`（CLI 程序省略 `-ldesk -ldui`），在 `/etc/desk/apps.json` 添加 `"native": true` 条目后即可 `ewok app open <shortId>`；
-   - **宿主机发行构建**：放在 `bin/<app>/`（或 `drivers/`、`sbin/`）并经 `make ewokos && make deploy-image` 用 `aarch64-none-elf-gcc -O3` 交叉编译打包。
+7. **原生 `c` 与 `rust` 应用**：应用类型统一分为 `rust`、`nsh`、`c`：
+   - **`c` 应用（机内 `/bin/tcc` 或宿主机 `bin/<app>/`）**：`tcc /tmp/app.c -o /bin/myapp -ldesk -ldui`（CLI 省略 `-ldesk -ldui`），在 `/etc/desk/apps.json` 添加 `"appType": "c", "native": true` 即可 `ewok app open <shortId>`；
+   - **`rust` 应用（零 NSH 依赖）**：纯服务依赖 `rust/ewok-rt`，自绘 GUI 额外依赖 `rust/ewok-desk`，通过 `./scripts/build-rust-app.sh --target ewokos|linux --mode service|gui` 编译并在 `/etc/desk/apps.json` 或 `/apps/<slug>/package.json` 声明 `"appType": "rust"`（详见 `docs/native-rust-dev.md`）。
 
 ---
 

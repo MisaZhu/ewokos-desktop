@@ -250,6 +250,24 @@ static int run_boot_diag(void) {
 }
 #endif
 
+static void supervise_tick(supervised_t* svc, uint64_t now) {
+    if (child_alive(svc, now)) {
+        if (svc->backoff_ms > 500u && now >= svc->started_ms + 15000u)
+            svc->backoff_ms = 500u;
+        return;
+    }
+    if (svc->next_restart_ms == 0) {
+        desk_os_log("deskhold: %s (pid=%d) exited, restarting in %u ms\n",
+                    svc->name, svc->pid, svc->backoff_ms);
+        svc->next_restart_ms = now + svc->backoff_ms;
+        svc->backoff_ms = (svc->backoff_ms < 4000u) ? (svc->backoff_ms * 2u) : 4000u;
+        return;
+    }
+    if (now >= svc->next_restart_ms) {
+        spawn_service(svc, now);
+    }
+}
+
 int main(int argc, char** argv) {
 #ifdef __ewokos__
     if (argc >= 2 && strcmp(argv[1], "--boot-diag") == 0)
@@ -271,19 +289,31 @@ int main(int argc, char** argv) {
     }
 
     const char* nsh_bin = "/bin/nsh";
+    const char* rust_zygote_bin = "/bin/rust-zygote";
 #ifndef __ewokos__
     const char* env_nsh = getenv("NSH_BIN");
     if (env_nsh != NULL && env_nsh[0] != '\0')
         nsh_bin = env_nsh;
+    const char* env_rz = getenv("RUST_ZYGOTE_BIN");
+    if (env_rz != NULL && env_rz[0] != '\0')
+        rust_zygote_bin = env_rz;
 #endif
 
     supervised_t zygote = {
         "nsh-zygote", nsh_bin, "--zygote", "/bin/nsh --zygote",
         "--zygote", -1, 0u, false, 0, 0, 500u
     };
+    supervised_t rust_zygote = {
+        "rust-zygote", rust_zygote_bin, "--zygote", "/bin/rust-zygote --zygote",
+        "--zygote", -1, 0u, false, 0, 0, 500u
+    };
+    bool has_rust_zygote = (access(rust_zygote_bin, F_OK) == 0);
 
     uint64_t now = desk_os_time_ms();
     spawn_service(&zygote, now);
+    if (has_rust_zygote) {
+        spawn_service(&rust_zygote, now);
+    }
 
     for (;;) {
 #ifndef __ewokos__
@@ -292,25 +322,18 @@ int main(int argc, char** argv) {
                 kill((pid_t)zygote.pid, SIGTERM);
                 (void)waitpid((pid_t)zygote.pid, NULL, 0);
             }
+            if (has_rust_zygote && rust_zygote.pid > 0) {
+                kill((pid_t)rust_zygote.pid, SIGTERM);
+                (void)waitpid((pid_t)rust_zygote.pid, NULL, 0);
+            }
             break;
         }
 #endif
         desk_os_sleep_ms(500u);
         now = desk_os_time_ms();
-        if (child_alive(&zygote, now)) {
-            if (zygote.backoff_ms > 500u && now >= zygote.started_ms + 15000u)
-                zygote.backoff_ms = 500u;
-            continue;
-        }
-        if (zygote.next_restart_ms == 0) {
-            desk_os_log("deskhold: %s (pid=%d) exited, restarting in %u ms\n",
-                        zygote.name, zygote.pid, zygote.backoff_ms);
-            zygote.next_restart_ms = now + zygote.backoff_ms;
-            zygote.backoff_ms = (zygote.backoff_ms < 4000u) ? (zygote.backoff_ms * 2u) : 4000u;
-            continue;
-        }
-        if (now >= zygote.next_restart_ms) {
-            spawn_service(&zygote, now);
+        supervise_tick(&zygote, now);
+        if (has_rust_zygote) {
+            supervise_tick(&rust_zygote, now);
         }
     }
     return 0;

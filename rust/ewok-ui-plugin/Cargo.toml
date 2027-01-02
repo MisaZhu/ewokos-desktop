@@ -1,0 +1,18 @@
+[package]
+name = "ewok-ui-plugin"
+version = "0.1.0"
+edition = "2024"
+description = "Ergonomic #![no_std] + alloc SDK for ultra-thin (~20-50 KB) .so Rust UI plugins hosted by /bin/rust-zygote"
+publish = false
+
+[features]
+# Installs the host-delegated #[global_allocator] and #[panic_handler] needed
+# by standalone #![no_std] .so plugins. Disable when running `cargo test` on host.
+default = ["plugin-runtime"]
+plugin-runtime = []
+
+[dependencies]
+ewok-ui-abi = { path = "../ewok-ui-abi" }
+
+[lints]
+workspace = true

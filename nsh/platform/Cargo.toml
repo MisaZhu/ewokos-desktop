@@ -11,13 +11,18 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["js", "bundle-app", "svg"]
+default = ["js", "bundle-app", "svg", "dynamic-font", "raster-image"]
 # The JS runtime (QuickJS): TSX/JS apps run; without it only Rust roots do.
 js = ["nsh-engine/js-core"]
 # Bundler support used by host-side GUI pipeline integration tests.
 bundle-app = ["dep:nsh-bundler"]
 # SVG rasterization for `<Image>` via `nsh-core`'s resvg pipeline.
 svg = ["nsh-core/svg"]
+# Runtime dynamic SFNT parsing via `skrifa` (when disabled, uses compile-time
+# `.rodata` `BUILTIN_FONT_METRICS` for the bundled UI font with zero overhead).
+dynamic-font = ["dep:skrifa"]
+# Runtime PNG/JPEG/GIF/WebP decoding via `image` crate for `<Image>`.
+raster-image = ["dep:image"]
 # Optional NSH UI/runtime feature passthroughs (enabled on demand via NSH_FEATURES).
 editor = ["nsh-base/editor"]
 rich-editor = ["nsh-base/rich-editor"]
@@ -36,11 +41,11 @@ skrifa.workspace = true
 [dependencies]
 nsh-core.workspace = true
 nsh-base = { workspace = true, default-features = false }
-nsh-engine.workspace = true
+nsh-engine = { workspace = true, default-features = false }
 nsh-bundler = { workspace = true, optional = true, features = ["bundle"] }
 serde_json.workspace = true
 crossbeam-channel.workspace = true
-skrifa.workspace = true
+skrifa = { workspace = true, optional = true }
 unicode-linebreak.workspace = true
 unicode-width.workspace = true
-image = { workspace = true, features = ["gif", "jpeg", "webp"] }
+image = { workspace = true, optional = true, features = ["gif", "jpeg", "webp"] }

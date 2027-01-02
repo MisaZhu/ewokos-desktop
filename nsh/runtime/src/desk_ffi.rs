@@ -211,6 +211,10 @@ pub mod win_flag {
     pub const NO_WIDGET_BAR: u32 = 1 << 13;
     /// Allow compositor interactive drag directly on widget body pixels.
     pub const BODY_DRAG: u32 = 1 << 14;
+    /// Per-window explicit dark native titlebar/border chrome override.
+    pub const SCHEME_DARK: u32 = 1 << 15;
+    /// Per-window explicit light native titlebar/border chrome override.
+    pub const SCHEME_LIGHT: u32 = 1 << 16;
 }
 
 /// Desk surface flags (`libs/protocol/include/desk/surface.h`).

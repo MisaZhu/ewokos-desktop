@@ -6,6 +6,8 @@
 #include "desk_internal.h"
 
 desk_theme_t g_th;
+desk_theme_t g_th_dark;
+desk_theme_t g_th_light;
 uint32_t g_scale = 2000;
 
 uint32_t default_scale_for_mode(int32_t w, int32_t h) {
@@ -151,6 +153,50 @@ void theme_apply_tokens(void) {
     dui_app_theme_t app_th;
     dui_theme_resolve_app_current(&app_th);
     apply_display_filter_tokens(&app_th);
+
+    /* Derive per-window dark/light chrome variants preserving the active theme's
+     * geometry, button layout/style, radius, and typography. */
+    g_th_dark = g_th;
+    g_th_light = g_th;
+    if (app_th.is_light) {
+        g_th_dark.title_active_top       = 0xFF2B2C32u;
+        g_th_dark.title_active_bottom    = 0xFF232429u;
+        g_th_dark.title_inactive_top     = 0xFF222328u;
+        g_th_dark.title_inactive_bottom  = 0xFF1E1F24u;
+        g_th_dark.title_highlight        = 0x1AFFFFFFu;
+        g_th_dark.title_hairline         = 0xFF141519u;
+        g_th_dark.title_fg_active        = 0xFFEBEEF5u;
+        g_th_dark.title_fg_inactive      = 0xFF8E939Eu;
+        g_th_dark.win_border_outer       = 0x99000000u;
+        g_th_dark.win_border_inner       = 0x1FFFFFFFu;
+        g_th_dark.tl_inactive_fill       = 0xFF4A4B52u;
+        g_th_dark.tl_inactive_ring       = 0xFF3A3B42u;
+        g_th_dark.tl_disabled_fill       = 0xFF3C3D44u;
+        g_th_dark.tl_disabled_ring       = 0xFF323339u;
+        g_th_dark.btn_fg                 = 0xFFEBEEF5u;
+        g_th_dark.btn_fg_inactive        = 0xFF8E939Eu;
+        g_th_dark.btn_hover_bg           = 0x1EFFFFFFu;
+        g_th_dark.btn_pressed_bg         = 0x30FFFFFFu;
+    } else {
+        g_th_light.title_active_top      = 0xFFF3F4F6u;
+        g_th_light.title_active_bottom   = 0xFFE7E9EEu;
+        g_th_light.title_inactive_top    = 0xFFECEEF2u;
+        g_th_light.title_inactive_bottom = 0xFFE4E6EBu;
+        g_th_light.title_highlight       = 0x99FFFFFFu;
+        g_th_light.title_hairline        = 0x22000000u;
+        g_th_light.title_fg_active       = 0xFF1D1D1Fu;
+        g_th_light.title_fg_inactive     = 0xFF6E6E73u;
+        g_th_light.win_border_outer      = 0x33000000u;
+        g_th_light.win_border_inner      = 0x80FFFFFFu;
+        g_th_light.tl_inactive_fill      = 0xFFD0D2D6u;
+        g_th_light.tl_inactive_ring      = 0xFFB8BBC2u;
+        g_th_light.tl_disabled_fill      = 0xFFDCDEE2u;
+        g_th_light.tl_disabled_ring      = 0xFFC6C9CFu;
+        g_th_light.btn_fg                = 0xFF1D1D1Fu;
+        g_th_light.btn_fg_inactive       = 0xFF7A7A80u;
+        g_th_light.btn_hover_bg          = 0x18000000u;
+        g_th_light.btn_pressed_bg        = 0x28000000u;
+    }
 
     if (g_th.shadow_blur > 0) {
         uint32_t act_a = (uint32_t)g_th.shadow_alpha_active * 2u;

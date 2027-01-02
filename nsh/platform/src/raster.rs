@@ -212,17 +212,26 @@ fn decode_source(
         });
     }
 
-    let img = image::load_from_memory(&raw).ok()?.to_rgba8();
-    let (width, height) = img.dimensions();
-    Some(DecodedImage {
-        width,
-        height,
-        rgba: img.into_raw(),
-    })
+    #[cfg(feature = "raster-image")]
+    {
+        let img = image::load_from_memory(&raw).ok()?.to_rgba8();
+        let (width, height) = img.dimensions();
+        return Some(DecodedImage {
+            width,
+            height,
+            rgba: img.into_raw(),
+        });
+    }
+    #[cfg(not(feature = "raster-image"))]
+    {
+        let _ = (&raw, target_px);
+        None
+    }
 }
 
 /// Decodes a local image file (PNG/JPEG/GIF/WebP) into tightly packed `0xAARRGGBB` pixels.
 /// Used by portable OS ABI backends (Linux/macOS/BSD) to render wallpapers without C libpng/libjpeg.
+#[cfg(feature = "raster-image")]
 pub fn decode_file_argb(path: &str) -> Option<(u32, u32, Vec<u32>)> {
     let raw = std::fs::read(path).ok()?;
     let img = image::load_from_memory(&raw).ok()?.to_rgba8();
@@ -237,6 +246,13 @@ pub fn decode_file_argb(path: &str) -> Option<(u32, u32, Vec<u32>)> {
         argb.push((a << 24) | (r << 16) | (g << 8) | b);
     }
     Some((width, height, argb))
+}
+
+/// Decodes a local image file into `0xAARRGGBB` pixels (returns `None` when
+/// the `raster-image` feature is disabled).
+#[cfg(not(feature = "raster-image"))]
+pub fn decode_file_argb(_path: &str) -> Option<(u32, u32, Vec<u32>)> {
+    None
 }
 
 #[cfg(feature = "svg")]

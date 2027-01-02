@@ -216,6 +216,7 @@ TESTS       = $(HOST_OUT)/test_geometry $(HOST_OUT)/test_protocol \
 .PHONY: help boards all proj-install test check check-fonts check-qemu check-collisions \
         platform-test registry nsh-patches check-nsh-patches \
         ewokos-base ewokos nsh-native deploy-rootfs install-sdk install-rootfs \
+        rust-sdk-test rust-apps-linux rust-apps-ewokos \
         linux linux-nsh linux-rootfs linux-tarball \
         deploy-image deploy-apps sdcard-image flash run verify clean distclean
 
@@ -361,13 +362,6 @@ include $(LIBSOKOL_DIR)/host.mk
 $(HOST_OUT)/desk-sokol3d-gpu: bin/media/desk_sokol3d.c bin/media/ewok_pcm.h bin/media/sokol_three_shm.h $(GPU_HOST_SRCS) $(LIBSOKOL_HDRS) $(GPU_HOST_LIB) \
         $(wildcard $(PROTO_DIR)/src/*.c $(PLATFORM_DIR)/src/posix/*.c) $(LIBDESK_DIR)/src/client.c $(LIBDESK_DIR)/src/posix/transport_posix.c | $(HOST_OUT)
 	$(HOST_CC) -std=gnu11 -O2 $(HOST_POSIX_INC) -Ibin/media $(GPU_CFLAGS) $(filter %.c %.o,$^) \
-		$(GPU_HOST_LIB) $(GPU_HOST_LINK) -lpthread -lm -o $@
-
-$(HOST_OUT)/sokol3d-demo: bin/sokol3d-demo/sokol3d_demo.c $(HOST_OUT)/libsokol.a $(LIBSOKOL_HDRS) | $(HOST_OUT)
-	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -DSOKOL3D_DEMO_STANDALONE $(SOKOL_INC) $< $(HOST_OUT)/libsokol.a -lpthread -lm -o $@
-
-$(HOST_OUT)/sokol3d-demo-gpu: bin/sokol3d-demo/sokol3d_demo.c $(GPU_HOST_SRCS) $(LIBSOKOL_HDRS) $(GPU_HOST_LIB) | $(HOST_OUT)
-	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -DSOKOL3D_DEMO_STANDALONE $(GPU_CFLAGS) $(filter %.c %.o,$^) \
 		$(GPU_HOST_LIB) $(GPU_HOST_LINK) -lpthread -lm -o $@
 
 test: $(TESTS) test-sokol-native
@@ -594,11 +588,11 @@ $(EWOK_OUT)/desk-video: $(EWOK_OBJ)/bin/media/desk_video.o $(EWOK_OUT)/libdesk.a
 $(EWOK_OUT)/desk-3d: $(EWOK_OBJ)/bin/media/desk_3d.o $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
 
-$(EWOK_OUT)/desk-sokol3d: $(EWOK_OBJ)/bin/media/desk_sokol3d.o $(EWOK_SOKOL_LIB) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
-	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
+EWOK_SOKOL_GLES_LIBS := $(if $(and $(filter 1,$(PROJS_MODE)),$(filter yes,$(PGL_G3D)),$(wildcard $(EWOKOS_SDK)/lib/libEGL.a),$(wildcard $(EWOKOS_SDK)/lib/libGLESv2.a)),$(EWOKOS_SDK)/lib/libEGL.a $(EWOKOS_SDK)/lib/libGLESv2.a,)
+EWOK_SOKOL_GLES_EXTRA := $(if $(EWOK_SOKOL_GLES_LIBS),-lwidget++ -lx++ -lx -ltinyjson -lclipboard -lewokstl -lfont -lfreetype -liconbuf -lcxx,)
 
-$(EWOK_OUT)/sokol3d-demo: $(call ewok_objs,bin/sokol3d-demo) $(EWOK_SOKOL_LIB) $(EWOK_OUT)/libdui.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
-	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC)
+$(EWOK_OUT)/desk-sokol3d: $(EWOK_OBJ)/bin/media/desk_sokol3d.o $(EWOK_SOKOL_LIB) $(EWOK_SOKOL_GLES_LIBS) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a
+	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) $(EWOK_GRAPH_LIBS) $(EWOK_LIBC) $(EWOK_SOKOL_GLES_EXTRA)
 
 $(EWOK_OUT)/ewok: $(call ewok_objs,bin/ewok) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a | $(EWOK_OUT)
 	$(EWOK_LINK) $^ -o $@ $(EWOK_LDLIB) -lsocket -lz $(EWOK_LIBC)
@@ -627,7 +621,7 @@ $(EWOK_OUT)/libtcc1.a: $(TCC_LIB_OBJS) | $(EWOK_OUT)
 	$(EWOK_AR) rcs $@ $^
 
 NSH_FEATURES ?= profile-slim
-NSH_SRCS := $(shell find nsh/runtime nsh/platform/src -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' -o -name '*.ld' -o -name '*.syms' -o -name '*.sh' -o -name 'Cargo.toml' \) 2>/dev/null) \
+NSH_SRCS := $(shell find nsh/runtime nsh/platform/src libs/ewok-rust-abi -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' -o -name '*.ld' -o -name '*.syms' -o -name '*.sh' -o -name 'Cargo.toml' \) 2>/dev/null) \
             nsh/platform/build.rs nsh/platform/Cargo.toml usr/system/fonts/SarasaMonoSC-Regular.ttf \
             Cargo.toml Cargo.lock scripts/build-nsh-native.sh bin/media/sokol_three_shm.h
 
@@ -651,8 +645,29 @@ $(EWOK_OUT)/nsh: $(NSH_PATCHES_STAMP) $(NSH_SRCS) $(EWOK_OUT)/.nsh-features.req 
 nsh-native: $(NSH_PATCHES_STAMP) $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EWOK_OUT)/libplatform.a
 	FORCE_NSH=1 NSH_FEATURES="$(NSH_FEATURES)" EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" ./scripts/build-nsh-native.sh
 
+# Standalone zero-NSH native Rust SDK & example applications (appType: "rust")
+rust-sdk-test: $(HOST_OUT)/deskd_host
+	cargo test -p ewok-rt -p ewok-desk -p rust-service-demo -p rust-paint-demo
+	cargo check -p ewok-nsh-ui -p rust-nsh-ui-demo
+
+rust-apps-linux: $(LINUX_OUT)/libsokol.a
+	./scripts/build-rust-app.sh --target linux --mode service --package rust-service-demo --out $(LINUX_OUT)/rust-service-demo
+	./scripts/build-rust-app.sh --target linux --mode gui --package rust-paint-demo --out $(LINUX_OUT)/rust-paint-demo
+	./scripts/build-rust-app.sh --target linux --mode nsh-ui --package rust-nsh-ui-demo --out $(LINUX_OUT)/rust-nsh-ui-demo
+	./scripts/build-rust-app.sh --target linux --mode sokol --package rust-sokol-ocean --out $(LINUX_OUT)/rust-sokol-ocean
+
+rust-apps-ewokos: $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdui.a $(EWOK_SOKOL_LIB)
+	EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" \
+		./scripts/build-rust-app.sh --target ewokos --mode service --package rust-service-demo --out $(EWOK_OUT)/rust-service-demo
+	EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" \
+		./scripts/build-rust-app.sh --target ewokos --mode gui --package rust-paint-demo --out $(EWOK_OUT)/rust-paint-demo
+	EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" \
+		./scripts/build-rust-app.sh --target ewokos --mode nsh-ui --package rust-nsh-ui-demo --out $(EWOK_OUT)/rust-nsh-ui-demo
+	EWOKOS_SDK="$(EWOKOS_SDK)" EWOK_OUT="$(abspath $(EWOK_OUT))" BOARD_BSP_LIBS="$(BOARD_BSP_LIBS)" EWOK_TC="$(EWOK_TC)" \
+		./scripts/build-rust-app.sh --target ewokos --mode sokol --package rust-sokol-ocean --out $(EWOK_OUT)/rust-sokol-ocean
+
 ACTIVE_BOARD_EXTRA_BINS = $(if $(filter 1,$(DESK_INSTALL_BOARD_DRIVERS)),$(BOARD_EXTRA_BINS),)
-EWOK_BINS = $(ACTIVE_BOARD_EXTRA_BINS) deskd xdeskd audiod nsh deskhold deskvncd taskmgr desk-audio desk-video desk-3d desk-sokol3d sokol3d-demo ewok tcc
+EWOK_BINS = $(ACTIVE_BOARD_EXTRA_BINS) deskd xdeskd audiod nsh deskhold deskvncd taskmgr desk-audio desk-video desk-3d desk-sokol3d ewok tcc
 ewokos: $(EWOK_OUT)/libplatform.a $(EWOK_OUT)/libdesk.a $(EWOK_OUT)/libdui.a $(EWOK_SOKOL_LIB) $(addprefix $(EWOK_OUT)/,$(EWOK_BINS)) $(EWOK_OUT)/libtcc1.a
 
 # ---------------------------------------------------------------------------
@@ -687,7 +702,7 @@ $(BASE_ROOTFS)/.stamp: $(BASE_RF_DEP)
 EWOK_CLI_ALIASES = app widget service skill window desktop pkg system
 EWOK_DRIVER_BINS = deskd xdeskd audiod
 EWOK_SBIN_BINS   = deskhold deskvncd
-EWOK_BIN_BINS    = nsh taskmgr desk-audio desk-video desk-3d desk-sokol3d sokol3d-demo ewok tcc
+EWOK_BIN_BINS    = nsh taskmgr desk-audio desk-video desk-3d desk-sokol3d ewok tcc
 
 # Guard against silently shadowing or colliding with any upstream EwokOS
 # command or app under /bin, /sbin, /drivers, or /apps (except explicit
@@ -788,6 +803,19 @@ endif
 	cp $(EWOK_OUT)/libtcc1.a $(OVERLAY)/usr/lib/tcc/
 	cp bin/tcc/include/*.h $(OVERLAY)/usr/lib/tcc/include/
 	./scripts/stage-media.sh "$(OVERLAY)/usr/media"
+	@for app in rust-service-demo rust-paint-demo rust-nsh-ui-demo rust-sokol-ocean; do \
+		if [ -x "$(EWOK_OUT)/$$app" ]; then \
+			mkdir -p "$(OVERLAY)/apps/$$app"; \
+			cp "$(EWOK_OUT)/$$app" "$(OVERLAY)/apps/$$app/$$app"; \
+			chmod 755 "$(OVERLAY)/apps/$$app/$$app"; \
+			if [ -f "examples/rust/$$app/package.json" ]; then \
+				cp "examples/rust/$$app/package.json" "$(OVERLAY)/apps/$$app/package.json"; \
+			fi; \
+			if [ -d "examples/rust/$$app/res" ]; then \
+				cp -R "examples/rust/$$app/res" "$(OVERLAY)/apps/$$app/"; \
+			fi; \
+		fi; \
+	done
 	@if [ -d "apps/shared" ]; then \
 		mkdir -p "$(OVERLAY)/apps/shared"; \
 		for f in apps/shared/*.tsx apps/shared/*.ts apps/shared/*.jsx apps/shared/*.js apps/shared/package.json; do \
@@ -979,15 +1007,13 @@ $(LINUX_OUT)/desk-sokol3d-gpu: bin/media/desk_sokol3d.c bin/media/ewok_pcm.h bin
 
 LINUX_SOKOL_BIN = $(LINUX_OUT)/desk-sokol3d$(if $(filter 1,$(SOKOL_GPU)),-gpu)
 
-$(LINUX_OUT)/sokol3d-demo: bin/sokol3d-demo/sokol3d_demo.c $(LINUX_OUT)/libsokol.a $(LIBSOKOL_HDRS) \
-        $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
-	$(LINUX_CC) $(LINUX_CFLAGS) $(SOKOL_BACKEND_FLAGS) $(SOKOL_INC) $(LINUX_LDFLAGS) \
-		bin/sokol3d-demo/sokol3d_demo.c $(LINUX_OUT)/libsokol.a $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a \
+$(LINUX_OUT)/sokol3d-demo: $(LIBSOKOL_DIR)/apps/sokol3d-demo/sokol3d_demo.c $(LINUX_OUT)/libsokol.a $(LIBSOKOL_HDRS) | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(SOKOL_BACKEND_FLAGS) -DSOKOL3D_DEMO_STANDALONE $(SOKOL_INC) $(LINUX_LDFLAGS) \
+		$(LIBSOKOL_DIR)/apps/sokol3d-demo/sokol3d_demo.c $(LINUX_OUT)/libsokol.a \
 		-lpthread -lm -o $@
 
-$(LINUX_OUT)/sokol3d-demo-gpu: bin/sokol3d-demo/sokol3d_demo.c $(GPU_C_SRCS) $(LIBSOKOL_HDRS) $(GPU_LINUX_LIB) \
-        $(LINUX_OUT)/libdui.a $(LINUX_OUT)/libdesk.a $(LINUX_OUT)/libplatform.a $(LINUX_OUT)/libprotocol.a | $(LINUX_OUT)
-	$(LINUX_CC) $(LINUX_CFLAGS) $(GPU_CFLAGS) -dynamic -Wl,--strip-debug \
+$(LINUX_OUT)/sokol3d-demo-gpu: $(LIBSOKOL_DIR)/apps/sokol3d-demo/sokol3d_demo.c $(GPU_C_SRCS) $(LIBSOKOL_HDRS) $(GPU_LINUX_LIB) | $(LINUX_OUT)
+	$(LINUX_CC) $(LINUX_CFLAGS) $(GPU_CFLAGS) -DSOKOL3D_DEMO_STANDALONE -dynamic -Wl,--strip-debug \
 		$(filter %.c %.a,$^) -ldl -lunwind -lpthread -lm -o $@
 
 LINUX_SOKOL_DEMO_BIN = $(LINUX_OUT)/sokol3d-demo$(if $(filter 1,$(SOKOL_GPU)),-gpu)
@@ -1040,6 +1066,23 @@ linux-rootfs: linux $(NSH_PRECOMPILE_BIN)
 	done
 	cp -R usr/system/. $(OVERLAY)/usr/system/
 	./scripts/stage-media.sh "$(OVERLAY)/usr/media"
+	@for app in rust-service-demo rust-paint-demo rust-nsh-ui-demo rust-sokol-ocean; do \
+		src="$(LINUX_OUT)/$$app"; \
+		if [ "$$app" = "rust-sokol-ocean" ] && [ "$(SOKOL_GPU)" = "1" ] && [ -x "$(LINUX_OUT)/rust-sokol-ocean-gpu" ]; then \
+			src="$(LINUX_OUT)/rust-sokol-ocean-gpu"; \
+		fi; \
+		if [ -x "$$src" ]; then \
+			mkdir -p "$(OVERLAY)/apps/$$app"; \
+			cp "$$src" "$(OVERLAY)/apps/$$app/$$app"; \
+			chmod 755 "$(OVERLAY)/apps/$$app/$$app"; \
+			if [ -f "examples/rust/$$app/package.json" ]; then \
+				cp "examples/rust/$$app/package.json" "$(OVERLAY)/apps/$$app/package.json"; \
+			fi; \
+			if [ -d "examples/rust/$$app/res" ]; then \
+				cp -R "examples/rust/$$app/res" "$(OVERLAY)/apps/$$app/"; \
+			fi; \
+		fi; \
+	done
 	@if [ -d "apps/shared" ]; then \
 		mkdir -p "$(OVERLAY)/apps/shared"; \
 		for f in apps/shared/*.tsx apps/shared/*.ts apps/shared/*.jsx apps/shared/*.js apps/shared/package.json; do \

@@ -524,10 +524,21 @@ static void win_tl_visual_state(const win_t* w, bool* out_hover, int* out_hover_
     *out_pressed = pressed_part;
 }
 
+static inline const desk_theme_t* win_chrome_theme(const win_t* w) {
+    if (w != NULL) {
+        if ((w->flags & DESK_WIN_FLAG_SCHEME_DARK) != 0u)
+            return &g_th_dark;
+        if ((w->flags & DESK_WIN_FLAG_SCHEME_LIGHT) != 0u)
+            return &g_th_light;
+    }
+    return &g_th;
+}
+
 static void draw_caption_or_pill_buttons(const win_t* w, int hovered_part, int pressed_part) {
+    const desk_theme_t* th = win_chrome_theme(w);
     bool focused = w->focused;
     bool is_max = (w->state == DESK_WIN_STATE_MAXIMIZED);
-    bool is_pill = (g_th.btn_style == 2u);
+    bool is_pill = (th->btn_style == 2u);
     int32_t ox = w->x - WIN_BORDER;
     int32_t oy = w->y - TITLE_H;
     int32_t ow = w->w + 2 * WIN_BORDER;
@@ -537,7 +548,7 @@ static void draw_caption_or_pill_buttons(const win_t* w, int hovered_part, int p
     if (gs < 0.7f) gs = 0.7f;
 
     for (int k = 0; k < 3; k++) {
-        int part = g_th.btn_order[k];
+        int part = th->btn_order[k];
         desk_rect_t br;
         button_rect(w, part, &br);
         bool enabled = button_enabled(w, part);
@@ -545,11 +556,11 @@ static void draw_caption_or_pill_buttons(const win_t* w, int hovered_part, int p
         bool pressed = enabled && (pressed_part == part);
 
         uint32_t bg = 0u;
-        uint32_t fg = focused ? g_th.btn_fg : g_th.btn_fg_inactive;
+        uint32_t fg = focused ? th->btn_fg : th->btn_fg_inactive;
         if (!enabled) {
-            fg = g_th.btn_fg_inactive;
+            fg = th->btn_fg_inactive;
         } else if (part == HIT_CLOSE && (hovered || pressed)) {
-            bg = g_th.btn_close_hover_bg;
+            bg = th->btn_close_hover_bg;
             if (pressed) {
                 uint32_t a = (bg >> 24) & 0xFFu;
                 uint32_t r = ((bg >> 16) & 0xFFu) * 4u / 5u;
@@ -557,11 +568,11 @@ static void draw_caption_or_pill_buttons(const win_t* w, int hovered_part, int p
                 uint32_t b = (bg & 0xFFu) * 4u / 5u;
                 bg = (a << 24) | (r << 16) | (g << 8) | b;
             }
-            fg = g_th.btn_close_hover_fg;
+            fg = th->btn_close_hover_fg;
         } else if (pressed) {
-            bg = g_th.btn_pressed_bg;
+            bg = th->btn_pressed_bg;
         } else if (hovered) {
-            bg = g_th.btn_hover_bg;
+            bg = th->btn_hover_bg;
         }
 
         uint32_t bg_a = (bg >> 24) & 0xFFu;
@@ -612,32 +623,33 @@ static void draw_caption_or_pill_buttons(const win_t* w, int hovered_part, int p
 }
 
 static void draw_traffic_lights_ex(const win_t* w, bool group_hover, int hovered_part, int pressed_part) {
-    if (g_th.btn_style == 1u || g_th.btn_style == 2u) {
+    const desk_theme_t* th = win_chrome_theme(w);
+    if (th->btn_style == 1u || th->btn_style == 2u) {
         draw_caption_or_pill_buttons(w, hovered_part, pressed_part);
         return;
     }
     bool focused = w->focused;
     bool colored_state = focused || group_hover;
-    bool mono_tl = g_th.tl_mono;
-    float rad = (float)(g_th.tl_d > 0 ? g_th.tl_d : 14) * 0.5f;
+    bool mono_tl = th->tl_mono;
+    float rad = (float)(th->tl_d > 0 ? th->tl_d : 14) * 0.5f;
     int32_t box = (int32_t)(rad + 2.0f);
 
     for (int k = 0; k < 3; k++) {
-        int part = g_th.btn_order[k];
+        int part = th->btn_order[k];
         int32_t cx, cy;
         button_center(w, part, &cx, &cy);
         bool enabled = button_enabled(w, part);
         bool pressed = enabled && (pressed_part == part);
 
         uint32_t fill, ring;
-        uint32_t glyph_rgb = mono_tl ? (g_th.tl_glyph & 0x00FFFFFFu) : 0x004D0000u;
+        uint32_t glyph_rgb = mono_tl ? (th->tl_glyph & 0x00FFFFFFu) : 0x004D0000u;
         float ga = pressed ? 0.94f : 0.84f;
         if (!enabled) {
-            fill = g_th.tl_disabled_fill;
-            ring = g_th.tl_disabled_ring;
+            fill = th->tl_disabled_fill;
+            ring = th->tl_disabled_ring;
         } else if (!colored_state) {
-            fill = g_th.tl_inactive_fill;
-            ring = g_th.tl_inactive_ring;
+            fill = th->tl_inactive_fill;
+            ring = th->tl_inactive_ring;
         } else if (pressed) {
             if (mono_tl) {
                 uint32_t base = (part == HIT_CLOSE) ? g_th.tl_close
@@ -747,20 +759,21 @@ static void draw_traffic_lights_ex(const win_t* w, bool group_hover, int hovered
 }
 
 /* `text` aligned in the title box from x0, clipped to the compose region. */
-static void title_text_box(dui_font_t* f, int32_t px, int32_t x0, int32_t oy, int32_t avail,
-        const char* text, bool focused, int align) {
+static void title_text_box(const desk_theme_t* th, dui_font_t* f, int32_t px, int32_t x0,
+        int32_t oy, int32_t avail, const char* text, bool focused, int align) {
     int32_t cx0 = i_max2(x0, g_clip_x0), cy0 = i_max2(oy + 1, g_clip_y0);
     int32_t cx1 = i_min2(x0 + avail, g_clip_x1), cy1 = i_min2(oy + TITLE_H - 1, g_clip_y1);
     if (cx0 >= cx1 || cy0 >= cy1) return;
     if (px < DUI_FONT_MIN_PX) px = DUI_FONT_MIN_PX;
     dui_text_draw_box_clipped(&g_fb, f, px, x0, oy + 1, avail, TITLE_H - 2, text,
-            0xFF000000u | (focused ? g_th.title_fg_active : g_th.title_fg_inactive),
+            0xFF000000u | (focused ? th->title_fg_active : th->title_fg_inactive),
             align, true, true, cx0, cy0, cx1 - cx0, cy1 - cy0);
 }
 
 /* Single-line title with ellipsis, respecting button side (left or right)
  * and title alignment (center or left). */
 static void draw_title_text(const win_t* w, int32_t ox, int32_t oy, int32_t ow) {
+    const desk_theme_t* th = win_chrome_theme(w);
     int32_t btn_min_x = ox + ow, btn_max_x = ox;
     for (int k = 0; k < 3; k++) {
         desk_rect_t br;
@@ -770,7 +783,7 @@ static void draw_title_text(const win_t* w, int32_t ox, int32_t oy, int32_t ow) 
     }
     int32_t pad = scale_tok_px(28);
     int32_t x0, x1;
-    if (g_th.btn_side == 1u) {
+    if (th->btn_side == 1u) {
         x0 = ox + pad;
         x1 = btn_min_x - 8;
     } else {
@@ -779,10 +792,10 @@ static void draw_title_text(const win_t* w, int32_t ox, int32_t oy, int32_t ow) 
     }
     int32_t avail = x1 - x0;
     if (avail <= 0) return;
-    dui_font_t* f = dui_font_family(g_th.title_font);
+    dui_font_t* f = dui_font_family(th->title_font);
     if (f == NULL) f = dui_font_role(DUI_FONT_ROLE_TITLE);
-    int32_t px = g_th.title_font_px;
-    int align = (g_th.title_align == 1u) ? DUI_ALIGN_LEFT : DUI_ALIGN_CENTER;
+    int32_t px = th->title_font_px;
+    int align = (th->title_align == 1u) ? DUI_ALIGN_LEFT : DUI_ALIGN_CENTER;
     char buf[DESK_MAX_TITLE + 8];
     const char* text = w->title;
     int32_t tw = dui_text_width(f, px, text);
@@ -810,7 +823,7 @@ static void draw_title_text(const win_t* w, int32_t ox, int32_t oy, int32_t ow) 
         (void)len;
         if (n == 0) {
             /* very narrow: just the ellipsis clipped */
-            title_text_box(f, px, x0, oy, avail, "\xE2\x80\xA6", w->focused, align);
+            title_text_box(th, f, px, x0, oy, avail, "\xE2\x80\xA6", w->focused, align);
             return;
         }
         memcpy(buf + n, "\xE2\x80\xA6", 4);
@@ -820,11 +833,11 @@ static void draw_title_text(const win_t* w, int32_t ox, int32_t oy, int32_t ow) 
          * cleanly clear of the button group and opposite margin. */
         int32_t full_left = ox + (ow - tw) / 2;
         if (full_left >= x0 && full_left + tw <= x1) {
-            title_text_box(f, px, ox, oy, ow, text, w->focused, DUI_ALIGN_CENTER);
+            title_text_box(th, f, px, ox, oy, ow, text, w->focused, DUI_ALIGN_CENTER);
             return;
         }
     }
-    title_text_box(f, px, x0, oy, avail, text, w->focused, align);
+    title_text_box(th, f, px, x0, oy, avail, text, w->focused, align);
 }
 
 /* Unified macOS-style window shadow parameters for both decorated and CSD
@@ -987,7 +1000,8 @@ static void draw_window_frame(win_t* w) {
             opaque_content = true;
         }
     }
-    uint32_t body_col = (w->focused ? g_th.title_active_bottom : g_th.title_inactive_bottom) | 0xFF000000u;
+    const desk_theme_t* wth_body = win_chrome_theme(w);
+    uint32_t body_col = (w->focused ? wth_body->title_active_bottom : wth_body->title_inactive_bottom) | 0xFF000000u;
     bool fuse_body_bg = !opaque_content && win_can_fuse_body_bg(w, s);
     if (!has_backdrop && !w->has_input_region) {
         if (!opaque_content && !fuse_body_bg) {
@@ -1059,8 +1073,9 @@ static void draw_window_border(const win_t* w) {
     int32_t oh = w->h + TITLE_H + WIN_BORDER;
     if (!clip_touches(ox, oy, ow, oh))
         return;
-    uint32_t bo = w->focused ? g_th.win_border_outer : scale_col_alpha(g_th.win_border_outer, 80u, 100u);
-    uint32_t bi = w->focused ? g_th.win_border_inner : scale_col_alpha(g_th.win_border_inner, 55u, 100u);
+    const desk_theme_t* wth = win_chrome_theme(w);
+    uint32_t bo = w->focused ? wth->win_border_outer : scale_col_alpha(wth->win_border_outer, 80u, 100u);
+    uint32_t bi = w->focused ? wth->win_border_inner : scale_col_alpha(wth->win_border_inner, 55u, 100u);
     dui_draw_rrect_outline(&g_fb, ox, oy, ow, oh, WIN_RADIUS, 1, bo);
     if (ow > 2 && oh > 2 && WIN_RADIUS > 1)
         dui_draw_rrect_outline(&g_fb, ox + 1, oy + 1, ow - 2, oh - 2, WIN_RADIUS - 1, 1, bi);
@@ -2026,7 +2041,8 @@ static uint64_t compute_titlebar_key(const win_t* w, int32_t ow, int32_t th,
             | ((w->state == DESK_WIN_STATE_MAXIMIZED) ? 8u : 0u),
         (uint32_t)hovered_part,
         (uint32_t)pressed_part,
-        w->flags & (DESK_WIN_FLAG_MINIMIZABLE | DESK_WIN_FLAG_MAXIMIZABLE),
+        w->flags & (DESK_WIN_FLAG_MINIMIZABLE | DESK_WIN_FLAG_MAXIMIZABLE
+            | DESK_WIN_FLAG_SCHEME_DARK | DESK_WIN_FLAG_SCHEME_LIGHT),
         g_theme_generation,
         (uint32_t)g_th.title_font_px,
         (uint32_t)g_th.tl_d,
@@ -2086,9 +2102,10 @@ void win_capture_title_snap(win_t* w) {
     g_fb.stride_px = ow;
     set_clip(0, 0, ow, th);
 
+    const desk_theme_t* wth = win_chrome_theme(w);
     bool has_backdrop = (w->backdrop_style != DESK_BACKDROP_NONE);
-    uint32_t raw_top = w->focused ? g_th.title_active_top : g_th.title_inactive_top;
-    uint32_t raw_bot = w->focused ? g_th.title_active_bottom : g_th.title_inactive_bottom;
+    uint32_t raw_top = w->focused ? wth->title_active_top : wth->title_inactive_top;
+    uint32_t raw_bot = w->focused ? wth->title_active_bottom : wth->title_inactive_bottom;
     uint32_t ta = has_backdrop ? ((raw_top >> 24) & 0xFFu) : 255u;
     uint32_t ba = has_backdrop ? ((raw_bot >> 24) & 0xFFu) : 255u;
     if (has_backdrop && ta > 210u) ta = 172u;
@@ -2140,7 +2157,7 @@ void win_capture_title_snap(win_t* w) {
     int32_t line_l = WIN_BORDER;
     int32_t line_r = ow - WIN_BORDER - 1;
     if (line_l <= line_r)
-        blend_hline(line_l, line_r, th - 1, g_th.title_hairline);
+        blend_hline(line_l, line_r, th - 1, wth->title_hairline);
 
     win_t tmp = *w;
     tmp.x = WIN_BORDER;
@@ -3259,11 +3276,12 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
                         255u, cr > 0 ? &vr : NULL, cr, NULL);
                 compose_window_subsurfaces_scaled(w, true, &vr, 255u, cr > 0 ? &vr : NULL, cr);
                 if (cr > 0 && w->type == DESK_WIN_TYPE_NORMAL) {
+                    const desk_theme_t* wth = win_chrome_theme(w);
                     dui_draw_rrect_outline(&g_fb, vr.x, vr.y, vr.w, vr.h, cr, 1,
-                            g_th.win_border_outer);
+                            wth->win_border_outer);
                     if (vr.w > 2 && vr.h > 2 && cr > 1)
                         dui_draw_rrect_outline(&g_fb, vr.x + 1, vr.y + 1,
-                                vr.w - 2, vr.h - 2, cr - 1, 1, g_th.win_border_inner);
+                                vr.w - 2, vr.h - 2, cr - 1, 1, wth->win_border_inner);
                 }
             }
             continue;
@@ -3303,14 +3321,15 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
                             scaled_cr > 0 ? &vr : NULL, scaled_cr);
                 }
                 if (scaled_cr > 0 && w->anim.opacity >= 120u) {
+                    const desk_theme_t* wth = win_chrome_theme(w);
                     uint32_t bo = w->anim.opacity < 255u
-                            ? (((((g_th.win_border_outer >> 24) * (w->anim.opacity + 1u)) >> 8) << 24) |
-                               (g_th.win_border_outer & 0x00FFFFFFu))
-                            : g_th.win_border_outer;
+                            ? (((((wth->win_border_outer >> 24) * (w->anim.opacity + 1u)) >> 8) << 24) |
+                               (wth->win_border_outer & 0x00FFFFFFu))
+                            : wth->win_border_outer;
                     uint32_t bi = w->anim.opacity < 255u
-                            ? (((((g_th.win_border_inner >> 24) * (w->anim.opacity + 1u)) >> 8) << 24) |
-                               (g_th.win_border_inner & 0x00FFFFFFu))
-                            : g_th.win_border_inner;
+                            ? (((((wth->win_border_inner >> 24) * (w->anim.opacity + 1u)) >> 8) << 24) |
+                               (wth->win_border_inner & 0x00FFFFFFu))
+                            : wth->win_border_inner;
                     dui_draw_rrect_outline(&g_fb, vr.x, vr.y, vr.w, vr.h, scaled_cr, 1, bo);
                     if (vr.w > 2 && vr.h > 2 && scaled_cr > 1)
                         dui_draw_rrect_outline(&g_fb, vr.x + 1, vr.y + 1, vr.w - 2, vr.h - 2,
@@ -3335,11 +3354,12 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
                 compose_window_subsurfaces_scaled(w, true, &vr, w->anim.opacity,
                         scaled_cr > 0 ? &vr : NULL, scaled_cr);
                 if (scaled_cr > 0 && w->type == DESK_WIN_TYPE_NORMAL && w->anim.opacity >= 200u) {
+                    const desk_theme_t* wth = win_chrome_theme(w);
                     dui_draw_rrect_outline(&g_fb, vr.x, vr.y, vr.w, vr.h, scaled_cr, 1,
-                            g_th.win_border_outer);
+                            wth->win_border_outer);
                     if (vr.w > 2 && vr.h > 2 && scaled_cr > 1)
                         dui_draw_rrect_outline(&g_fb, vr.x + 1, vr.y + 1, vr.w - 2, vr.h - 2,
-                                scaled_cr - 1, 1, g_th.win_border_inner);
+                                scaled_cr - 1, 1, wth->win_border_inner);
                 }
             }
             continue;
@@ -3443,7 +3463,8 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
             win_outer_rect(w, &outer);
             compose_window_subsurfaces(w, false, &outer, WIN_RADIUS);
             if (win_alpha && win_can_fuse_body_bg(w, s)) {
-                uint32_t body_col = (w->focused ? g_th.title_active_bottom : g_th.title_inactive_bottom) | 0xFF000000u;
+                const desk_theme_t* wth_body = win_chrome_theme(w);
+    uint32_t body_col = (w->focused ? wth_body->title_active_bottom : wth_body->title_inactive_bottom) | 0xFF000000u;
                 blit_surface_over_bg(s, w->x, w->y, &outer, WIN_RADIUS, body_col);
             } else {
                 blit_surface(s, w->x, w->y, win_alpha, &outer, WIN_RADIUS);
@@ -3466,11 +3487,12 @@ static void compose_region_inner(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
             blit_surface(s, w->x, w->y, win_alpha, clip_rr, cr);
             compose_window_subsurfaces(w, true, clip_rr, cr);
             if (cr > 0 && w->type == DESK_WIN_TYPE_NORMAL) {
+                const desk_theme_t* wth = win_chrome_theme(w);
                 dui_draw_rrect_outline(&g_fb, cbox.x, cbox.y, cbox.w, cbox.h, cr, 1,
-                        g_th.win_border_outer);
+                        wth->win_border_outer);
                 if (cbox.w > 2 && cbox.h > 2 && cr > 1)
                     dui_draw_rrect_outline(&g_fb, cbox.x + 1, cbox.y + 1,
-                            cbox.w - 2, cbox.h - 2, cr - 1, 1, g_th.win_border_inner);
+                            cbox.w - 2, cbox.h - 2, cr - 1, 1, wth->win_border_inner);
             }
             bool widget_resizing = (w->type == DESK_WIN_TYPE_WIDGET) &&
                     (g_comp_snap.active

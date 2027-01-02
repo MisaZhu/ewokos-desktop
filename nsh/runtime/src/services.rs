@@ -1702,35 +1702,78 @@ fn svc_sys_launch(args: &Value) -> ServiceOutcome {
         })
         .unwrap_or_default();
 
+    // Resolve native Rust/C package directories (e.g. `/apps/rust-sokol-ocean`
+    // or legacy `nsh:/apps/rust-sokol-ocean` / `/bin/nsh /apps/rust-sokol-ocean`)
+    // directly to their executable / `.so` entry so they are never mistakenly
+    // fed to `nsh-zygote` as UTF-8 TSX/JS source.
+    let mut native_override: Option<String> = None;
     if let Some((target, app_id)) = resolve_nsh_launch_target(program, &argv) {
-        let mut zargs = Vec::new();
-        if let Some(ref id) = app_id {
-            zargs.push("--app-id".to_string());
-            zargs.push(id.clone());
-        }
-        zargs.push(target.clone());
-        if crate::app_host::try_spawn_via_zygote(&zargs) {
+        if let Some(entry) = crate::tsx_loader::resolve_native_package_entry(Path::new(&target)) {
+            native_override = Some(entry);
+        } else {
+            let mut zargs = Vec::new();
+            if let Some(ref id) = app_id {
+                zargs.push("--app-id".to_string());
+                zargs.push(id.clone());
+            }
+            zargs.push(target.clone());
+            if crate::app_host::try_spawn_via_zygote(&zargs) {
+                return ServiceOutcome {
+                    reply: Ok(json!({ "pid": 0, "isolated": true, "zygote": true })),
+                    action: None,
+                };
+            }
+            let mut fallback_args = vec!["--no-zygote".to_string()];
+            fallback_args.extend(zargs);
+            let pid = spawn_detached("/bin/nsh", &fallback_args);
+            if pid > 0 {
+                return ServiceOutcome {
+                    reply: Ok(json!({ "pid": pid, "isolated": true, "zygote": false })),
+                    action: None,
+                };
+            }
             return ServiceOutcome {
-                reply: Ok(json!({ "pid": 0, "isolated": true, "zygote": true })),
+                reply: Err(format!("failed to spawn isolated NSH app: {target}")),
                 action: None,
             };
         }
-        let mut fallback_args = vec!["--no-zygote".to_string()];
-        fallback_args.extend(zargs);
-        let pid = spawn_detached("/bin/nsh", &fallback_args);
+    } else if let Some(entry) =
+        crate::tsx_loader::resolve_native_package_entry(Path::new(program))
+    {
+        native_override = Some(entry);
+    }
+
+    let launch_program = native_override.as_deref().unwrap_or(program);
+    let launch_argv: &[String] = if native_override.is_some()
+        && (program == "/bin/nsh" || program == "nsh")
+    {
+        &[]
+    } else {
+        &argv
+    };
+
+    // Thin `#![no_std]` Rust UI plugins (`.so`) launch through `/bin/rust-zygote`
+    // so they share the preloaded UI engine + font `.rodata` via hardware COW.
+    if launch_program.ends_with(".so") {
+        let mut plugin_args = Vec::with_capacity(launch_argv.len() + 1);
+        plugin_args.push(launch_program.to_string());
+        plugin_args.extend(launch_argv.iter().cloned());
+        let pid = spawn_detached("/bin/rust-zygote", &plugin_args);
         if pid > 0 {
             return ServiceOutcome {
-                reply: Ok(json!({ "pid": pid, "isolated": true, "zygote": false })),
+                reply: Ok(json!({ "pid": pid, "plugin": true, "zygote": true })),
                 action: None,
             };
         }
         return ServiceOutcome {
-            reply: Err(format!("failed to spawn isolated NSH app: {target}")),
+            reply: Err(format!(
+                "failed to spawn Rust UI plugin via rust-zygote: {launch_program}"
+            )),
             action: None,
         };
     }
 
-    let pid = spawn_detached(program, &argv);
+    let pid = spawn_detached(launch_program, launch_argv);
     if pid > 0 {
         ServiceOutcome {
             reply: Ok(json!({ "pid": pid })),
@@ -1738,7 +1781,7 @@ fn svc_sys_launch(args: &Value) -> ServiceOutcome {
         }
     } else {
         ServiceOutcome {
-            reply: Err(format!("spawn failed: {program}")),
+            reply: Err(format!("spawn failed: {launch_program}")),
             action: None,
         }
     }
@@ -1792,6 +1835,9 @@ pub fn looks_like_nsh_app(path: &str) -> bool {
         );
     }
     if p.is_dir() {
+        if crate::tsx_loader::resolve_native_package_entry(p).is_some() {
+            return false;
+        }
         return p.join("package.json").exists()
             || p.join("app/App.tsx").exists()
             || p.join("App.tsx").exists()
@@ -3856,5 +3902,61 @@ mod tests {
         assert_eq!(decode_base64_into("AA==AQID", &mut out), None);
         let mut tiny = [0u8; 2];
         assert_eq!(decode_base64_into("AAECAw==", &mut tiny), None);
+    }
+
+    #[test]
+    fn native_rust_packages_are_not_classified_as_nsh_apps() {
+        let base = std::env::temp_dir().join(format!(
+            "ewok-nsh-launch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ocean = base.join("rust-sokol-ocean");
+        let plugin = base.join("rust-ui-plugin-demo");
+        let nsh_app = base.join("finder");
+        std::fs::create_dir_all(&ocean).unwrap();
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::create_dir_all(&nsh_app).unwrap();
+
+        std::fs::write(
+            ocean.join("package.json"),
+            r#"{"name":"@ewok/rust-sokol-ocean","entities":[{"id":"os.app.RustSokolOcean","type":"app","appType":"rust","entry":"rust-sokol-ocean"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("package.json"),
+            r#"{"name":"rust-ui-plugin-demo","ewokos":{"id":"os.app.RustUiPluginDemo","appType":"rust","entry":"rust-ui-plugin-demo.so"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nsh_app.join("package.json"),
+            r#"{"name":"@ewok/finder","entities":[{"id":"os.app.Finder","type":"app","entry":"Finder.tsx"}]}"#,
+        )
+        .unwrap();
+
+        let ocean_s = ocean.to_string_lossy().to_string();
+        let plugin_s = plugin.to_string_lossy().to_string();
+        let nsh_s = nsh_app.to_string_lossy().to_string();
+
+        assert!(!looks_like_nsh_app(&ocean_s));
+        assert!(!looks_like_nsh_app(&plugin_s));
+        assert!(looks_like_nsh_app(&nsh_s));
+        assert_eq!(
+            crate::tsx_loader::resolve_native_package_entry(&ocean).as_deref(),
+            Some(format!("{ocean_s}/rust-sokol-ocean").as_str())
+        );
+        assert_eq!(
+            crate::tsx_loader::resolve_native_package_entry(&plugin).as_deref(),
+            Some(format!("{plugin_s}/rust-ui-plugin-demo.so").as_str())
+        );
+        assert_eq!(crate::tsx_loader::resolve_native_package_entry(&nsh_app), None);
+        assert_eq!(resolve_nsh_launch_target(&ocean_s, &[]), None);
+        assert_eq!(resolve_nsh_launch_target(&plugin_s, &[]), None);
+        assert_eq!(
+            resolve_nsh_launch_target(&nsh_s, &[]),
+            Some((nsh_s.clone(), None))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

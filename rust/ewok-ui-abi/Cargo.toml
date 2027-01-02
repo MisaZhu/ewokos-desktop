@@ -1,0 +1,9 @@
+[package]
+name = "ewok-ui-abi"
+version = "0.1.0"
+edition = "2024"
+description = "Stable C-ABI v1 contract between /bin/rust-zygote and thin #![no_std] .so UI plugins"
+publish = false
+
+[lints]
+workspace = true

@@ -79,6 +79,8 @@ static inline uint32_t desk_win_layer_of(uint32_t type) {
 #define DESK_WIN_FLAG_NO_ANIM         (1u << 12) /* v1.2: disable implicit compositor transitions (OSD/menu) */
 #define DESK_WIN_FLAG_NO_WIDGET_BAR   (1u << 13) /* v1.2: widget draws its own chrome (e.g. X SpriteWin), suppress deskd mini-bar */
 #define DESK_WIN_FLAG_BODY_DRAG       (1u << 14) /* v1.2: allow compositor drag directly on non-interactive widget body pixels */
+#define DESK_WIN_FLAG_SCHEME_DARK     (1u << 15) /* v1.3: window forces dark native titlebar/border chrome */
+#define DESK_WIN_FLAG_SCHEME_LIGHT    (1u << 16) /* v1.3: window forces light native titlebar/border chrome */
 
 /* Flags the client is allowed to request at all (WM may grant a subset). */
 #define DESK_WIN_FLAG_CLIENT_MASK ( \
@@ -86,7 +88,8 @@ static inline uint32_t desk_win_layer_of(uint32_t type) {
     DESK_WIN_FLAG_MINIMIZABLE | DESK_WIN_FLAG_ALWAYS_ON_TOP | DESK_WIN_FLAG_NO_FOCUS | \
     DESK_WIN_FLAG_NO_INPUT | DESK_WIN_FLAG_HIDE_CURSOR | DESK_WIN_FLAG_TOUCH_NATIVE | \
     DESK_WIN_FLAG_POSITION_FIXED | DESK_WIN_FLAG_SKIP_TASKBAR | DESK_WIN_FLAG_TAKE_FOCUS | \
-    DESK_WIN_FLAG_NO_ANIM | DESK_WIN_FLAG_NO_WIDGET_BAR | DESK_WIN_FLAG_BODY_DRAG)
+    DESK_WIN_FLAG_NO_ANIM | DESK_WIN_FLAG_NO_WIDGET_BAR | DESK_WIN_FLAG_BODY_DRAG | \
+    DESK_WIN_FLAG_SCHEME_DARK | DESK_WIN_FLAG_SCHEME_LIGHT)
 
 /* Close-request reasons carried in DESK_EVT_WIN_CLOSE (payload value field). */
 #define DESK_WIN_CLOSE_USER     1u  /* user clicked the close button / shortcut */

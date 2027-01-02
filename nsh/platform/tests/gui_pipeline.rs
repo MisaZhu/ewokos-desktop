@@ -151,6 +151,8 @@ mount(App);
         asset_root_from: None,
         validate_output: true,
         extension: None,
+        translations_apart: false,
+        checker: None,
     })
     .expect("bundle test app");
     let _ = std::fs::remove_file(&tmp);
@@ -456,6 +458,8 @@ fn bundle_app_with_shared(entry: &std::path::Path) -> Result<String, nsh_bundler
         asset_root_from: None,
         validate_output: true,
         extension: None,
+        translations_apart: false,
+        checker: None,
     })
     .map(|b| b.code)
 }
@@ -7119,6 +7123,8 @@ mount(App);
         asset_root_from: None,
         validate_output: true,
         extension: None,
+        translations_apart: false,
+        checker: None,
     })
     .expect("bundle slider tsx");
     let _ = std::fs::remove_file(&tmp);

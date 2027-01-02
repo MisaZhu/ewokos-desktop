@@ -529,9 +529,13 @@ static bool finish_submitted(presenter_t* p, const ssc_scene_t* scene, sdesk_fra
     uint32_t* dst = (uint32_t*)p->surf.pixels;
     if (!ssc_acquire(g_sdesk, &view, stats)) return scene && ssc_render(g_sdesk, scene, dst, stats);
     if (!stats->frame_reused || !p->shown) {
-        for (uint32_t y = 0; y < view.height; ++y)
-            memcpy(dst + (size_t)y * view.width, view.pixels + (size_t)y * view.stride_pixels,
-                   view.width * sizeof(*dst));
+        if (view.stride_pixels == view.width) {
+            memcpy(dst, view.pixels, (size_t)view.width * view.height * sizeof(*dst));
+        } else {
+            for (uint32_t y = 0; y < view.height; ++y)
+                memcpy(dst + (size_t)y * view.width, view.pixels + (size_t)y * view.stride_pixels,
+                       view.width * sizeof(*dst));
+        }
     }
     ssc_release(g_sdesk);
     return true;
@@ -593,9 +597,6 @@ int main(int argc, char** argv) {
 
     ssc_scene_init(&g_scene);
     ssc_scene_init(&g_three_scene);
-#ifndef SDESK_SW_NO_DEFAULT_AA
-    if (underlay) g_three_scene.antialias = SSC_AA_EDGE;
-#endif
     for (uint32_t i = 0; i < EWOK_THREE_MAX_MESHES; ++i) ssc_mesh_init(&g_three_meshes[i]);
     smx_init(&g_matrix, 0x19990331u);
     rebuild_scene_geometry();
@@ -633,10 +634,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    uint32_t gpu_depth = ssc_set_pipeline_depth(g_sdesk, 2u);
     sdesk_backend_info_t binfo;
     sdesk_get_info(g_sdesk, &binfo);
-    klog("desk-sokol3d: attached subsurf=%d to win=%d backend=%s swapchain=%d\n",
-         sub_id, parent_win_id, binfo.display_name, out.surf.back_shm_id > 0 ? 1 : 0);
+    klog("desk-sokol3d: attached subsurf=%d to win=%d backend=%s swapchain=%d depth=%u\n",
+         sub_id, parent_win_id, binfo.display_name, out.surf.back_shm_id > 0 ? 1 : 0, gpu_depth);
 
     uint64_t next_frame_us = ewok_now_us();
     uint64_t last_tick_us = next_frame_us;
@@ -645,7 +647,7 @@ int main(int argc, char** argv) {
     uint32_t cur_fps = 0u, cur_reused = 0u;
     uint32_t last_seq = 0u, source_fps = 0u, pace_remainder = 0u;
     const ssc_scene_t* ready = NULL; /* prepared while the GPU was drawing */
-    bool submitted = false;
+    uint32_t pending = 0u;
     sdesk_frame_stats_t last_stats;
     memset(&last_stats, 0, sizeof(last_stats));
     char cmd_buf[1024];
@@ -662,22 +664,28 @@ int main(int argc, char** argv) {
         uint64_t now_ms = now_us / 1000ull;
         poll_frame_done(&out, 0);
 
-        /* A submitted frame is always collected here, so commands, resizing
-         * and the next submission never see one pending. If another tick is
-         * already due, its scene is prepared while the GPU finishes. */
-        if (submitted) {
-            submitted = false;
-            if (g_visible && now_us >= next_frame_us && scene_ready())
-                ready = prepare_scene(tick_seconds(now_us, &last_tick_us));
-            bool drawn = finish_submitted(&out, active_scene(), &last_stats);
-            if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) break;
+        /* Commands and resize require an idle GPU pipeline: drain first. */
+        bool has_cmd = sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf));
+        bool need_resize = g_resize_pending && now_us >= g_resize_at_us;
+        if (pending > 0u && (has_cmd || need_resize || !g_visible)) {
+            while (pending > 0u) {
+                pending--;
+                bool drawn = finish_submitted(&out, active_scene(), &last_stats);
+                if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) {
+                    g_quit = true;
+                    break;
+                }
+            }
+            if (g_quit) break;
         }
-        if (sub_poll_cmd(cmd_path, cmd_buf, sizeof(cmd_buf))) {
+
+        if (has_cmd) {
             handle_cmd(conn, sub_id, cmd_buf);
+            gpu_depth = ssc_set_pipeline_depth(g_sdesk, 2u);
             if (ready != active_scene()) ready = NULL;
         }
 
-        if (g_resize_pending && now_us >= g_resize_at_us) {
+        if (need_resize) {
             g_resize_pending = false;
             uint32_t nw = g_surf_w, nh = g_surf_h;
             compute_render_size(g_rw, g_rh, &nw, &nh);
@@ -717,6 +725,9 @@ int main(int argc, char** argv) {
             }
         }
 
+        /* Submit the next frame BEFORE acquiring the previous one when
+         * gpu_depth >= 2 so the GPU renders frame N+1 while frame N is read
+         * back, copied and committed to the compositor. */
         if (!g_visible) {
             out.in_flight = false;
             last_tick_us = now_us;
@@ -726,9 +737,18 @@ int main(int argc, char** argv) {
                 out.frames = out.reused = 0u;
                 fps_t0_us = now_us;
             }
-        } else if ((!out.in_flight || out.surf.bufs[1]) && now_us >= next_frame_us &&
-                   (ready || scene_ready())) {
+        } else if (pending < gpu_depth && (!out.in_flight || out.surf.bufs[1]) &&
+                   now_us >= next_frame_us && (ready || scene_ready())) {
             if (g_scene_id == 5) {
+                while (pending > 0u) {
+                    pending--;
+                    bool drawn = finish_submitted(&out, active_scene(), &last_stats);
+                    if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) {
+                        g_quit = true;
+                        break;
+                    }
+                }
+                if (g_quit) break;
                 smx_step(&g_matrix, tick_seconds(now_us, &last_tick_us));
                 smx_render(&g_matrix, (uint32_t*)out.surf.pixels, g_surf_w, g_surf_h, &last_stats);
                 int32_t cst = present(&out, true, false);
@@ -738,10 +758,10 @@ int main(int argc, char** argv) {
                 if (!ready) ready = prepare_scene(tick_seconds(now_us, &last_tick_us));
                 sdesk_backend_info_t info = {0};
                 sdesk_get_info(g_sdesk, &info);
-                /* The CPU draws straight into the surface. A GPU frame is
-                 * collected on the next pass, once the GPU has finished. */
-                submitted = ready && info.gpu_accelerated && ssc_submit(g_sdesk, ready);
-                if (!submitted) {
+                bool did_submit = ready && info.gpu_accelerated && ssc_submit(g_sdesk, ready);
+                if (did_submit) {
+                    pending++;
+                } else if (pending == 0u) {
                     uint32_t* dst = (uint32_t*)out.surf.pixels;
                     bool drawn = ready && (out.shown
                         ? ssc_render_if_changed(g_sdesk, ready, dst, &last_stats)
@@ -765,7 +785,18 @@ int main(int argc, char** argv) {
             }
         }
 
+        /* Collect the oldest submitted frame immediately unless another frame
+         * is already ready to queue right now (depth 2 pipelining). This gives
+         * full 2-slot CPU/GPU/vsock overlap whenever the producer keeps up and
+         * zero artificial latency whenever the producer is slower. */
         now_us = ewok_now_us();
+        if (pending >= gpu_depth ||
+            (pending > 0u && !(g_visible && now_us >= next_frame_us && (ready || scene_ready())))) {
+            pending--;
+            bool drawn = finish_submitted(&out, active_scene(), &last_stats);
+            if (present(&out, drawn, last_stats.frame_reused) == DESK_ERR_NOSUCH) break;
+            now_us = ewok_now_us();
+        }
         if (now_us - fps_t0_us >= 1000000ull) {
             uint64_t elapsed = now_us - fps_t0_us;
             uint32_t seq = g_three_shm ? __atomic_load_n(&g_three_shm->frame_seq, __ATOMIC_ACQUIRE) : 0;
@@ -817,7 +848,7 @@ int main(int argc, char** argv) {
             next_status_ms = now_ms + 320ull;
         }
 
-        if (submitted) continue; /* collecting it blocks until the GPU is done */
+        if (pending > 0u) continue; /* a successor frame is ready to submit */
         if (!g_visible) {
             usleep(40000u);
         } else if (out.in_flight && (!out.surf.bufs[1] || next_frame_us > now_us + 1000ull)) {

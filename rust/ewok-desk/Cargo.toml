@@ -1,0 +1,12 @@
+[package]
+name = "ewok-desk"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-NSH native Rust GUI & self-drawn canvas SDK over EwokOS Desk Protocol (libdesk)"
+publish = false
+
+[dependencies]
+ewok-rt = { path = "../ewok-rt" }
+
+[lints]
+workspace = true

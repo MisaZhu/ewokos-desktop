@@ -1,0 +1,28 @@
+[package]
+name = "ewok-nsh-ui"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust declarative UI host (App::Rust + nsh-base components, zero QuickJS/JS) over ewok-desk & libdui"
+publish = false
+
+[features]
+default = []
+# Enable runtime PNG/JPEG/GIF/WebP decoding for `<Image>`.
+images = ["nsh-platform-ewokos/raster-image"]
+# Enable runtime SVG rasterization for `<Image>`.
+svg = ["nsh-platform-ewokos/svg"]
+# Enable runtime dynamic TTF/OTF parsing via `skrifa` (default uses `.rodata`
+# pre-computed SarasaMonoSC metrics with zero heap/code overhead).
+dynamic-font = ["nsh-platform-ewokos/dynamic-font"]
+
+[dependencies]
+ewok-rt = { path = "../ewok-rt" }
+ewok-desk = { path = "../ewok-desk" }
+nsh-platform-ewokos = { path = "../../nsh/platform", default-features = false }
+nsh-core.workspace = true
+nsh-base = { workspace = true, default-features = false }
+nsh-engine = { workspace = true, default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

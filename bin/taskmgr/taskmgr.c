@@ -138,7 +138,8 @@ static uint32_t alpha_of(uint32_t c, uint32_t a) {
 #define COL_SLATE       (g_col_slate)
 
 typedef enum {
-    KIND_NSH = 0,
+    KIND_RUST = 0,
+    KIND_NSH,
     KIND_CAPP,
     KIND_DRIVER,
     KIND_SYSTEM,
@@ -147,6 +148,7 @@ typedef enum {
 
 typedef enum {
     FILTER_ALL = 0,
+    FILTER_RUST,
     FILTER_NSH,
     FILTER_CAPP,
     FILTER_DRIVER,
@@ -437,8 +439,9 @@ static uint32_t state_color(int32_t st) {
 
 static const char* kind_label(proc_kind_t k) {
     switch (k) {
+    case KIND_RUST:   return "RUST";
     case KIND_NSH:    return "NSH";
-    case KIND_CAPP:   return "C App";
+    case KIND_CAPP:   return "C";
     case KIND_DRIVER: return "Driver";
     default:          return "System";
     }
@@ -446,6 +449,7 @@ static const char* kind_label(proc_kind_t k) {
 
 static uint32_t kind_color(proc_kind_t k) {
     switch (k) {
+    case KIND_RUST:   return COL_PURPLE;
     case KIND_NSH:    return COL_ORANGE;
     case KIND_CAPP:   return COL_GREEN;
     case KIND_DRIVER: return COL_CYAN;
@@ -508,6 +512,90 @@ static void extract_basename(const char* cmd, char* out, size_t cap) {
     out[n] = 0;
 }
 
+static void extract_exec_path(const char* cmd, char* out, size_t cap) {
+    out[0] = 0;
+    if (cmd == NULL || cmd[0] == 0) return;
+    const char* start = cmd;
+    while (*start == ' ' || *start == '"') start++;
+    const char* end = start;
+    while (*end != 0 && *end != ' ' && *end != '"') end++;
+    size_t n = (size_t)(end - start);
+    if (n == 0) return;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, start, n);
+    out[n] = 0;
+}
+
+typedef struct {
+    char path[128];
+    bool is_rust;
+} rust_probe_entry_t;
+
+static rust_probe_entry_t g_rust_cache[64];
+static int g_rust_cache_count = 0;
+
+static bool probe_elf_is_rust(const char* path) {
+    if (path == NULL || path[0] != '/') return false;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    uint8_t hdr[4];
+    if (read(fd, hdr, 4) != 4 || hdr[0] != 0x7Fu || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') {
+        close(fd);
+        return false;
+    }
+    /* Scan ELF payload for standard rustc rodata marker (XOR-masked with 0x5A
+     * so taskmgr's own C binary never contains the literal marker string). */
+    static const uint8_t masked[7] = {
+        '/' ^ 0x5Au, 'r' ^ 0x5Au, 'u' ^ 0x5Au, 's' ^ 0x5Au,
+        't' ^ 0x5Au, 'c' ^ 0x5Au, '/' ^ 0x5Au
+    };
+    volatile uint8_t xor_key = 0x5Au;
+    uint8_t needle[7];
+    for (size_t k = 0; k < sizeof(needle); k++)
+        needle[k] = (uint8_t)(masked[k] ^ xor_key);
+    uint8_t buf[16384 + 7];
+    size_t carry = 0;
+    bool found = false;
+    for (;;) {
+        ssize_t n = read(fd, buf + carry, 16384);
+        if (n <= 0) break;
+        size_t total = carry + (size_t)n;
+        for (size_t i = 0; i + sizeof(needle) <= total; i++) {
+            if (buf[i] == '/' && memcmp(buf + i, needle, sizeof(needle)) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (found) break;
+        if (total >= sizeof(needle) - 1) {
+            carry = sizeof(needle) - 1;
+            memmove(buf, buf + total - carry, carry);
+        } else {
+            carry = total;
+        }
+    }
+    close(fd);
+    return found;
+}
+
+static bool is_rust_executable(const char* cmd) {
+    char path[128];
+    extract_exec_path(cmd, path, sizeof(path));
+    if (path[0] == 0) return false;
+    for (int i = 0; i < g_rust_cache_count; i++) {
+        if (strcmp(g_rust_cache[i].path, path) == 0)
+            return g_rust_cache[i].is_rust;
+    }
+    bool is_rust = probe_elf_is_rust(path);
+    if (g_rust_cache_count < (int)(sizeof(g_rust_cache) / sizeof(g_rust_cache[0]))) {
+        snprintf(g_rust_cache[g_rust_cache_count].path,
+                sizeof(g_rust_cache[g_rust_cache_count].path), "%s", path);
+        g_rust_cache[g_rust_cache_count].is_rust = is_rust;
+        g_rust_cache_count++;
+    }
+    return is_rust;
+}
+
 static proc_kind_t classify_proc(const procinfo_t* p, const char* base) {
     if (p->uid < 0 || p->pid <= 1 || p->cmd[0] == 0)
         return KIND_SYSTEM;
@@ -526,6 +614,8 @@ static proc_kind_t classify_proc(const procinfo_t* p, const char* base) {
             strcmp(base, "shell") == 0 || strcmp(base, "idle") == 0 ||
             strncmp(p->cmd, "/sbin/", 6) == 0)
         return KIND_SYSTEM;
+    if (is_rust_executable(p->cmd))
+        return KIND_RUST;
     return KIND_CAPP;
 }
 
@@ -642,6 +732,7 @@ static void rebuild_view(app_t* a) {
     for (int i = 0; i < a->all_count; i++) {
         const row_t* r = &a->all_rows[i];
         bool ok = true;
+        if (a->filter == FILTER_RUST)   ok = (r->kind == KIND_RUST);
         if (a->filter == FILTER_NSH)    ok = (r->kind == KIND_NSH);
         if (a->filter == FILTER_CAPP)   ok = (r->kind == KIND_CAPP);
         if (a->filter == FILTER_DRIVER) ok = (r->kind == KIND_DRIVER);
@@ -1389,22 +1480,24 @@ static void draw_mem_card(app_t* a, int32_t x, int32_t y, int32_t w, int32_t h) 
     draw_text_l(a, 18, bx, ly2, bw, S(26), line, COL_TEXT_MUTED, false);
 }
 
-/* Card 3: C Native vs NSH Runtime Comparison + OS Telemetry */
+/* Card 3: RUST / NSH / C Footprint Comparison + OS Telemetry */
 static void draw_compare_card(app_t* a, int32_t x, int32_t y, int32_t w, int32_t h) {
     draw_card_frame(a, x, y, w, h);
     int32_t pad = S(20);
     char up[32], line[96], mb[32];
 
-    draw_text_l(a, 20, x + pad, y + S(14), S(250), S(26), "C vs NSH FOOTPRINT", COL_TEXT_MUTED, true);
+    draw_text_l(a, 20, x + pad, y + S(12), S(280), S(24), "RUST · NSH · C FOOTPRINT", COL_TEXT_MUTED, true);
     fmt_duration(a->uptime_sec, up, sizeof(up));
     snprintf(line, sizeof(line), "up %s", up);
-    draw_text_r(a, 19, x + w - S(170), y + S(14), S(150), S(26), line, COL_TEXT_SEC, false);
+    draw_text_r(a, 19, x + w - S(170), y + S(12), S(150), S(24), line, COL_TEXT_SEC, false);
 
-    uint64_t nsh_tot = a->kinds[KIND_NSH].heap_bytes + a->kinds[KIND_NSH].shm_bytes;
-    uint64_t cap_tot = a->kinds[KIND_CAPP].heap_bytes + a->kinds[KIND_CAPP].shm_bytes;
-    uint64_t drv_tot = a->kinds[KIND_DRIVER].heap_bytes + a->kinds[KIND_DRIVER].shm_bytes;
-    uint64_t sys_tot = a->kinds[KIND_SYSTEM].heap_bytes + a->kinds[KIND_SYSTEM].shm_bytes;
-    uint64_t max_tot = nsh_tot;
+    uint64_t rust_tot = a->kinds[KIND_RUST].heap_bytes + a->kinds[KIND_RUST].shm_bytes;
+    uint64_t nsh_tot  = a->kinds[KIND_NSH].heap_bytes + a->kinds[KIND_NSH].shm_bytes;
+    uint64_t cap_tot  = a->kinds[KIND_CAPP].heap_bytes + a->kinds[KIND_CAPP].shm_bytes;
+    uint64_t drv_tot  = a->kinds[KIND_DRIVER].heap_bytes + a->kinds[KIND_DRIVER].shm_bytes;
+    uint64_t sys_tot  = a->kinds[KIND_SYSTEM].heap_bytes + a->kinds[KIND_SYSTEM].shm_bytes;
+    uint64_t max_tot  = rust_tot;
+    if (nsh_tot > max_tot) max_tot = nsh_tot;
     if (cap_tot > max_tot) max_tot = cap_tot;
     if (drv_tot > max_tot) max_tot = drv_tot;
     if (sys_tot > max_tot) max_tot = sys_tot;
@@ -1415,34 +1508,35 @@ static void draw_compare_card(app_t* a, int32_t x, int32_t y, int32_t w, int32_t
         uint32_t cnt;
         uint64_t bytes;
         uint32_t col;
-    } groups[4] = {
-        { "NSH",     a->kinds[KIND_NSH].count,    nsh_tot, COL_ORANGE },
-        { "C App",   a->kinds[KIND_CAPP].count,   cap_tot, COL_GREEN },
-        { "Driver",  a->kinds[KIND_DRIVER].count, drv_tot, COL_CYAN },
-        { "System",  a->kinds[KIND_SYSTEM].count, sys_tot, COL_SLATE },
+    } groups[5] = {
+        { "RUST",    a->kinds[KIND_RUST].count,   rust_tot, COL_PURPLE },
+        { "NSH",     a->kinds[KIND_NSH].count,    nsh_tot,  COL_ORANGE },
+        { "C",       a->kinds[KIND_CAPP].count,   cap_tot,  COL_GREEN },
+        { "Driver",  a->kinds[KIND_DRIVER].count, drv_tot,  COL_CYAN },
+        { "System",  a->kinds[KIND_SYSTEM].count, sys_tot,  COL_SLATE },
     };
 
     int32_t bx = x + pad;
     int32_t bw = w - 2 * pad;
-    int32_t gy = y + S(52);
-    int32_t row_step = S(38);
-    int32_t bar_h = S(9);
+    int32_t gy = y + S(44);
+    int32_t row_step = S(31);
+    int32_t bar_h = S(8);
     if (bar_h < 4) bar_h = 4;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         int32_t ry = gy + i * row_step;
         snprintf(line, sizeof(line), "%s (%u)", groups[i].label, groups[i].cnt);
-        draw_text_l(a, 20, bx, ry, S(160), S(28), line, COL_TEXT, i < 2);
+        draw_text_l(a, 19, bx, ry, S(150), S(26), line, COL_TEXT, i < 3);
         fmt_bytes(groups[i].bytes, mb, sizeof(mb));
-        draw_text_r(a, 20, bx + bw - S(124), ry, S(124), S(28), mb, groups[i].col, true);
+        draw_text_r(a, 19, bx + bw - S(120), ry, S(120), S(26), mb, groups[i].col, true);
 
-        int32_t bar_x = bx + S(164);
-        int32_t bar_w = bw - S(296);
+        int32_t bar_x = bx + S(154);
+        int32_t bar_w = bw - S(282);
         if (bar_w > S(20)) {
-            dui_draw_rrect_fill(&a->g, bar_x, ry + S(10), bar_w, bar_h, bar_h / 2, COL_TRACK);
+            dui_draw_rrect_fill(&a->g, bar_x, ry + S(9), bar_w, bar_h, bar_h / 2, COL_TRACK);
             int32_t fw = (int32_t)((groups[i].bytes * (uint64_t)bar_w) / max_tot);
             if (groups[i].bytes > 0 && fw < S(6)) fw = S(6);
             if (fw > 0)
-                dui_draw_rrect_fill(&a->g, bar_x, ry + S(10), fw, bar_h, bar_h / 2, groups[i].col);
+                dui_draw_rrect_fill(&a->g, bar_x, ry + S(9), fw, bar_h, bar_h / 2, groups[i].col);
         }
     }
 
@@ -1484,10 +1578,11 @@ static void draw_app(app_t* a) {
     blend_fill(g, 0, tb_h - 1, W, 1, COL_HAIRLINE);
 
     /* Segmented filter control */
-    static const char* k_tab_names[FILTER_COUNT] = { "All", "NSH", "C App", "Driver", "System" };
-    static const char* k_tab_short[FILTER_COUNT] = { "All", "NSH", "C", "Drv", "Sys" };
+    static const char* k_tab_names[FILTER_COUNT] = { "All", "RUST", "NSH", "C", "Driver", "System" };
+    static const char* k_tab_short[FILTER_COUNT] = { "All", "RUST", "NSH", "C", "Drv", "Sys" };
     int counts[FILTER_COUNT] = {
         a->all_count,
+        (int)a->kinds[KIND_RUST].count,
         (int)a->kinds[KIND_NSH].count,
         (int)a->kinds[KIND_CAPP].count,
         (int)a->kinds[KIND_DRIVER].count,
@@ -1503,7 +1598,7 @@ static void draw_app(app_t* a) {
         seg_total_w = W - 2 * pad;
         seg_item_w = (seg_total_w - seg_pad * 2) / FILTER_COUNT;
     } else {
-        seg_item_w = (W >= S(1400)) ? S(144) : S(116);
+        seg_item_w = (W >= S(1400)) ? S(124) : S(104);
         seg_total_w = seg_item_w * FILTER_COUNT + seg_pad * 2;
     }
     int32_t seg_r = S(11);
@@ -1764,7 +1859,7 @@ static void draw_app(app_t* a) {
             else
                 snprintf(cell, sizeof(cell), "%s", r->name);
             draw_text_l(a, 21, x0 + S(28), ry, col_w[SORT_NAME] - S(32), a->row_h, cell,
-                    COL_TEXT, r->kind == KIND_NSH || r->kind == KIND_CAPP || is_sel);
+                    COL_TEXT, r->kind == KIND_RUST || r->kind == KIND_NSH || r->kind == KIND_CAPP || is_sel);
             x0 += col_w[SORT_NAME];
         }
 

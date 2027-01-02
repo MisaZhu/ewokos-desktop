@@ -8,7 +8,8 @@ use nsh_core::{
     PasteBehavior, PasteEvent, PayloadValue, Point, PointerEvents, PointerType, Points, PressEvent,
     ROOT_ID, TouchEvent, TouchPhase, TouchPoint, ViewKind, WheelDelta, WheelEvent,
     element::SharedString,
-    keymap::{Key as KeymapKey, KeyFocus, KeyMatch, Keystroke},
+    input::MouseDownTracker,
+    keymap::{Key as KeymapKey, KeyFocus, KeyMatch, Keystroke, Modifiers},
     platform::InputModality,
     tailwind::state as tw_state,
 };
@@ -225,6 +226,11 @@ pub struct InputController {
     /// Recent wheel tick timestamp, direction sign, and node for gentle
     /// macOS-style consecutive-tick acceleration.
     last_wheel: Option<(Instant, NodeId, f32, u32)>,
+    /// Views that heard [`EventKind::MouseDown`] for each button still held down,
+    /// ensuring they hear that button's [`EventKind::MouseUp`] once wherever it releases.
+    mouse_down: MouseDownTracker<NodeId>,
+    /// Bitmask of currently held mouse buttons (bit 0 = Left, bit 1 = Middle, bit 2 = Right).
+    held_buttons: u8,
 }
 
 impl Default for InputController {
@@ -258,6 +264,8 @@ impl InputController {
             scroll_frame_interval: SCROLL_ANIM_FRAME,
             scroll_anim: None,
             last_wheel: None,
+            mouse_down: MouseDownTracker::new(),
+            held_buttons: 0,
         }
     }
 
@@ -474,6 +482,7 @@ impl InputController {
         self.pointer_scroll = None;
         self.pointer_handoff = None;
         self.scroll_anim = None;
+        self.held_buttons = 0;
         if let Some(pt) = self.pointer_touch.take() {
             self.dispatch_pointer_touch(
                 tree,
@@ -487,6 +496,7 @@ impl InputController {
         if let Some((pressed_id, _)) = self.pressed.take() {
             set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
         }
+        self.release_held_mouse_down(tree, control, None, self.last_pos, Modifiers::default());
     }
 
     /// Cancels active pointer and touch state after the compositor accepts a
@@ -882,12 +892,12 @@ impl InputController {
                 // drag never stalls at the window edge.
                 let move_target = hit.or_else(|| self.pressed.map(|(pid, _)| pid));
                 if let Some(target) = move_target {
+                    let pressed_btn = self.active_pressed_button();
                     for nid in tree.ancestors(target) {
                         if let Some(node) = tree.nodes.get(&nid)
                             && node.events.contains(EventKind::MouseMove)
                         {
                             let local = to_local(tree, nid, page);
-                            let pressed_btn = self.pressed.map(|_| MouseButton::Left);
                             control.dispatch_event(
                                 nid,
                                 EventKind::MouseMove,
@@ -908,9 +918,15 @@ impl InputController {
                 self.pointer_handoff = None;
                 self.pending_gesture_handoff = None;
                 self.scroll_anim = None;
+                self.held_buttons |= button_mask(mb);
                 control.set_input_modality(InputModality::Pointer);
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
                 self.update_hover(tree, control, hit, page, nsh_mods);
+
+                // `onMouseDown` fires for every mouse button (Left, Middle, Right, ...)
+                // inside out, before `onContextMenu` or `onPressDown`.
+                self.dispatch_mouse_down(tree, control, hit, page, nsh_mods, mb);
+
                 if mb == MouseButton::Left {
                     self.pointer_handoff = self.build_handoff_candidate(tree, hit, page);
                 }
@@ -938,6 +954,12 @@ impl InputController {
                             }
                         }
                     }
+                    return;
+                }
+
+                // Non-primary buttons (e.g. Middle) only emit `onMouseDown` / `onMouseUp`
+                // and must not trigger primary `onPressDown`, focus steals, or drag-scroll.
+                if mb != MouseButton::Left {
                     return;
                 }
 
@@ -1089,6 +1111,7 @@ impl InputController {
                 }
             }
             PointerAction::Up => {
+                self.held_buttons &= !button_mask(mb);
                 self.pointer_handoff = None;
                 if let Some(pt) = self.pointer_touch.take() {
                     self.dispatch_pointer_touch(
@@ -1106,6 +1129,7 @@ impl InputController {
                     if let Some((pressed_id, _)) = self.pressed.take() {
                         set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
                     }
+                    self.dispatch_mouse_up(tree, control, None, page, nsh_mods, mb);
                     if self.smooth_scroll {
                         let now = Instant::now();
                         if now.saturating_duration_since(ps.last_move_at).as_millis()
@@ -1130,7 +1154,9 @@ impl InputController {
                     return;
                 }
                 let hit = hit_test_in(tree, self.root, page.x.0, page.y.0);
-                if let Some((pressed_id, _)) = self.pressed.take() {
+                if mb == MouseButton::Left
+                    && let Some((pressed_id, _)) = self.pressed.take()
+                {
                     set_node_state_bit(tree, control, pressed_id, tw_state::PRESSED, false);
                     let local = to_local(tree, pressed_id, page);
                     let clicks = self.register_click(page);
@@ -1161,22 +1187,7 @@ impl InputController {
                         }
                     }
                 }
-                if let Some(target) = hit {
-                    for nid in tree.ancestors(target) {
-                        if let Some(node) = tree.nodes.get(&nid)
-                            && node.events.contains(EventKind::MouseUp)
-                        {
-                            let local = to_local(tree, nid, page);
-                            control.dispatch_event(
-                                nid,
-                                EventKind::MouseUp,
-                                EventPayload::Mouse(MouseEvent::released(
-                                    local, page, nsh_mods, mb,
-                                )),
-                            );
-                        }
-                    }
-                }
+                self.dispatch_mouse_up(tree, control, hit, page, nsh_mods, mb);
             }
         }
     }
@@ -1966,10 +1977,12 @@ impl InputController {
     ) {
         if !focused {
             self.held_key = None;
+            self.held_buttons = 0;
             self.update_hover(tree, control, None, self.last_pos, Default::default());
             if let Some((pid, _)) = self.pressed.take() {
                 set_node_state_bit(tree, control, pid, tw_state::PRESSED, false);
             }
+            self.release_held_mouse_down(tree, control, None, self.last_pos, Modifiers::default());
             if let Some(fid) = tree.focused
                 && let Some(node) = tree.nodes.get_mut(&fid)
                 && node.kind == ViewKind::Input
@@ -2428,19 +2441,133 @@ impl InputController {
         }
     }
 
+    fn active_pressed_button(&self) -> Option<MouseButton> {
+        if self.pressed.is_some() || (self.held_buttons & (1 << 0)) != 0 {
+            Some(MouseButton::Left)
+        } else if (self.held_buttons & (1 << 1)) != 0 {
+            Some(MouseButton::Middle)
+        } else if (self.held_buttons & (1 << 2)) != 0 {
+            Some(MouseButton::Right)
+        } else {
+            None
+        }
+    }
+
+    fn dispatch_mouse_down(
+        &mut self,
+        tree: &ViewTree,
+        control: &EngineControl,
+        hit: Option<NodeId>,
+        page: Point<Points>,
+        mods: Modifiers,
+        mb: MouseButton,
+    ) {
+        if !tree.has_mouse_down_listener && !self.mouse_down.holds(mb) {
+            return;
+        }
+        self.mouse_down
+            .cancel_removed(|id| !tree.nodes.contains_key(id));
+        if self.mouse_down.holds(mb) {
+            self.release_held_mouse_down(tree, control, Some(mb), page, mods);
+        }
+        let mut heard = Vec::new();
+        if let Some(target) = hit {
+            for nid in tree.ancestors(target) {
+                if let Some(node) = tree.nodes.get(&nid)
+                    && node.events.contains(EventKind::MouseDown)
+                {
+                    heard.push(nid);
+                }
+            }
+        }
+        for &nid in &heard {
+            self.last_down_interactive = true;
+            let local = to_local(tree, nid, page);
+            control.dispatch_event(
+                nid,
+                EventKind::MouseDown,
+                EventPayload::Mouse(MouseEvent::pressed(local, page, mods, mb)),
+            );
+        }
+        self.mouse_down.press(mb, page, heard);
+    }
+
+    fn dispatch_mouse_up(
+        &mut self,
+        tree: &ViewTree,
+        control: &EngineControl,
+        hit: Option<NodeId>,
+        page: Point<Points>,
+        mods: Modifiers,
+        mb: MouseButton,
+    ) {
+        self.mouse_down
+            .cancel_removed(|id| !tree.nodes.contains_key(id));
+        let mut over = Vec::new();
+        if let Some(target) = hit {
+            for nid in tree.ancestors(target) {
+                if let Some(node) = tree.nodes.get(&nid)
+                    && node.events.contains(EventKind::MouseUp)
+                {
+                    over.push(nid);
+                }
+            }
+        }
+        for nid in self.mouse_down.release(mb, over) {
+            if let Some(node) = tree.nodes.get(&nid)
+                && node.events.contains(EventKind::MouseUp)
+            {
+                let local = to_local(tree, nid, page);
+                control.dispatch_event(
+                    nid,
+                    EventKind::MouseUp,
+                    EventPayload::Mouse(MouseEvent::released(local, page, mods, mb)),
+                );
+            }
+        }
+    }
+
+    fn release_held_mouse_down(
+        &mut self,
+        tree: &ViewTree,
+        control: &EngineControl,
+        button: Option<MouseButton>,
+        page: Point<Points>,
+        mods: Modifiers,
+    ) {
+        self.mouse_down
+            .cancel_removed(|id| !tree.nodes.contains_key(id));
+        for (btn, views) in self.mouse_down.lost(button) {
+            for nid in views {
+                if let Some(node) = tree.nodes.get(&nid)
+                    && node.events.contains(EventKind::MouseUp)
+                {
+                    let local = to_local(tree, nid, page);
+                    control.dispatch_event(
+                        nid,
+                        EventKind::MouseUp,
+                        EventPayload::Mouse(MouseEvent::released(local, page, mods, btn)),
+                    );
+                }
+            }
+        }
+    }
+
     fn update_hover(
         &mut self,
         tree: &mut ViewTree,
         control: &EngineControl,
         hit: Option<NodeId>,
         page: Point<Points>,
-        mods: nsh_core::keymap::Modifiers,
+        mods: Modifiers,
     ) {
+        self.mouse_down
+            .cancel_removed(|id| !tree.nodes.contains_key(id));
         let next = hit.map(|t| tree.ancestors(t)).unwrap_or_default();
         if next == self.hovered {
             return;
         }
-        let pressed_btn = self.pressed.map(|_| MouseButton::Left);
+        let pressed_btn = self.active_pressed_button();
 
         for &old in &self.hovered {
             if !next.contains(&old) {
@@ -2711,6 +2838,15 @@ fn map_button(button: u32) -> MouseButton {
         2 => MouseButton::Middle,
         3 => MouseButton::Right,
         _ => MouseButton::Left,
+    }
+}
+
+const fn button_mask(mb: MouseButton) -> u8 {
+    match mb {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Middle => 1 << 1,
+        MouseButton::Right => 1 << 2,
+        _ => 0,
     }
 }
 
@@ -3255,6 +3391,99 @@ mod tests {
         assert_eq!(
             tree.nodes[&sid].scroll.offset.y.0, 0.0,
             "diagonal pointer drag on EventKind::Touch slider must not scroll outer <Scroll>"
+        );
+    }
+
+    #[test]
+    fn mouse_down_tracks_release_outside_view_multi_button_and_focus_loss() {
+        use nsh_core::element::{
+            Component, Interactive, IntoElement, NoEvent, ParentElement, Root, Scope, Styled, view,
+        };
+        use nsh_core::geometry::px;
+        use nsh_engine::{App, CacheOptions, EngineConfig, LocalEngine};
+        use std::sync::{Arc, Mutex};
+
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        LOG.lock().unwrap().clear();
+
+        struct MouseTestRoot;
+        impl Component for MouseTestRoot {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                view()
+                    .flex_row()
+                    .w(px(400.0))
+                    .h(px(300.0))
+                    .child(
+                        view()
+                            .w(px(150.0))
+                            .h(px(150.0))
+                            .on_mouse_down(|e: &MouseEvent| {
+                                LOG.lock().unwrap().push(format!("term:down:{:?}", e.button));
+                            })
+                            .on_mouse_up(|e: &MouseEvent| {
+                                LOG.lock().unwrap().push(format!("term:up:{:?}", e.button));
+                            }),
+                    )
+                    .child(
+                        view()
+                            .w(px(150.0))
+                            .h(px(150.0))
+                            .on_mouse_up(|e: &MouseEvent| {
+                                LOG.lock().unwrap().push(format!("other:up:{:?}", e.button));
+                            }),
+                    )
+            }
+        }
+
+        let viewport = Size { width: Points(400.0), height: Points(300.0) };
+        let tree_arc = Arc::new(Mutex::new(ViewTree::new(viewport)));
+        let sink = TreeSink::new(Arc::clone(&tree_arc), Arc::new(|| {}));
+        let mut cfg = EngineConfig::new(App::Rust(Root::of::<MouseTestRoot>()));
+        cfg.viewport = viewport;
+        cfg.cache = CacheOptions::off();
+        let mut engine = LocalEngine::start(cfg, EwokTextEngine::new(None), sink).expect("start");
+        engine.pump();
+        let control = engine.control();
+
+        assert!(
+            tree_arc.lock().unwrap().has_mouse_down_listener,
+            "TreeSink must detect EventKind::MouseDown listener"
+        );
+
+        let mut input = InputController::new();
+        {
+            let mut tree = tree_arc.lock().unwrap();
+            // 1. Middle button down on `term` (50, 50), released outside over `other` (200, 50).
+            input.handle_pointer(&mut tree, &control, PointerAction::Down, 50, 50, 2, WireModifiers::default());
+            assert!(input.last_down_interactive());
+            assert_eq!(input.active_pressed_button(), Some(MouseButton::Middle));
+            input.handle_pointer(&mut tree, &control, PointerAction::Up, 200, 50, 2, WireModifiers::default());
+            assert_eq!(input.active_pressed_button(), None);
+
+            // 2. Left + Right held together; window blur releases both once and suppresses duplicate up.
+            input.handle_pointer(&mut tree, &control, PointerAction::Down, 50, 50, 1, WireModifiers::default());
+            input.handle_pointer(&mut tree, &control, PointerAction::Down, 50, 50, 3, WireModifiers::default());
+            input.handle_window_focus(&mut tree, &control, false);
+            input.handle_pointer(&mut tree, &control, PointerAction::Up, 50, 50, 1, WireModifiers::default());
+            input.handle_pointer(&mut tree, &control, PointerAction::Up, 50, 50, 3, WireModifiers::default());
+        }
+        engine.pump();
+
+        let recorded = LOG.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "term:down:Some(Middle)",
+                "term:up:Some(Middle)",
+                "other:up:Some(Middle)",
+                "term:down:Some(Left)",
+                "term:down:Some(Right)",
+                "term:up:Some(Left)",
+                "term:up:Some(Right)",
+            ]
         );
     }
 }

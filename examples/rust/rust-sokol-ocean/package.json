@@ -1,0 +1,22 @@
+{
+  "name": "@ewok/rust-sokol-ocean",
+  "version": "0.1.0",
+  "description": "Pure Rust Sokol GPU Physical Ocean Waves & Coastal Lighthouse",
+  "entities": [
+    {
+      "id": "os.app.RustSokolOcean",
+      "type": "app",
+      "appType": "rust",
+      "shortId": "rust-sokol-ocean",
+      "name": "Sokol Ocean",
+      "entry": "rust-sokol-ocean",
+      "icon": "studio3d",
+      "category": "graphics",
+      "accent": "#0ea5e9",
+      "formFactors": ["desktop", "tablet", "mobile"],
+      "launchMode": "singleInstance",
+      "dockOrder": 50,
+      "pinned": true
+    }
+  ]
+}

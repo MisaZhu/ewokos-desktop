@@ -1,0 +1,9 @@
+[package]
+name = "ewok-rt"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-NSH native Rust runtime & service helpers for EwokOS and Unkernel"
+publish = false
+
+[lints]
+workspace = true

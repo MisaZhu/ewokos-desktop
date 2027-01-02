@@ -14,7 +14,7 @@
       { "id": "settings", "label": "Settings", "icon": "settings", "app": "/bin/nsh", "args": ["--app-id", "settings", "/apps/settings"], "appId": "settings" },
       { "id": "hello", "label": "Hello", "app": "/bin/nsh", "args": ["--app-id", "hello", "/apps/hello"], "appId": "hello" },
       { "id": "taskmgr", "label": "Task Manager", "icon": "taskmgr", "app": "/bin/taskmgr", "args": [], "appId": "taskmgr" },
-      { "id": "sokol3d-demo", "label": "Sokol 3D", "icon": "studio3d", "app": "/bin/sokol3d-demo", "args": [], "appId": "sokol3d-demo" }
+      { "id": "sokol3d-demo", "label": "Sokol 3D", "icon": "studio3d", "app": "/apps/sokol3d-demo/sokol3d-demo", "args": [], "appId": "sokol3d-demo" }
     ]
   }
 }

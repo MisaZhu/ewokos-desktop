@@ -62,7 +62,7 @@ export interface ManagedItem {
   shortId: string;
   name: string;
   kind: "app" | "widget" | "service" | "skill";
-  runtimeKind: "nsh" | "shell" | "c" | "x";
+  runtimeKind: "nsh" | "rust" | "c" | "x" | "shell";
   icon: string;
   iconFile?: string;
   accent: string;
@@ -278,9 +278,28 @@ export async function fetchManagedCatalog(): Promise<ManagedItem[]> {
       defaultDockIds.has(normalizeIdKey(shortId)) ||
       Boolean(matchedApp?.pinned);
 
-    const launchPath = isLaunchable ? "/bin/nsh" : undefined;
+    const entAppType = String(ent.appType || matchedApp?.appType || "").toLowerCase();
+    const isNativeEnt =
+      entAppType === "rust" ||
+      entAppType === "c" ||
+      Boolean(ent.native) ||
+      Boolean(matchedApp?.native);
+    const runtimeKind: ManagedItem["runtimeKind"] = isShell
+      ? "shell"
+      : entAppType === "rust"
+        ? "rust"
+        : isNativeEnt
+          ? "c"
+          : "nsh";
+    const launchPath = isLaunchable
+      ? isNativeEnt
+        ? matchedApp?.path || ent.entry
+        : "/bin/nsh"
+      : undefined;
     const launchArgs = isLaunchable
-      ? ["--app-id", shortId, matchedApp?.path || ent.packageDir]
+      ? isNativeEnt
+        ? []
+        : ["--app-id", shortId, matchedApp?.path || ent.packageDir]
       : undefined;
 
     out.push({
@@ -288,7 +307,7 @@ export async function fetchManagedCatalog(): Promise<ManagedItem[]> {
       shortId,
       name: ent.name || matchedApp?.name || shortId,
       kind: ent.type,
-      runtimeKind: isShell ? "shell" : "nsh",
+      runtimeKind,
       icon: ent.icon || matchedApp?.icon || shortId,
       iconFile: matchedApp?.iconFile,
       accent: ent.accent || matchedApp?.accent || "#3b82f6",
@@ -306,7 +325,7 @@ export async function fetchManagedCatalog(): Promise<ManagedItem[]> {
     });
   }
 
-  // 2) Native C apps (`/etc/desk/apps.json`) & Native X apps (`/apps/<name>/<name>`) + any app not in entities
+  // 2) Native rust/c apps (`/etc/desk/apps.json` or `package.json`) & legacy X apps (`/apps/<name>/<name>`) + any app not in entities
   for (const a of apps) {
     const idKey = normalizeIdKey(a.id);
     if (seenIds.has(idKey)) continue;
@@ -314,11 +333,13 @@ export async function fetchManagedCatalog(): Promise<ManagedItem[]> {
 
     const runtimeKind: ManagedItem["runtimeKind"] = a.xapp
       ? "x"
-      : a.native
-        ? "c"
-        : a.role === "shell"
-          ? "shell"
-          : "nsh";
+      : a.appType === "rust"
+        ? "rust"
+        : a.appType === "c" || a.native
+          ? "c"
+          : a.role === "shell"
+            ? "shell"
+            : "nsh";
     const dockDefault =
       defaultDockIds.has(idKey) ||
       defaultDockIds.has(normalizeIdKey(a.shortId)) ||
@@ -336,15 +357,17 @@ export async function fetchManagedCatalog(): Promise<ManagedItem[]> {
       icon: a.icon || a.shortId || a.id,
       iconFile: a.iconFile,
       accent: a.accent || "#64748b",
-      packageName: a.package || (a.xapp ? "X" : a.native ? "C" : ""),
+      packageName: a.package || (a.xapp ? "C" : runtimeKind === "rust" ? "RUST" : a.native ? "C" : ""),
       version: a.version || "",
       path: a.path || "",
       entry: a.path || "",
       description: a.xapp
-        ? "Native EwokOS X Window application"
-        : a.native
-          ? "Native EwokOS C Desk application"
-          : "",
+        ? "Native EwokOS X Window executable (C)"
+        : runtimeKind === "rust"
+          ? "Native EwokOS RUST executable"
+          : a.native
+            ? "Native EwokOS C executable"
+            : "",
       standalone: kind === "widget",
       placement: a.xapp ? "top-level" : a.native ? "system" : detectPlacement(a.path || ""),
       dependsOn: [],
@@ -357,13 +380,14 @@ export async function fetchManagedCatalog(): Promise<ManagedItem[]> {
   const kindRank = (it: ManagedItem): number => {
     if (it.kind === "app") {
       if (it.runtimeKind === "nsh") return 0;
-      if (it.runtimeKind === "c") return 1;
-      if (it.runtimeKind === "x") return 2;
-      return 3; // shell
+      if (it.runtimeKind === "rust") return 1;
+      if (it.runtimeKind === "c") return 2;
+      if (it.runtimeKind === "x") return 3;
+      return 4; // shell
     }
-    if (it.kind === "widget") return it.standalone ? 4 : 5;
-    if (it.kind === "service") return 6;
-    return 7; // skill
+    if (it.kind === "widget") return it.standalone ? 5 : 6;
+    if (it.kind === "service") return 7;
+    return 8; // skill
   };
 
   out.sort((a, b) => {
@@ -502,18 +526,18 @@ function badgeColors(
   tight: boolean,
 ): { text: string; bg: string; label: string } {
   if (item.kind === "app") {
-    if (item.runtimeKind === "c") {
+    if (item.runtimeKind === "rust") {
+      return {
+        label: "RUST",
+        text: ui.isLight ? "#7E22CE" : "#C084FC",
+        bg: ui.isLight ? "rgba(147,51,234,0.12)" : "rgba(192,132,252,0.20)",
+      };
+    }
+    if (item.runtimeKind === "c" || item.runtimeKind === "x") {
       return {
         label: "C",
         text: ui.isLight ? "#047857" : "#34D399",
         bg: ui.isLight ? "rgba(16,185,129,0.12)" : "rgba(16,185,129,0.20)",
-      };
-    }
-    if (item.runtimeKind === "x") {
-      return {
-        label: "X",
-        text: ui.isLight ? "#B45309" : "#FBBF24",
-        bg: ui.isLight ? "rgba(245,158,11,0.14)" : "rgba(245,158,11,0.20)",
       };
     }
     if (item.runtimeKind === "shell") {
@@ -525,8 +549,8 @@ function badgeColors(
     }
     return {
       label: "NSH",
-      text: ui.isLight ? "#0369A1" : "#38BDF8",
-      bg: ui.isLight ? "rgba(14,165,233,0.12)" : "rgba(56,189,248,0.18)",
+      text: ui.isLight ? "#C2410C" : "#FB923C",
+      bg: ui.isLight ? "rgba(234,88,12,0.12)" : "rgba(249,115,22,0.20)",
     };
   }
   if (item.kind === "widget") {
@@ -560,8 +584,8 @@ function remoteEntityBadge(
   if (type === "app") {
     return {
       label: "NSH",
-      text: ui.isLight ? "#0369A1" : "#38BDF8",
-      bg: ui.isLight ? "rgba(14,165,233,0.12)" : "rgba(56,189,248,0.18)",
+      text: ui.isLight ? "#C2410C" : "#FB923C",
+      bg: ui.isLight ? "rgba(234,88,12,0.12)" : "rgba(249,115,22,0.20)",
     };
   }
   if (type === "widget") {
@@ -766,7 +790,7 @@ export function AppsPane(props: AppsPaneProps) {
     let skillCount = 0;
     for (const it of all) {
       if (it.kind === "app") appCount++;
-      if (it.runtimeKind === "c" || it.runtimeKind === "x") nativeCount++;
+      if (it.runtimeKind === "rust" || it.runtimeKind === "c" || it.runtimeKind === "x") nativeCount++;
       if (it.kind === "widget") widgetCount++;
       if (it.kind === "service") serviceCount++;
       if (it.kind === "skill") skillCount++;
@@ -787,7 +811,7 @@ export function AppsPane(props: AppsPaneProps) {
     const q = query().trim().toLowerCase();
     return items().filter((it) => {
       if (activeTab === "app" && it.kind !== "app") return false;
-      if (activeTab === "native" && it.runtimeKind !== "c" && it.runtimeKind !== "x") return false;
+      if (activeTab === "native" && it.runtimeKind !== "rust" && it.runtimeKind !== "c" && it.runtimeKind !== "x") return false;
       if (activeTab === "widget" && it.kind !== "widget") return false;
       if (activeTab === "service" && it.kind !== "service") return false;
       if (activeTab === "skill" && it.kind !== "skill") return false;
@@ -913,7 +937,7 @@ export function AppsPane(props: AppsPaneProps) {
     { id: "all", label: () => `All ${counts().total}` },
     { id: "remote", label: () => `Remote ${remotePackages().length}` },
     { id: "app", label: () => `Apps ${counts().app}` },
-    { id: "native", label: () => `C & X ${counts().native}` },
+    { id: "native", label: () => `rust / c ${counts().native}` },
     { id: "widget", label: () => `Widgets ${counts().widget}` },
     { id: "service", label: () => `Services ${counts().service}` },
     { id: "skill", label: () => `Skills ${counts().skill}` },
@@ -951,7 +975,7 @@ export function AppsPane(props: AppsPaneProps) {
       sub: string;
       dot: string;
     }> = [
-      { id: "app", title: "Apps", value: String(cnt.app), sub: `${cnt.native} C / X`, dot: "#0A84FF" },
+      { id: "app", title: "Apps", value: String(cnt.app), sub: `${cnt.native} rust / c`, dot: "#0A84FF" },
       { id: "widget", title: "Widgets", value: String(cnt.widget), sub: "Desktop & Embed", dot: "#38BDF8" },
       { id: "service", title: "Services", value: String(cnt.service), sub: "Shared & Cluster", dot: "#10B981" },
       { id: "skill", title: "Skills", value: String(cnt.skill), sub: "Agent Manuals", dot: "#8B5CF6" },
